@@ -2,7 +2,9 @@ use crate::api::{self, ApiState};
 use crate::db::DATABASE_SCHEMA_VERSION;
 use crate::git;
 use crate::model::*;
-use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, mcp, upgrade};
+use crate::{
+    Foremerge, Store, checks, cloud, exclusions, export, integrations, ledger, mcp, upgrade, watch,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -191,6 +193,32 @@ enum Commands {
         /// Leave the sandbox in place and print its path and commands to explore it.
         #[arg(long)]
         keep: bool,
+    },
+    /// Write the coordination record of a branch, a task or one intent as
+    /// Markdown, for a pull request or a reviewer without Foremerge.
+    ///
+    /// Covers the current worktree's branch unless --branch, --task or
+    /// --intent names something else. Reads the ledger without writing to it:
+    /// it never creates, migrates or changes one.
+    Export(ExportArgs),
+    /// Show the status screen live, redrawn every few seconds, without writing
+    /// to the ledger. Ctrl-C exits.
+    ///
+    /// Each frame opens the ledger read-only and closes it again, so nothing is
+    /// held open between frames. With --json, each frame is one status
+    /// envelope on its own line.
+    Watch {
+        /// Seconds between frames, from 1 to 3600.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = watch::DEFAULT_INTERVAL_SECONDS,
+            value_parser = clap::value_parser!(u64).range(1..=3600)
+        )]
+        interval: u64,
+        /// Print one frame and exit.
+        #[arg(long)]
+        once: bool,
     },
     /// Configure trusted named verification commands available to MCP agents.
     #[command(subcommand)]
@@ -925,6 +953,25 @@ enum WorktreeCommand {
     },
 }
 
+#[derive(Debug, Args)]
+struct ExportArgs {
+    /// Export this branch: intents whose agent registered on it, and intents
+    /// with a ChangeSet published from it. Defaults to the current
+    /// worktree's branch.
+    #[arg(long, conflicts_with_all = ["task", "intent"])]
+    branch: Option<String>,
+    /// Export every intent published under this task name, or task id.
+    #[arg(long, conflicts_with = "intent")]
+    task: Option<String>,
+    /// Export one intent (int_...).
+    #[arg(long)]
+    intent: Option<String>,
+    /// Write the Markdown to this file instead of standard output. A relative
+    /// path resolves against --cwd. Refused inside the ledger's directory.
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, ValueEnum)]
 enum HttpMethod {
     Get,
@@ -1624,6 +1671,24 @@ async fn execute(cli: Cli) -> Result<Completion> {
             emit(cli.json, value)?;
         }
         Commands::Request(request) => run_raw_request(&cwd, request, cli.json).await?,
+        // Both only read, so neither goes through `open_service`, which
+        // creates a ledger that is not there and writes the repository
+        // binding into one that is.
+        Commands::Export(args) => run_export(&cwd, &database, args, cli.json)?,
+        Commands::Watch { interval, once } => {
+            let common_dir = git::discover(&cwd).ok().map(|repo| repo.common_dir);
+            watch::run(
+                watch::Options {
+                    interval: Duration::from_secs(interval),
+                    once,
+                    json: cli.json,
+                },
+                || Foremerge::new(open_read_only_store(&database, common_dir.as_deref())?).status(),
+                render_status,
+                error_code,
+            )
+            .await?;
+        }
         Commands::Worktree(WorktreeCommand::Create { branch, path, base }) => {
             let output = Command::new("git")
                 .arg("-C")
@@ -2352,6 +2417,122 @@ fn worktree_and_common_dir(directory: &Path) -> Result<(PathBuf, PathBuf)> {
         }
         _ => bail!("git rev-parse named no worktree root and common directory"),
     }
+}
+
+/// Open the ledger for a command that only reads it: never created, migrated
+/// or written. It is refused where `open_service` would refuse it: a ledger
+/// at another schema, or one bound to another repository.
+fn open_read_only_store(database: &Path, common_dir: Option<&Path>) -> Result<Store> {
+    let store = Store::open_existing_read_only(database)?;
+    store.ensure_current_schema()?;
+    if let Some(common_dir) = common_dir {
+        crate::service::ensure_ledger_repository(database, common_dir)?;
+    }
+    Ok(store)
+}
+
+/// `export`: read the record through a read-only connection, then print it or
+/// write it to `--output`.
+fn run_export(cwd: &Path, database: &Path, args: ExportArgs, json_mode: bool) -> Result<()> {
+    let repo = git::discover(cwd).ok();
+    let selection = match (args.branch, args.task, args.intent) {
+        (Some(branch), _, _) => export::Selection::branch(&branch),
+        (_, Some(task), _) => export::Selection::Task(task),
+        (_, _, Some(intent)) => export::Selection::Intent(intent.trim().to_string()),
+        (None, None, None) => match repo.as_ref() {
+            Some(repo) => match repo.branch.as_deref() {
+                Some(branch) => export::Selection::branch(branch),
+                None => bail!(
+                    "INVALID_INPUT: this worktree is on a detached HEAD, so it has no branch to export; pass --branch, --task or --intent"
+                ),
+            },
+            None => bail!(
+                "INVALID_INPUT: no Git repository at {}, so there is no current branch to export; run this inside the repository, or pass --branch, --task or --intent",
+                cwd.display()
+            ),
+        },
+    };
+    let output = args.output.map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }
+    });
+    // Before anything is read: the record is written over whatever the path
+    // names, so a mistyped one must not reach the ledger or its backups.
+    if let Some(output) = output.as_deref() {
+        ensure_output_outside_ledger(output, database)?;
+    }
+    let store = open_read_only_store(
+        database,
+        repo.as_ref().map(|repo| repo.common_dir.as_path()),
+    )?;
+    let roots: Vec<PathBuf> = repo.into_iter().map(|repo| repo.root).collect();
+    let record = export::export(&store, &selection, &roots)?;
+    drop(store);
+    match output {
+        Some(output) => {
+            std::fs::write(&output, &record.markdown)
+                .with_context(|| format!("write the export to {}", output.display()))?;
+            if json_mode {
+                let mut value = serde_json::to_value(&record)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("markdown");
+                    object.insert("output".to_string(), json!(output));
+                }
+                emit(true, value)?;
+            } else {
+                eprintln!("Wrote the coordination record to {}", output.display());
+            }
+        }
+        None if json_mode => emit(true, serde_json::to_value(&record)?)?,
+        None => {
+            let stdout = io::stdout();
+            let mut stdout = stdout.lock();
+            stdout.write_all(record.markdown.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an export path inside the ledger's directory, which holds the
+/// ledger, its write-ahead log, the repository token and ledger backups. A
+/// symbolic link is judged by where it points.
+fn ensure_output_outside_ledger(output: &Path, database: &Path) -> Result<()> {
+    fn resolve(path: &Path) -> PathBuf {
+        if let Ok(resolved) = path.canonicalize() {
+            return resolved;
+        }
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => parent
+                .canonicalize()
+                .map(|parent| parent.join(name))
+                .unwrap_or_else(|_| path.to_path_buf()),
+            _ => path.to_path_buf(),
+        }
+    }
+    let is_link = std::fs::symlink_metadata(output)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link && output.canonicalize().is_err() {
+        bail!(
+            "INVALID_INPUT: --output {} is a symbolic link to a file that does not exist; name the file itself",
+            output.display()
+        );
+    }
+    if let Some(ledger_dir) = database.parent() {
+        let ledger_dir = resolve(ledger_dir);
+        if resolve(output).starts_with(&ledger_dir) {
+            bail!(
+                "INVALID_INPUT: --output {} is inside the ledger's directory {}; write the export somewhere else",
+                output.display(),
+                ledger_dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn execute_service(

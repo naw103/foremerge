@@ -17,6 +17,7 @@ pub mod conflict;
 pub mod db;
 mod demo;
 pub mod exclusions;
+pub mod export;
 pub mod git;
 pub mod hooks;
 pub mod integrations;
@@ -26,6 +27,7 @@ pub mod model;
 pub mod service;
 mod updates;
 pub mod upgrade;
+mod watch;
 
 pub use db::Store;
 pub use service::Foremerge;
