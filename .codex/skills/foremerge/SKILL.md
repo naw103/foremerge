@@ -45,6 +45,10 @@ restart. Fixing, initializing or migrating the ledger stays the user's job. So i
 `UNSUPPORTED_SCHEMA` or `LEDGER_REPLACED`: the ledger changed underneath this
 session's server, which stops rather than writing to it.
 
+A Foremerge error that carries `defect_report` is a defect in Foremerge itself,
+not a refusal: tell the user and offer them its prefilled issue link, and do not
+file the issue yourself.
+
 If the client integration is missing, run the relevant installer from the repository:
 
 ```bash
