@@ -674,7 +674,13 @@ paths:
         squash or rebase merge, hold every change the candidate made;
         otherwise the call fails with TARGET_DIVERGED. The response data is
         the committed ChangeSet, whose provenance.integration.method is
-        ancestor or content.
+        ancestor or content. Two advisory checks follow and never refuse the
+        record: provenance.integration.added_lines says whether every line
+        the ChangeSet added is still in the commit, and
+        provenance.integration.intent_trailers lists its Foremerge-Intent
+        trailers. When either finds something, the ChangeSet carries a
+        warnings array (dropped_lines, intent_trailer_mismatch) on this
+        response only.
       parameters:
         - $ref: "#/components/parameters/ChangeSetId"
       requestBody:

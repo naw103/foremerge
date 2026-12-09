@@ -306,6 +306,30 @@ changes when they are called out here with a migration note.
   finding was weighed.
 - If that record cannot be written, the transition still goes ahead and
   the response's `warnings` says what was not recorded.
+- `record_commit` now checks that every line the accepted ChangeSet added is
+  still in the recorded commit. A merge whose conflict resolution quietly
+  dropped one of them still contains the accepted commit, so the record used
+  to succeed with nothing said. It still succeeds, and nothing about what it
+  stores or which state it moves to changes, but the response now carries a
+  `dropped_lines` warning naming each file and how many of its added lines are
+  missing, and `provenance.integration.added_lines` keeps the detail. Lines
+  are compared per file as a multiset from the ChangeSet's recorded base;
+  whitespace-only differences and blank lines do not count. Lines can change
+  for good reasons between acceptance and integration, so this is a warning
+  and not a refusal.
+- `foremerge hooks install` installs an opt-in `prepare-commit-msg` hook that
+  adds a `Foremerge-Intent: <intent id>` trailer for each intent under way in
+  the committing worktree, so `git log` shows which intent a commit belongs
+  to without Foremerge. The trailer is provenance, not attestation: anyone can
+  write one. The hook never blocks a commit, reads the ledger read-only, does
+  nothing in a repository without one, and leaves merge commits, templates,
+  empty messages and messages that already name an intent alone. It goes where
+  Git runs hooks from, `core.hooksPath` included, and never replaces a hook it
+  did not write: `install` refuses and prints the line to add to that hook
+  instead. `foremerge hooks status` and `foremerge hooks uninstall` complete
+  it; `setup` never installs it. `record_commit` keeps the recorded commit's
+  trailers in `provenance.integration.intent_trailers` and warns with
+  `intent_trailer_mismatch` when they name only other intents.
 
 ### Changed
 

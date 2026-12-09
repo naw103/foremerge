@@ -59,7 +59,10 @@ changes by another route is accepted as its landing. Because ancestry is reflexi
 legitimately records `integration_commit == accepted_commit`, and a dishonest or
 confused caller can record a commit that never landed anywhere. Treat the
 recorded integration commit as provenance to audit against Git hosting state,
-not as proof of landing.
+not as proof of landing. The same holds for the `Foremerge-Intent` trailers
+`record_commit` reads from that commit, which the opt-in commit hook writes:
+anyone writing a commit message can add one, so they are provenance, not
+attestation.
 
 Local coordination data stored under Git's common directory is not included in a
 normal clone or push. Until export/import or Git-hosted provenance support lands,

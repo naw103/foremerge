@@ -1030,6 +1030,266 @@ fn raw_diff(worktree: &Path, from: &str, to: &str) -> Result<Vec<RawChange>> {
     Ok(changes)
 }
 
+/// One file in which `landed` lacks lines the candidate added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedFile {
+    pub path: String,
+    pub lines_added: usize,
+    pub lines_missing: usize,
+    /// The path is absent from `landed`.
+    pub absent: bool,
+}
+
+/// Whether the lines a candidate added since its base are still in a landed
+/// commit. See [`added_line_survival`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddedLineSurvival {
+    /// Paths the candidate changed and left as regular files.
+    pub files_checked: usize,
+    pub dropped: Vec<DroppedFile>,
+    /// Paths that could not be compared: binary, over budget, or not a
+    /// regular file at `landed`.
+    pub not_compared: Vec<String>,
+}
+
+/// Whether every line `candidate` added relative to `base` is still in
+/// `landed`, counted per file as a multiset.
+///
+/// A line is added when the candidate's version of a file holds more copies
+/// of it than the base's version did, and present when the landed version
+/// holds at least as many copies as were added. So a line moved within a file
+/// is not an addition, and dropping one copy of a line that also appears
+/// elsewhere in the landed file (a closing brace, say) goes unnoticed; the
+/// check never blames the candidate for other edits to lines it did not add.
+/// Lines are compared after `normalize_line`, which makes whitespace-only
+/// differences irrelevant, and blank lines are not counted.
+///
+/// Paths are compared without rename detection and only as regular files. A
+/// path identical at both commits holds everything by construction and is not
+/// read. Blobs are read through one `git cat-file --batch` process.
+pub fn added_line_survival(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    candidate: &str,
+    landed: &str,
+) -> Result<AddedLineSurvival> {
+    let worktree = worktree.as_ref();
+    let changes = raw_diff(worktree, base, candidate)?;
+    let landed_differences: std::collections::BTreeMap<Vec<u8>, RawChange> =
+        raw_diff(worktree, candidate, landed)?
+            .into_iter()
+            .map(|change| (change.path.clone(), change))
+            .collect();
+    let mut survival = AddedLineSurvival::default();
+    let mut reader: Option<BlobReader> = None;
+    for change in &changes {
+        let Some((candidate_mode, candidate_blob)) = &change.new else {
+            continue;
+        };
+        if !is_regular_file(candidate_mode) {
+            continue;
+        }
+        survival.files_checked += 1;
+        // Absent from the candidate-to-landed diff: identical at both.
+        let Some(difference) = landed_differences.get(&change.path) else {
+            continue;
+        };
+        let path = display_path(&change.path);
+        if reader.is_none() {
+            reader = Some(BlobReader::start(worktree)?);
+        }
+        let blobs = reader.as_mut().expect("blob reader");
+        let Some(candidate_text) = blobs.text(candidate_blob)? else {
+            survival.not_compared.push(path);
+            continue;
+        };
+        let base_text = match change
+            .old
+            .as_ref()
+            .filter(|(mode, _)| is_regular_file(mode))
+        {
+            Some((_, blob)) => match blobs.text(blob)? {
+                Some(text) => text,
+                None => {
+                    survival.not_compared.push(path);
+                    continue;
+                }
+            },
+            None => Vec::new(),
+        };
+        let added = added_lines(&base_text, &candidate_text);
+        if added.is_empty() {
+            continue;
+        }
+        let (landed_counts, absent) = match &difference.new {
+            None => (std::collections::HashMap::new(), true),
+            Some((mode, blob)) if is_regular_file(mode) => match blobs.text(blob)? {
+                Some(text) => (line_counts(&text), false),
+                None => {
+                    survival.not_compared.push(path);
+                    continue;
+                }
+            },
+            Some(_) => {
+                survival.not_compared.push(path);
+                continue;
+            }
+        };
+        let lines_added = added.values().sum();
+        let lines_missing = added
+            .iter()
+            .map(|(line, count)| {
+                count.saturating_sub(landed_counts.get(line).copied().unwrap_or(0))
+            })
+            .sum();
+        if lines_missing > 0 {
+            survival.dropped.push(DroppedFile {
+                path,
+                lines_added,
+                lines_missing,
+                absent,
+            });
+        }
+    }
+    Ok(survival)
+}
+
+/// A line as [`added_line_survival`] compares it: leading and trailing
+/// whitespace removed and every inner run of whitespace read as one space.
+/// An empty result is a blank line, which is never counted.
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How many times each non-blank normalized line occurs in a file.
+fn line_counts(text: &[u8]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(text).lines() {
+        let line = normalize_line(line);
+        if !line.is_empty() {
+            *counts.entry(line).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// The lines `candidate` holds more copies of than `base`, with how many more.
+fn added_lines(base: &[u8], candidate: &[u8]) -> std::collections::HashMap<String, usize> {
+    let base = line_counts(base);
+    line_counts(candidate)
+        .into_iter()
+        .filter_map(|(line, count)| {
+            let added = count.saturating_sub(base.get(&line).copied().unwrap_or(0));
+            (added > 0).then_some((line, added))
+        })
+        .collect()
+}
+
+/// Reads blobs through one `git cat-file --batch` process, so comparing many
+/// files costs one process rather than one per blob.
+struct BlobReader {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl BlobReader {
+    fn start(worktree: &Path) -> Result<Self> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("run git cat-file --batch")?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("open git cat-file input"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("capture git cat-file output"))?;
+        Ok(Self {
+            child,
+            input,
+            output: std::io::BufReader::new(output),
+        })
+    }
+
+    /// A blob's bytes when it is text within the comparison budget; `None`
+    /// for a binary blob (a NUL byte in its first 8000 bytes, Git's own
+    /// test) or one over [`MAX_COMPARED_BLOB_BYTES`].
+    fn text(&mut self, blob: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::{BufRead, Write};
+        writeln!(self.input, "{blob}").context("write to git cat-file")?;
+        self.input.flush().context("write to git cat-file")?;
+        let mut header = String::new();
+        self.output
+            .read_line(&mut header)
+            .context("read from git cat-file")?;
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        let [_, "blob", size] = fields.as_slice() else {
+            bail!(
+                "git cat-file --batch: object {blob} is not a readable blob: {}",
+                header.trim()
+            );
+        };
+        let size: u64 = size
+            .parse()
+            .with_context(|| format!("git cat-file --batch: bad size in {}", header.trim()))?;
+        // The content is followed by one newline.
+        if size > MAX_COMPARED_BLOB_BYTES as u64 {
+            std::io::copy(&mut (&mut self.output).take(size + 1), &mut std::io::sink())
+                .context("read from git cat-file")?;
+            return Ok(None);
+        }
+        let mut bytes = vec![0_u8; size as usize + 1];
+        self.output
+            .read_exact(&mut bytes)
+            .context("read from git cat-file")?;
+        bytes.pop();
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The values of every `key` trailer in a commit's message, in order, as
+/// Git's own trailer parser reads them (`key` matches case-insensitively).
+pub fn commit_trailers(worktree: impl AsRef<Path>, commit: &str, key: &str) -> Result<Vec<String>> {
+    let format = format!("--format=%(trailers:key={key},valueonly,unfold)");
+    let output = git_output(
+        worktree.as_ref(),
+        &[
+            "-c",
+            "log.showSignature=false",
+            "show",
+            "--no-patch",
+            "--no-color",
+            &format,
+            commit,
+            "--",
+        ],
+    )?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 enum Bounded {
     Complete(Vec<u8>),
     Exceeded,
@@ -1829,6 +2089,157 @@ mod containment_tests {
                 ("submodule".to_string(), "different, and not a regular file"),
                 ("tool.sh".to_string(), "different file mode"),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod added_line_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn repo(files: &[(&str, &[u8])]) -> (TempDir, String) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        let base = commit(root, files);
+        (temp, base)
+    }
+
+    /// Write `files` (empty content deletes the path) and commit them.
+    fn commit(root: &Path, files: &[(&str, &[u8])]) -> String {
+        for (path, content) in files {
+            if content.is_empty() {
+                fs::remove_file(root.join(path)).unwrap();
+            } else {
+                fs::write(root.join(path), content).unwrap();
+            }
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "change", "--allow-empty"]);
+        git_output(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn added_lines_are_a_per_line_multiset_that_ignores_whitespace_blanks_and_moves() {
+        let base = b"fn a() {\n}\n\nfn b() {\n}\n";
+        // `fn b` moves above `fn a`, a second closing brace and a new
+        // function arrive, and whitespace changes on a line already there.
+        let candidate = b"fn b() {\n}\n\n  fn   a() {  \n}\n\n\nfn c() {\n    call();\n}\n";
+        let added = added_lines(base, candidate);
+        let mut added: Vec<(String, usize)> = added.into_iter().collect();
+        added.sort();
+        assert_eq!(
+            added,
+            vec![
+                ("call();".to_string(), 1),
+                ("fn c() {".to_string(), 1),
+                ("}".to_string(), 1),
+            ]
+        );
+        assert_eq!(normalize_line("\t let  x =\t1; \r"), "let x = 1;");
+        assert!(line_counts(b"\n  \n\t\n").is_empty());
+    }
+
+    #[test]
+    fn a_landing_that_drops_added_lines_is_reported_per_file() {
+        let (temp, base) = repo(&[
+            ("kept.txt", b"one\n"),
+            ("partial.txt", b"head\ntail\n"),
+            ("gone.txt", b"start\n"),
+            ("image.bin", b"\0\x01old"),
+        ]);
+        let root = temp.path();
+        git(root, &["checkout", "-q", "-b", "candidate"]);
+        let candidate = commit(
+            root,
+            &[
+                ("kept.txt", b"one\ntwo\n"),
+                (
+                    "partial.txt",
+                    b"head\nadded one\nadded two\nadded three\ntail\n",
+                ),
+                ("gone.txt", b"start\nnew line\n"),
+                ("image.bin", b"\0\x01new"),
+            ],
+        );
+        git(root, &["checkout", "-q", "trunk"]);
+        // The landing keeps kept.txt as the candidate wrote it, re-indents one
+        // added line and drops another, deletes gone.txt, and changes the
+        // binary file again.
+        let landed = commit(
+            root,
+            &[
+                ("kept.txt", b"one\ntwo\n"),
+                ("partial.txt", b"head\n    added one\nadded three\ntail\n"),
+                ("gone.txt", b""),
+                ("image.bin", b"\0\x01other"),
+            ],
+        );
+        let survival = added_line_survival(root, &base, &candidate, &landed).unwrap();
+        assert_eq!(survival.files_checked, 4);
+        assert_eq!(
+            survival.dropped,
+            vec![
+                DroppedFile {
+                    path: "gone.txt".to_string(),
+                    lines_added: 1,
+                    lines_missing: 1,
+                    absent: true,
+                },
+                DroppedFile {
+                    path: "partial.txt".to_string(),
+                    lines_added: 3,
+                    lines_missing: 1,
+                    absent: false,
+                },
+            ]
+        );
+        assert_eq!(survival.not_compared, vec!["image.bin".to_string()]);
+    }
+
+    #[test]
+    fn a_landing_that_holds_every_added_line_reports_nothing() {
+        let (temp, base) = repo(&[("notes.txt", b"a\nb\n")]);
+        let root = temp.path();
+        git(root, &["checkout", "-q", "-b", "candidate"]);
+        let candidate = commit(root, &[("notes.txt", b"a\nnew\nb\n")]);
+        // The candidate itself, and a later commit that keeps its line and
+        // adds others, both hold everything it added.
+        let survival = added_line_survival(root, &base, &candidate, &candidate).unwrap();
+        assert_eq!(
+            survival,
+            AddedLineSurvival {
+                files_checked: 1,
+                ..Default::default()
+            }
+        );
+        let later = commit(
+            root,
+            &[("notes.txt", b"z\na\nnew\nb\n"), ("more.txt", b"x\n")],
+        );
+        let survival = added_line_survival(root, &base, &candidate, &later).unwrap();
+        assert_eq!(
+            survival,
+            AddedLineSurvival {
+                files_checked: 1,
+                ..Default::default()
+            }
         );
     }
 }

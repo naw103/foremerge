@@ -3,6 +3,7 @@ use crate::cloud::{self, CloudEnqueueRequest, CloudMutationAttempt, RoutedMutati
 use crate::conflict::{self, IntentCandidate};
 use crate::db::Store;
 use crate::git;
+use crate::hooks;
 use crate::model::*;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -2790,12 +2791,10 @@ impl Foremerge {
         // squash or rebase merge writes new commits, so when it fails the
         // landing may still hold the accepted work; accept it only when
         // content proves every change the candidate made is there.
-        let integration = if git::is_ancestor(&worktree, accepted_commit, &commit)? {
+        let mut integration = if git::is_ancestor(&worktree, accepted_commit, &commit)? {
             IntegrationEvidence {
                 method: "ancestor".to_string(),
-                merge_bases: Vec::new(),
-                paths_checked: None,
-                paths_with_other_changes: Vec::new(),
+                ..IntegrationEvidence::default()
             }
         } else {
             match git::content_containment(&worktree, accepted_commit, &commit)? {
@@ -2804,6 +2803,7 @@ impl Foremerge {
                     merge_bases: contained.merge_bases,
                     paths_checked: Some(contained.paths_checked),
                     paths_with_other_changes: contained.paths_with_other_changes,
+                    ..IntegrationEvidence::default()
                 },
                 Err(refusal) => bail!(
                     "TARGET_DIVERGED: recorded integration commit {commit} does not contain the accepted candidate {accepted_commit}. It is not a descendant of it, and it does not hold the candidate's changes by content: {refusal}. {remedy}",
@@ -2811,6 +2811,20 @@ impl Foremerge {
                 ),
             }
         };
+        // Containment is settled; what follows only informs. Neither check can
+        // refuse the record or change what it does, and a check that cannot
+        // run says so in the evidence instead of failing the call.
+        let added_lines = added_lines_check(&worktree, &changeset, accepted_commit, &commit);
+        integration.intent_trailers =
+            git::commit_trailers(&worktree, &commit, hooks::TRAILER_KEY).unwrap_or_default();
+        let mut warnings = Vec::new();
+        warnings.extend(dropped_lines_warning(&added_lines, &commit));
+        warnings.extend(intent_trailer_warning(
+            &integration.intent_trailers,
+            &changeset.intent_id,
+            &commit,
+        ));
+        integration.added_lines = Some(added_lines);
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let fresh = changeset_by_id(&tx, changeset_id)?;
@@ -2877,7 +2891,9 @@ impl Foremerge {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_changeset(changeset_id)
+        let mut recorded = self.get_changeset(changeset_id)?;
+        recorded.warnings = warnings;
+        Ok(recorded)
     }
 
     /// Close the agent's own work that will not continue. Allowed in every
@@ -2991,9 +3007,7 @@ impl Foremerge {
                 if git::is_ancestor(&git_dir, &candidate_commit, &landed_commit)? {
                     Some(IntegrationEvidence {
                         method: "ancestor".to_string(),
-                        merge_bases: Vec::new(),
-                        paths_checked: None,
-                        paths_with_other_changes: Vec::new(),
+                        ..IntegrationEvidence::default()
                     })
                 } else {
                     match git::content_containment(&git_dir, &candidate_commit, &landed_commit)? {
@@ -3002,6 +3016,7 @@ impl Foremerge {
                             merge_bases: contained.merge_bases,
                             paths_checked: Some(contained.paths_checked),
                             paths_with_other_changes: contained.paths_with_other_changes,
+                            ..IntegrationEvidence::default()
                         }),
                         Err(refusal) => bail!(
                             "TARGET_DIVERGED: {landed_ref} ({landed_commit}) does not contain this intent's published candidate {candidate_commit} (ChangeSet {}). It is not a descendant of it, and it does not hold the candidate's changes by content: {refusal}. {remedy}",
@@ -5864,6 +5879,133 @@ fn ensure_validation_root(requested: &std::path::Path, root: &std::path::Path) -
         );
     }
     Ok(())
+}
+
+/// The post-condition on a recorded integration: whether the lines the
+/// accepted ChangeSet added are still in `commit`.
+///
+/// The lines are measured from the ChangeSet's recorded diff base, the same
+/// base its `diff_hash` covers. It never fails: a ChangeSet that records no
+/// base, or a Git failure, comes back as `skipped` with the reason, because
+/// this check only informs and must not stand between the caller and the
+/// record.
+fn added_lines_check(
+    worktree: &Path,
+    changeset: &ChangeSet,
+    accepted_commit: &str,
+    commit: &str,
+) -> AddedLinesCheck {
+    let skipped = |base: Option<String>, reason: String| AddedLinesCheck {
+        base,
+        skipped: Some(reason),
+        ..AddedLinesCheck::default()
+    };
+    let git = &changeset.provenance["git"];
+    // The recorded base is the base of the published candidate. Acceptance
+    // pins that same commit, so this holds; if it ever did not, the recorded
+    // diff would describe some other commit.
+    if let Some(candidate) = git["candidate"].as_str() {
+        if candidate != accepted_commit {
+            return skipped(
+                None,
+                format!(
+                    "the ChangeSet's recorded diff is for {candidate}, not the accepted commit {accepted_commit}"
+                ),
+            );
+        }
+    }
+    let base = match changeset.base_ref.as_deref() {
+        Some(base) => base.to_string(),
+        None => match git["base_resolution"].as_str() {
+            Some("root_commit") => match git::empty_tree_id(worktree) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    return skipped(
+                        None,
+                        format!("the empty tree could not be named: {error:#}"),
+                    );
+                }
+            },
+            resolution => {
+                return skipped(
+                    None,
+                    format!(
+                        "the ChangeSet records no diff base (base_resolution {}), so the lines it added are not known",
+                        resolution.unwrap_or("absent")
+                    ),
+                );
+            }
+        },
+    };
+    match git::added_line_survival(worktree, &base, accepted_commit, commit) {
+        Ok(survival) => AddedLinesCheck {
+            base: Some(base),
+            files_checked: survival.files_checked,
+            dropped: survival
+                .dropped
+                .into_iter()
+                .map(|file| DroppedLines {
+                    path: file.path,
+                    lines_added: file.lines_added,
+                    lines_missing: file.lines_missing,
+                    absent: file.absent,
+                })
+                .collect(),
+            not_compared: survival.not_compared,
+            skipped: None,
+        },
+        Err(error) => skipped(Some(base), format!("the check could not run: {error:#}")),
+    }
+}
+
+/// The `dropped_lines` warning for a recorded integration, when the check
+/// found any.
+fn dropped_lines_warning(check: &AddedLinesCheck, commit: &str) -> Option<String> {
+    const SHOWN: usize = 10;
+    if check.dropped.is_empty() {
+        return None;
+    }
+    let missing: usize = check.dropped.iter().map(|file| file.lines_missing).sum();
+    let added: usize = check.dropped.iter().map(|file| file.lines_added).sum();
+    let mut files = check
+        .dropped
+        .iter()
+        .take(SHOWN)
+        .map(|file| {
+            if file.absent {
+                format!(
+                    "{} ({} of {} missing; the file is absent)",
+                    file.path, file.lines_missing, file.lines_added
+                )
+            } else {
+                format!(
+                    "{} ({} of {} missing)",
+                    file.path, file.lines_missing, file.lines_added
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if check.dropped.len() > SHOWN {
+        files.push_str(&format!(", and {} more", check.dropped.len() - SHOWN));
+    }
+    Some(format!(
+        "dropped_lines: integration commit {commit} lacks {missing} of the {added} line(s) this ChangeSet added to {count} file(s): {files}. The integration is recorded and nothing else changed: this is advisory. Lines can change for good reasons between acceptance and integration, such as a later edit, a rename or a reformat, so read those files before treating it as lost work. Whitespace-only differences and blank lines do not count. provenance.integration.added_lines has the detail.",
+        count = check.dropped.len(),
+    ))
+}
+
+/// The `intent_trailer_mismatch` warning, when the integration commit carries
+/// `Foremerge-Intent` trailers and none names the intent being recorded.
+fn intent_trailer_warning(trailers: &[String], intent_id: &str, commit: &str) -> Option<String> {
+    if trailers.is_empty() || trailers.iter().any(|value| value == intent_id) {
+        return None;
+    }
+    Some(format!(
+        "intent_trailer_mismatch: integration commit {commit} carries {key}: {named}, and this ChangeSet's intent is {intent_id}. The integration is recorded: the trailer is provenance, not attestation, since anyone writing a commit message can add one, and a commit that lands several intents' work may name only some of them. Check that {commit} is the commit this work landed in rather than a later one that merely contains it.",
+        key = hooks::TRAILER_KEY,
+        named = trailers.join(", "),
+    ))
 }
 
 /// Refuse a ledger bound to another repository, reading it without writing to

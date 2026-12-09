@@ -1242,9 +1242,13 @@ pub struct ChangeSet {
     pub open_conflicts: Option<OpenConflicts>,
     /// Advisory notes about the call that returned this ChangeSet. On
     /// `accept_changeset`, set when the intent was accepted past an OPEN or
-    /// COORDINATING finding it has not assessed. Never a refusal: the gates
-    /// decide exactly as they would without it. Absent on stored records and
-    /// other reads.
+    /// COORDINATING finding it has not assessed. On `record_commit`, entries
+    /// starting `dropped_lines` when the commit seems to lack lines the
+    /// accepted ChangeSet added, and `intent_trailer_mismatch` when its
+    /// `Foremerge-Intent` trailers name only other intents; the evidence
+    /// behind them stays in `provenance.integration`. Never a refusal: the
+    /// gates decide exactly as they would without it. Absent on stored records
+    /// and other reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1434,7 +1438,7 @@ pub fn file_scope_covers(key: &str, path: &str) -> bool {
 /// candidate. `record_commit` stores it in the ChangeSet's
 /// `provenance.integration`, so every later read returns it, and in the
 /// `changeset.committed` event, which is the immutable copy.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntegrationEvidence {
     /// `ancestor` when the accepted commit is in the integration commit's
     /// history. `content` when it is not, because a squash or rebase merge
@@ -1452,6 +1456,66 @@ pub struct IntegrationEvidence {
     /// other changes, such as edits that reached the target branch first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths_with_other_changes: Vec<String>,
+    /// Whether the lines the accepted ChangeSet added are still in the
+    /// integration commit. Recorded by `record_commit`, whichever `method`
+    /// showed containment; absent on records made before it existed and on
+    /// work closed as landed. Advisory: what it finds is a warning, never a
+    /// refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<AddedLinesCheck>,
+    /// The values of the integration commit's `Foremerge-Intent` trailers, in
+    /// order. Provenance, not attestation: anyone who writes a commit message
+    /// can write one, the opt-in `prepare-commit-msg` hook included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intent_trailers: Vec<String>,
+}
+
+/// The post-condition `record_commit` checks on an integration commit: every
+/// line the accepted ChangeSet added must still be there.
+///
+/// A line counts as added when the accepted commit holds more copies of it
+/// than the ChangeSet's recorded base did, and as present when the
+/// integration commit's version of the file holds at least that many copies
+/// (a multiset comparison per file). Lines are compared with leading and
+/// trailing whitespace removed and every inner run of whitespace read as one
+/// space, so re-indenting or re-spacing a line is not a drop; blank lines are
+/// not counted at all. Lines are matched within the same path, so a file
+/// renamed after acceptance reads as dropped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddedLinesCheck {
+    /// The commit, or for a root commit the empty tree, that the added lines
+    /// were measured from: the ChangeSet's recorded diff base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// How many files the ChangeSet changed and left as regular files. Each
+    /// one holds every line it added unless `dropped` or `not_compared`
+    /// lists it.
+    pub files_checked: usize,
+    /// Files whose added lines are not all in the integration commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<DroppedLines>,
+    /// Files that could not be compared line by line: binary, over the
+    /// comparison budget, or no longer a regular file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_compared: Vec<String>,
+    /// Set when the check could not run at all, with the reason. The
+    /// integration is recorded regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+/// One file in which the integration commit lacks lines the ChangeSet added.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DroppedLines {
+    pub path: String,
+    /// Lines the ChangeSet added to this file, blank lines not counted.
+    pub lines_added: usize,
+    /// How many of them the integration commit's version does not hold.
+    pub lines_missing: usize,
+    /// The path is absent from the integration commit, so every added line
+    /// is missing. A rename after acceptance looks like this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub absent: bool,
 }
 
 /// A snapshot of the OPEN or COORDINATING conflicts touching one intent.
