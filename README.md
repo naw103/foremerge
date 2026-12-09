@@ -476,6 +476,7 @@ adapters over the same database.
 | `accept_changeset` | Apply final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual Git integration commit |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and blockers |
+| `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
 | `get_intent` | Read one intent and current conflict snapshot |
 | `get_changeset` | Read one ChangeSet and Git/provenance state |

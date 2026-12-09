@@ -42,7 +42,7 @@ integrate with ordinary Git or a pull request
 record the integration commit
 ```
 
-The complete lifecycle and core read parity are available through 18 MCP tools:
+The complete lifecycle and core read parity are available through 19 MCP tools:
 
 - `accept_changeset`
 - `check_conflicts`
@@ -52,6 +52,7 @@ The complete lifecycle and core read parity are available through 18 MCP tools:
 - `get_changeset`
 - `get_intent`
 - `list_agents`
+- `mark_waiting`
 - `publish_changeset`
 - `publish_intent`
 - `query_work`
@@ -89,7 +90,7 @@ foremerge checks set|list|remove
 foremerge validation-exclusions show|set
 foremerge agent register|list
 foremerge intent publish|show
-foremerge work claim|query|start|watch|discard
+foremerge work claim|query|start|adopt|wait|resume|watch|discard
 foremerge conflicts check|list|detections|resolve
 foremerge changeset publish|show|attempts|validate|accept|commit
 foremerge coordinate send|inbox
@@ -122,16 +123,20 @@ text; `--json` returns the same typed report in the standard envelope.
 complete, but each list holds at most 25 entries and the report says how many
 it left out (`agents_omitted`, `claims_omitted`, `conflicts_omitted`, and
 `omitted` on each intent and ChangeSet group). The intent groups share one
-limit: work whose agent is still calling Foremerge, or that holds a live
-claim, comes first, then the rest newest first. COMMITTED and DISCARDED
-intents are counted and not listed. Conflicts are listed when they are HIGH or
-when an unfinished party's agent is still there, HIGH ones first, within the
-same limit; those below HIGH where no party is attended are only counted, in
-`conflicts_on_stopped_work`, and clear when that work is closed with
-`discard_work`. A listed conflict names each party's agent and intent and the
-overlapping scope; `get_intent` has each party's full scope list. Use
-`query_work`, `list_agents`, and `foremerge conflicts list --status OPEN` and
-`--status COORDINATING` for the entries a list left out.
+limit: attended work comes first, then the rest newest first. Work is
+attended when something happened on it within two hours, it holds a live
+claim, or it is finished work waiting on a human; see
+[Conflict detection](conflict-detection.md#work-nobody-is-doing-any-more).
+Work waiting on a human carries `waiting_on_human`, with how long it has
+waited, and each group counts it. COMMITTED and DISCARDED intents are counted
+and not listed. Conflicts are listed when they are HIGH or when an unfinished
+party is attended, HIGH ones first, within the same limit; those below HIGH
+where no party is attended are only counted, in `conflicts_on_stopped_work`,
+and clear when that work is closed with `discard_work`. A listed conflict
+names each party's agent and intent and the overlapping scope; `get_intent`
+has each party's full scope list. Use `query_work`, `list_agents`, and
+`foremerge conflicts list --status OPEN` and `--status COORDINATING` for the
+entries a list left out.
 
 ## Agent registration
 

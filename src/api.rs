@@ -188,6 +188,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/intents/{id}/assessments", get(list_assessments))
         .route("/v1/work", get(query_work))
         .route("/v1/work/{id}/start", post(start_work))
+        .route("/v1/work/{id}/wait", post(wait_work))
+        .route("/v1/work/{id}/resume", post(resume_work))
         .route("/v1/work/{id}/discard", post(discard_work))
         .route("/v1/conflicts", get(list_conflicts))
         .route("/v1/conflicts/check", post(check_conflicts))
@@ -505,6 +507,38 @@ async fn start_work(
     let service = state.service;
     Ok(success(
         api_blocking(move || service.start_work(&request.agent_id, &id)).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitAction {
+    agent_id: String,
+    reason: String,
+}
+
+async fn wait_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<WaitAction>,
+) -> ApiResult<IntentDetail> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || service.mark_waiting(&request.agent_id, &id, &request.reason)).await?,
+    ))
+}
+
+async fn resume_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<AgentAction>,
+) -> ApiResult<IntentDetail> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || service.resume_work(&request.agent_id, &id)).await?,
     ))
 }
 
@@ -1093,5 +1127,93 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    }
+
+    #[tokio::test]
+    async fn work_can_be_marked_as_waiting_and_resumed_over_http() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = service
+            .register_agent(RegisterAgentRequest {
+                name: "reviewed".into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap()
+            .agent;
+        let intent = service
+            .publish_intent(PublishIntentRequest {
+                agent_id: agent.id.clone(),
+                task: "reviewed".into(),
+                summary: "Tune the voice loop".into(),
+                rationale: None,
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("file", "src/voice.rs"),
+                    Operation::Modify,
+                )],
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent;
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: vec![Scope::new("file", "src/voice.rs")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        service.start_work(&agent.id, &intent.id).unwrap();
+        let state = ApiState {
+            service,
+            token: Some("secret".to_string()),
+        };
+        let post = |path: String, body: Value| {
+            let state = state.clone();
+            async move {
+                let response = router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("authorization", "Bearer secret")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+
+        let (status, body) = post(
+            format!("/v1/work/{}/wait", intent.id),
+            json!({ "agent_id": agent.id, "reason": "review of pull request 61" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["waiting_on_human"]["source"], "marked");
+        assert_eq!(body["data"]["intent"]["status"], "IN_PROGRESS");
+
+        let (status, body) = post(
+            format!("/v1/work/{}/resume", intent.id),
+            json!({ "agent_id": agent.id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"].get("waiting_on_human").is_none(), "{body}");
+
+        let (status, body) = post(
+            format!("/v1/work/{}/resume", intent.id),
+            json!({ "agent_id": agent.id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_TRANSITION");
     }
 }

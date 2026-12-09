@@ -78,6 +78,8 @@ The machine-readable form of this contract is
 | `POST` | `/v1/changesets/{id}/commit` | Record the durable integration Git ref |
 | `POST` | `/v1/coordinate` | Store an agent-to-agent coordination message |
 | `POST` | `/v1/work/{id}/start` | Mark an intent in progress |
+| `POST` | `/v1/work/{id}/wait` | Mark finished work as waiting on a human |
+| `POST` | `/v1/work/{id}/resume` | End a wait marked on your own work |
 | `POST` | `/v1/work/{id}/discard` | Discard speculative work |
 
 ## Health
@@ -194,6 +196,29 @@ The response envelope contains:
 
 Conflict detection is part of publication, so a client does not need a second
 request to learn about existing incompatible work.
+
+Two optional fields describe an entry's state. `owner_stopped_since` marks work
+nobody has touched for two hours, with the time it was last active; it needs no
+assessment unless a HIGH conflict against it is listed. `waiting_on_human`
+marks finished work waiting on a person, a review or a commit, and is never
+stopped: findings against it are recorded and it is assessed like live work.
+
+```json
+"waiting_on_human": {
+  "source": "accepted",
+  "since": "2026-12-05T16:31:07+00:00",
+  "waited_seconds": 5400,
+  "reason": "ChangeSet chg_... was accepted; its landing commit has not been recorded yet (record_commit)",
+  "changeset_id": "chg_..."
+}
+```
+
+`source` is `accepted` for an `ACCEPTED` intent whose landing commit is not
+recorded yet, and `marked` for work its owner marked with
+`POST /v1/work/{id}/wait`. `GET /v1/intents/{id}` carries the same two fields
+at the top of `data`, and `GET /v1/status` carries `waiting_on_human` on each
+listed intent and a count on each group. See
+[Conflict detection](conflict-detection.md#finished-work-waiting-on-a-human).
 
 When there is something to say about the intent itself, `data` also carries
 `warnings`, a list of strings. An intent with no scopes is published with a
@@ -401,6 +426,32 @@ publish returned none.
 Discarding records the speculative outcome; it does not delete history or Git
 objects. The `reason` must be non-empty: an empty or whitespace-only reason is
 rejected with `INVALID_INPUT` (a breaking change in 0.2.0).
+
+## Mark finished work as waiting on a human
+
+Finished work that waits on a review or a human commit stays open, and its
+owner marks it so that it is never treated as stopped work, as
+`foremerge work wait` and the `mark_waiting` MCP tool do:
+
+```bash
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/wait" \
+  -d '{"agent_id":"agt_REPLACE_ME","reason":"review of pull request 61"}' | jq .
+
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/resume" \
+  -d '{"agent_id":"agt_REPLACE_ME"}' | jq .
+```
+
+Only the owner may mark or resume (`403` with `FORBIDDEN` otherwise). Marking
+is allowed in `IN_PROGRESS`, `PROVISIONAL` and `VALIDATED` and keeps the
+intent's status; any other state returns `422` with `INVALID_TRANSITION`,
+including `ACCEPTED`, which already counts as waiting. An empty `reason`
+returns `400` with `INVALID_INPUT`. Marking again replaces the reason and
+restarts the wait. Resuming work that is not marked returns `422` with
+`INVALID_TRANSITION`. A claim on the intent also resumes it, and committing or
+discarding it ends the wait; publishing a ChangeSet revision does not. Both
+responses are the intent view `GET /v1/intents/{id}` returns.
 
 ## Publish a ChangeSet
 

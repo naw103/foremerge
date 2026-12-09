@@ -60,6 +60,25 @@ changes when they are called out here with a migration note.
   before this change through the token match keeps its old conflict, keyed on
   the publishing side's scope, and a new conflict for the pair is keyed on the
   member.
+- Finished work waiting on a person, such as a review or a commit a human will
+  make, now has a state of its own, `waiting_on_human`, and is never treated as
+  stopped work. Left open, it used to read as stopped once its lease lapsed and
+  nothing happened on it for two hours: findings below HIGH against it were
+  dropped and another agent could adopt it. In one repository's history 43% of
+  the findings dropped this way were against work with a published ChangeSet.
+  Its owner marks it with `mark_waiting` (CLI: `foremerge work wait`; HTTP:
+  `POST /v1/work/{id}/wait`), with a reason, in IN_PROGRESS, PROVISIONAL or
+  VALIDATED. The intent keeps its status; the mark is an `intent.waiting`
+  event, so the ledger schema is unchanged. An ACCEPTED intent counts as
+  waiting with no call, until its landing commit is recorded. Findings against
+  waiting work are recorded and it asks for an assessment like live work.
+  `related_work`, `get_intent` and `status` show it with where the wait comes
+  from, when it began, how long it has waited, the reason and the current
+  ChangeSet, and `status` lists it for as long as it lasts. Adoption refuses
+  it. The wait ends when the intent is committed or discarded, or when its
+  owner resumes it (`mark_waiting` with `waiting: false`; CLI:
+  `foremerge work resume`; HTTP: `POST /v1/work/{id}/resume`; or a claim on
+  it). Nothing ends it on a timer.
 
 ### Changed
 
@@ -112,6 +131,26 @@ changes when they are called out here with a migration note.
 - `docs/limitations.md` now says what acceptance does not check about scope
   conformance: the scope check reports drift and unmet scopes without gating
   anything, and symbols, routes and other non-file scopes are not compared.
+- Accepted work is compared against new work again. It was left out of every
+  comparison, so an intent published while accepted work waited to land got
+  no `related_work` entry and no finding for it, not even a HIGH one, although
+  its code was not on the trunk yet. A HIGH finding against accepted work now
+  gates the later intent's acceptance like any other. A what-if
+  `check_conflicts` compares against it too.
+- Whether work has stopped is now measured per intent, not per agent, and
+  counts more than an agent's own writes. Claims and lease renewals,
+  assessments, ChangeSets, and validation runs on an intent keep it live; a
+  validation run counts whoever ran it and whether it passed. An agent busy on
+  another intent, or one that only sends messages or reads, no longer keeps an
+  untouched intent live, and a long check loop no longer reads as stopped. The
+  two-hour threshold is unchanged. An intent's `updated_at` now moves with this
+  activity, and `owner_stopped_since` is the time the intent was last active
+  rather than its agent's last call. Findings skipped against a stopped intent
+  are recorded by the next activity on that intent, or an adoption; an agent's
+  call about other work no longer records them. `work adopt` applies the same
+  test, refuses work active within two hours or waiting on a human, and still
+  requires the owning agent itself to be silent. `stranded` in `status` follows
+  it.
 
 ### Fixed
 
@@ -129,6 +168,7 @@ changes when they are called out here with a migration note.
   always held one conflict; only the response changes. When several overlaps
   reach one conflict, the strongest is now the one recorded first, so an
   asserted HIGH is never stored only as an observation of a MEDIUM conflict.
+
 
 ## [0.7.0] - 2026-11-12
 

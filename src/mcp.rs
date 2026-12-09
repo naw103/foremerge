@@ -709,6 +709,20 @@ struct IdToolRequest {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct MarkWaitingToolRequest {
+    agent_id: String,
+    intent_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "waiting_by_default")]
+    waiting: bool,
+}
+
+fn waiting_by_default() -> bool {
+    true
+}
+
 async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
@@ -898,6 +912,25 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "list_agents" => {
             let service = service.clone();
             mcp_blocking(move || service.list_agents().and_then(to_value)).await
+        }
+        "mark_waiting" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<MarkWaitingToolRequest>("mark_waiting", arguments)
+                    .and_then(|request| {
+                        if request.waiting {
+                            service.mark_waiting(
+                                &request.agent_id,
+                                &request.intent_id,
+                                request.reason.as_deref().unwrap_or_default(),
+                            )
+                        } else {
+                            service.resume_work(&request.agent_id, &request.intent_id)
+                        }
+                    })
+                    .and_then(to_value)
+            })
+            .await
         }
         "get_intent" => {
             let service = service.clone();
@@ -1354,7 +1387,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "check_conflicts",
             "Check intent conflicts",
-            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent from INTENT through VALIDATED, excluding ACCEPTED, COMMITTED and DISCARDED; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true when the ids are per-call eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
+            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent that is not COMMITTED or DISCARDED, ACCEPTED work waiting on its commit included; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true when the ids are per-call eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
             json!({
                 "agent_id": { "type": "string", "description": "Optional caller agent id. Informational only; it does not change which work is compared." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "A published intent (int_...) to check. Provide this or intent." },
@@ -1374,7 +1407,7 @@ pub fn tool_catalog() -> Vec<Value> {
                 "intent_id": { "type": "string", "description": "Your intent (int_...) that the claims belong to." },
                 "scopes": { "type": "array", "items": scope.clone(), "minItems": 1, "description": "The scopes to claim. Use the scopes declared on the intent; operations are not repeated here." },
                 "reason": { "type": "string", "description": "Optional note shown to other agents explaining why you hold the claim." },
-                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew." }
+                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew, and ask for longer before a long run or wait." }
             }),
             &["agent_id", "intent_id", "scopes"],
             false,
@@ -1398,7 +1431,7 @@ pub fn tool_catalog() -> Vec<Value> {
         with_destructive_hint(tool(
             "discard_work",
             "Discard work",
-            "Close one of your own intents that you will not take through accept_changeset. Call it before you stop working, whenever the intent is still open: an intent never closes itself, and an open one is compared against every later intent on the same scopes. Two cases. Work that will not be finished, for example a duplicate or work another agent took over: pass a reason. Work that reached Git without a passing named check, so it cannot be accepted: pass landed_ref as well, naming the commit or branch it landed in. Either way it sets the intent to DISCARDED, releases all of its active claims, and dismisses its OPEN or COORDINATING conflicts so they stop blocking the other party. With landed_ref the commit is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED: nothing here says the work was verified. The history stays in the event log, but a discarded intent cannot be resumed; publish a new intent instead. Only the owner may discard, and not once the intent is ACCEPTED, COMMITTED or already DISCARDED. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict instead.",
+            "Close one of your own intents that you will not take through accept_changeset. Call it before you stop working, whenever the intent is still open and will not land: an intent never closes itself, and an open one is compared against every later intent on the same scopes. Finished work waiting on review or a human commit stays open: use mark_waiting for it instead. Two cases. Work that will not be finished, for example a duplicate or work another agent took over: pass a reason. Work that reached Git without a passing named check, so it cannot be accepted: pass landed_ref as well, naming the commit or branch it landed in. Either way it sets the intent to DISCARDED, releases all of its active claims, and dismisses its OPEN or COORDINATING conflicts so they stop blocking the other party. With landed_ref the commit is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED: nothing here says the work was verified. The history stays in the event log, but a discarded intent cannot be resumed; publish a new intent instead. Only the owner may discard, and not once the intent is ACCEPTED, COMMITTED or already DISCARDED. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict instead.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "The intent (int_...) to discard." },
@@ -1421,7 +1454,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "get_intent",
             "Get an intent",
-            "Read one intent by id, with its owning agent and the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity). Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
+            "Read one intent by id, with its owning agent and the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity). Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
             json!({ "id": { "type": "string", "minLength": 1, "description": "The intent id (int_...)." } }),
             &["id"],
             true,
@@ -1435,6 +1468,20 @@ pub fn tool_catalog() -> Vec<Value> {
             &[],
             true,
             true,
+        ),
+        tool(
+            "mark_waiting",
+            "Mark finished work as waiting on a human",
+            "Before you stop, mark your own finished intent as waiting on a person, such as a review or a human commit. Unmarked open work with a lapsed lease and two quiet hours reads as stopped: findings below HIGH against it are dropped and it can be adopted. Marked work never is: findings against it are recorded, later agents see it in related_work as waiting_on_human, status shows how long it has waited, and adoption refuses it. For IN_PROGRESS, PROVISIONAL or VALIDATED intents; ACCEPTED ones count as waiting until record_commit. The status is kept. waiting false, or claim_work on it, resumes it. Returns the intent with waiting_on_human.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "Your intent (int_...)." },
+                "reason": { "type": "string", "description": "What the work waits for, shown to other agents, for example review of pull request 61. Required when waiting is true." },
+                "waiting": { "type": "boolean", "default": true, "description": "true marks the work as waiting; false resumes it." }
+            }),
+            &["agent_id", "intent_id"],
+            false,
+            false,
         ),
         tool(
             "publish_changeset",
@@ -1900,6 +1947,7 @@ mod tests {
                 "get_changeset",
                 "get_intent",
                 "list_agents",
+                "mark_waiting",
                 "publish_changeset",
                 "publish_intent",
                 "query_work",
@@ -2008,6 +2056,104 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("agt_")
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_waiting_marks_and_resumes_finished_work() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let call = |name: &str, arguments: Value| {
+            let service = service.clone();
+            let name = name.to_string();
+            async move {
+                handle_message(
+                    &service,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                )
+                .await
+                .unwrap()["result"]
+                    .clone()
+            }
+        };
+        let agent = call("register_agent", json!({ "name": "reviewed" })).await;
+        let agent_id = agent["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let intent = call(
+            "publish_intent",
+            json!({
+                "agent_id": agent_id,
+                "task": "reviewed",
+                "summary": "Tune the voice loop",
+                "scopes": [{ "kind": "file", "key": "src/voice.rs", "operation": "modify" }]
+            }),
+        )
+        .await;
+        let intent_id = intent["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let claimed = call(
+            "claim_work",
+            json!({
+                "agent_id": agent_id,
+                "intent_id": intent_id,
+                "scopes": [{ "kind": "file", "key": "src/voice.rs" }]
+            }),
+        )
+        .await;
+        assert_eq!(claimed["isError"], false, "{claimed}");
+        call(
+            "start_work",
+            json!({ "agent_id": agent_id, "intent_id": intent_id }),
+        )
+        .await;
+
+        let missing_reason = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id }),
+        )
+        .await;
+        assert_eq!(missing_reason["isError"], true, "{missing_reason}");
+        assert!(
+            missing_reason["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("INVALID_INPUT")
+        );
+
+        let marked = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id, "reason": "human commit" }),
+        )
+        .await;
+        assert_eq!(marked["isError"], false, "{marked}");
+        assert_eq!(
+            marked["structuredContent"]["waiting_on_human"]["reason"],
+            "human commit"
+        );
+        let shown = call("get_intent", json!({ "id": intent_id })).await;
+        assert_eq!(
+            shown["structuredContent"]["waiting_on_human"]["source"],
+            "marked"
+        );
+
+        let resumed = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id, "waiting": false }),
+        )
+        .await;
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        assert!(
+            resumed["structuredContent"]
+                .get("waiting_on_human")
+                .is_none()
         );
     }
 
