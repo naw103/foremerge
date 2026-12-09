@@ -358,12 +358,20 @@ impl Interaction {
 /// One overlapping scope between two intents, stated as fact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopeOverlapView {
+    /// Your declared scope, or for a containment match the scope inside the
+    /// container (the member, the file), whichever side declared it.
     pub scope: Scope,
     pub your_operation: Operation,
     pub their_operation: Operation,
     pub interaction: Interaction,
-    /// False when either side's operation was inferred from prose.
+    /// False when either side's operation was inferred from prose, when the
+    /// scopes matched loosely, or when a containment match's container is
+    /// not being destroyed.
     pub asserted: bool,
+    /// Set for a containment match: the declared class or directory that
+    /// contains `scope`. Either side may have declared it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contained_in: Option<Scope>,
 }
 
 /// Another agent's active intent surfaced for the caller to assess.

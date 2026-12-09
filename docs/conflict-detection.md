@@ -53,13 +53,17 @@ Claim overlap is a separate deterministic warning.
 
 A finding is **asserted** when both sides *declared* an operation on the *same
 full scope*. That is a fact derived from two declarations, so Foremerge states
-it and may reach HIGH.
+it and may reach HIGH. One containment match is asserted too: a destructive
+operation on a class or directory whose full scope contains the other side's
+scope (see [Containment](#containment)).
 
 Everything else is **surfaced**: reported for the agent to judge and capped
-below HIGH. Two cases qualify:
+below HIGH. Three cases qualify:
 
 - the scopes matched loosely rather than exactly, including a symbol matched
-  only by its name without its namespace; or
+  only by its name without its namespace;
+- one scope contains the other but the container's operation preserves what
+  is inside it; or
 - either operation was inferred from prose rather than declared.
 
 The reasoning is the same in both: the ambiguity that had to be resolved to
@@ -90,12 +94,21 @@ Anything inferred is marked `inferred: true` and can never assert.
 Foremerge scores every declared scope pair:
 
 1. The same full scope, such as `symbol:PaymentService` on both sides:
-   overlap score `1.0`. **Only this tier can assert.**
+   overlap score `1.0`. Asserted whenever both operations were declared.
 2. The same symbol name under a different namespace or path, where only the
    canonical alias matches: overlap score `0.9`.
 3. Same key across different kinds: overlap score `0.9`.
-4. Scope-key token Jaccard similarity of at least `0.66`: overlap score between
+4. One scope contains the other, a class its member or a directory a path
+   inside it: overlap score `0.9` when the full scopes nest, `0.8` when only
+   the canonical aliases do. Asserted only in the case described under
+   [Containment](#containment).
+5. Scope-key token Jaccard similarity of at least `0.66`: overlap score between
    `0.782` and `0.85`.
+
+Each pair of declared scopes takes the first tier it meets. Containment comes
+before the token tier because a class and its own method often pass both
+(`PaymentService` against `PaymentService::charge`); matched by containment,
+the finding names the method and can assert when the class is destroyed.
 
 Every symbol scope has two forms, and both compare case-insensitively with the
 kind included:
@@ -128,11 +141,76 @@ and, if it names a class method, suggest the `Class::method` spelling. They
 neither refuse nor rewrite the key. A namespace path such as
 `App.Services.Report` does not warn.
 
-Tier 3 compares keys case-insensitively. Tier 4 splits CamelCase before token
+Tier 3 compares keys case-insensitively. Tier 5 splits CamelCase before token
 comparison.
 
 The strongest interaction is reported once per pair of full scopes, so an
 intent declaring several related scopes does not produce a wall of findings.
+Several pairs can still reach one stored conflict, which is keyed on the
+intent pair, the kind and the scope the finding names. `publish_intent` lists
+such a conflict once in `conflicts`, and each `related_work` entry states one
+overlap per scope it names, the strongest: asserted first, then HIGH, then the
+closer match. Declaring one skill file against an intent that declares five
+copies of it gives one conflict and one overlap, not five of each.
+
+### Containment
+
+A shallow, fixed hierarchy, and nothing more:
+
+- A class contains its members. `symbol:X` contains `symbol:X::m` when `X` is
+  a strict prefix of the other key on a `::` boundary, so `Invoice` contains
+  `Invoice::total` and `Outer` contains `Outer::Inner::run`, but `Invoice` does
+  not contain `InvoiceLine::total`. A namespace separator (`\`, `/` or `.`) is
+  not a boundary, so `App\Billing` does not contain `App\Billing\Invoice`, and
+  `CheckoutController.checkout` is not read as a member of
+  `CheckoutController`; write `CheckoutController::checkout`.
+- A directory contains its files. `file:src/billing` and `file:src/billing/`
+  contain `file:src/billing/ledger.rs` and `file:src/billing/tax/`, compared
+  case-insensitively on a `/` boundary, so `file:src/a` does not contain
+  `file:src/ab.rs`.
+
+Both scopes must be the same kind. A file does not contain the symbols written
+in it, because telling which file holds a symbol needs a language adapter.
+Nothing follows dependencies, imports or calls, and no other kind has a
+hierarchy.
+
+The full scopes nest when the class or path is written the same way on both
+sides, after separators fold together. When only the canonical aliases nest,
+for example `App\Services\ConversationContextService` against
+`ConversationContextService::buildContext`, the match is surfaced like a
+tier 2 match and never asserted.
+
+Severity comes from the two declared operations, exactly as for a direct
+overlap, and is never higher than the same two operations on one identical
+scope would get. The finding is asserted, and so may reach HIGH, only when the
+full scopes nest, both operations were declared, and the container's
+operation is destructive. Removing, replacing, renaming or migrating a class or
+a directory does the same to everything inside it, so a member receives that
+operation as surely as if it had been declared on the member. An additive
+operation on the container (`modify` the class) may never touch the particular
+member at all, so that pairing is surfaced and capped at MEDIUM. Deleting a
+class while another agent modifies one of its methods is therefore an asserted
+HIGH `destructive_vs_additive`; modifying the class while another agent
+removes one method is a MEDIUM candidate.
+
+The finding's `scope` names the inner scope, the member or the file, never the
+container, so it is always the smallest scope both intents reach, and its
+conflict identity is keyed on it. The evidence says it was a containment match
+and names the container:
+
+```json
+"overlap": "a member of a declared class",
+"containment": {
+  "container": {"kind": "symbol", "key": "CheckoutController"},
+  "contained": {"kind": "symbol", "key": "CheckoutController::checkout"}
+}
+```
+
+In `related_work`, the overlap's `scope` is likewise the inner scope and
+`contained_in` names the container, which either side may have declared.
+
+Claims do not use containment. A claim overlap (FM-C005) still needs the same
+canonical scope.
 
 The detector does not inspect changed files, dependency reachability, or call
 graphs. Agents improve precision by declaring the narrowest useful scopes.
@@ -288,8 +366,8 @@ Each finding contains:
 Scores are rounded to three decimal places. They rank evidence inside the
 ruleset; they are not calibrated probabilities.
 
-The top-level `scope` names the source intent’s best-overlapping scope, but the
-evidence records the canonical best-overlapping scope from **each** side as
+The top-level `scope` names the source intent’s best-overlapping scope, or for
+a containment match the inner scope from either side, but the evidence records the canonical best-overlapping scope from **each** side as
 `source_scope` and `target_scope` (or `null` when no scope overlap was
 determinable, as in a purely summary-based duplicate-work finding). When the
 two keys differ (for example a token-based overlap between
@@ -358,8 +436,9 @@ low is skipped with the rest.
 - A declared operation is only as good as the declaration. An agent that
   declares `extend` and then rewrites the thing is not detectable here, and no
   rule in this document claims otherwise.
-- Scope hierarchy is not modeled; `domain:payments` does not automatically imply
-  every payment symbol.
+- Scope hierarchy goes no further than a class containing its members and a
+  directory its files. A file does not contain its symbols, and
+  `domain:payments` does not automatically imply every payment symbol.
 - Dependency edges and schema compatibility are not yet evaluated by rules.
 - File overlap and AST ownership are not conflict signals in this release.
 - Prose inference, used only by CLI callers who omit the `=OPERATION` suffix
@@ -376,7 +455,7 @@ than silently blocking work at claim time.
 Additional analyzers should preserve the same finding contract, remain
 optional, and respect the same boundary: assert only what follows from
 declarations, and surface everything else for the agent to judge. Candidates
-include scope hierarchies, dependency reachability, tree-sitter symbol
+include deeper scope hierarchies, dependency reachability, tree-sitter symbol
 extraction, and API/schema compatibility rules. Deterministic rules should
 remain available as the offline baseline and test oracle.
 

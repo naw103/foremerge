@@ -2,7 +2,7 @@ use crate::model::{Conflict, Interaction, Operation, Scope, ScopeClaim, ScopeOve
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
@@ -532,6 +532,97 @@ fn provider_suggestion(scope: &Scope, destructive: &Inference, additive: &Infere
     )
 }
 
+/// How one declared scope sits inside another.
+///
+/// A shallow, fixed hierarchy and nothing more: a class contains its members,
+/// and a directory contains its files. A file does not contain the symbols
+/// written in it, because telling which file holds a symbol needs a language
+/// adapter, and nothing here follows dependencies or calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nesting {
+    /// The full scopes nest: `symbol:App\Billing\Invoice` contains
+    /// `symbol:App\Billing\Invoice::total`, and `file:src/billing/` contains
+    /// `file:src/billing/ledger.rs`.
+    Full,
+    /// Only the canonical aliases nest: the class is named with its namespace
+    /// on one side and without it, or under a different one, on the other.
+    /// Like a tier 2 match, it is surfaced and never asserted.
+    Alias,
+}
+
+/// A containment match between the two sides of a [`DeclaredOverlap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Containment {
+    pub nesting: Nesting,
+    /// True when the source side declared the container and the target side
+    /// the scope inside it; false the other way round.
+    pub container_is_source: bool,
+}
+
+/// Whether `container` contains `inner`, and how.
+///
+/// A symbol contains another when its key is a strict prefix of the other's
+/// on a `::` boundary, so `Invoice` contains `Invoice::total` but not
+/// `InvoiceLine::total`; a namespace separator (`\`, `/` or `.`) is not a
+/// boundary. A file path contains another when it is a strict prefix on a
+/// `/` boundary, so `src/billing` and `src/billing/` contain
+/// `src/billing/ledger.rs` but `src/a` does not contain `src/ab.rs`. Both
+/// scopes must be the same kind; every other kind never contains anything.
+pub fn nesting(container: &Scope, inner: &Scope) -> Option<Nesting> {
+    if !container.kind.eq_ignore_ascii_case(&inner.kind) {
+        return None;
+    }
+    if container.kind.eq_ignore_ascii_case("symbol") {
+        if segments_nest(&container.precise(), &inner.precise()) {
+            Some(Nesting::Full)
+        } else if segments_nest(&container.canonical(), &inner.canonical()) {
+            Some(Nesting::Alias)
+        } else {
+            None
+        }
+    } else if container.kind.eq_ignore_ascii_case("file") {
+        path_nests(&container.precise(), &inner.precise()).then_some(Nesting::Full)
+    } else {
+        None
+    }
+}
+
+fn contains_either_way(source: &Scope, target: &Scope) -> Option<Containment> {
+    if let Some(found) = nesting(source, target) {
+        return Some(Containment {
+            nesting: found,
+            container_is_source: true,
+        });
+    }
+    nesting(target, source).map(|found| Containment {
+        nesting: found,
+        container_is_source: false,
+    })
+}
+
+/// The key part of a `kind:key` form produced by [`Scope::precise`] or
+/// [`Scope::canonical`]. A kind never contains `:`, so the first one ends it.
+fn key_part(form: &str) -> &str {
+    form.split_once(':').map_or(form, |(_, key)| key)
+}
+
+fn segments_nest(container: &str, inner: &str) -> bool {
+    let outer: Vec<&str> = key_part(container).split("::").collect();
+    let inner: Vec<&str> = key_part(inner).split("::").collect();
+    outer.len() < inner.len()
+        && outer.iter().all(|segment| !segment.is_empty())
+        && inner.starts_with(&outer)
+}
+
+fn path_nests(container: &str, inner: &str) -> bool {
+    let outer = key_part(container).trim_end_matches('/');
+    let inner = key_part(inner).trim_end_matches('/');
+    !outer.is_empty()
+        && inner.len() > outer.len()
+        && inner.starts_with(outer)
+        && inner.as_bytes()[outer.len()] == b'/'
+}
+
 /// Every scope both intents declare, paired with what each will do to it.
 ///
 /// Two tiers, and the difference is what Foremerge is entitled to say. An
@@ -540,6 +631,14 @@ fn provider_suggestion(scope: &Scope, destructive: &Inference, additive: &Infere
 /// prose, is a candidate: it is surfaced for the calling agent to judge and
 /// never asserted, because the ambiguity Foremerge resolved to produce it is
 /// exactly the ambiguity it cannot resolve reliably.
+///
+/// A containment match sits between the two. It asserts only when the full
+/// scopes nest, both operations were declared, and the container's operation
+/// is destructive: removing, replacing, renaming or migrating a class or a
+/// directory does the same to everything inside it, so the member receives
+/// that operation as surely as if it had been declared on the member itself.
+/// An additive operation on a container (`modify` the class) may never touch
+/// the particular member at all, so that pairing is only a candidate.
 #[derive(Debug, Clone)]
 pub struct DeclaredOverlap {
     pub source: ScopeClaim,
@@ -548,9 +647,39 @@ pub struct DeclaredOverlap {
     pub asserted: bool,
     pub score: f64,
     pub reason: String,
+    /// Set when one side's scope contains the other's rather than naming it.
+    pub containment: Option<Containment>,
 }
 
 impl DeclaredOverlap {
+    /// The container and the scope inside it, for a containment match.
+    fn nested(&self) -> Option<(&ScopeClaim, &ScopeClaim)> {
+        self.containment.map(|containment| {
+            if containment.container_is_source {
+                (&self.source, &self.target)
+            } else {
+                (&self.target, &self.source)
+            }
+        })
+    }
+
+    /// The declared scope that contains the other, for a containment match.
+    pub fn container(&self) -> Option<&Scope> {
+        self.nested().map(|(container, _)| &container.scope)
+    }
+
+    /// The scope a finding names. For a containment match that is the inner
+    /// scope (the member, the file), never the container, so the answer is
+    /// always the smallest scope both intents reach. Otherwise it is the
+    /// source side's scope, as it always was, which keeps every existing
+    /// conflict identity where it is.
+    pub fn finding_scope(&self) -> &Scope {
+        match self.nested() {
+            Some((_, inner)) => &inner.scope,
+            None => &self.source.scope,
+        }
+    }
+
     fn keys_differ(&self) -> bool {
         !self
             .source
@@ -611,6 +740,7 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
     let mut found: Vec<DeclaredOverlap> = Vec::new();
     for first in left {
         for second in right {
+            let mut containment = None;
             let (score, reason, exact) = if first.scope.precise() == second.scope.precise() {
                 (1.0, "the same semantic scope", true)
             } else if first.scope.canonical() == second.scope.canonical() {
@@ -625,6 +755,21 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
                 )
             } else if first.scope.key.eq_ignore_ascii_case(&second.scope.key) {
                 (0.9, "the same semantic key across scope kinds", false)
+            } else if let Some(found) = contains_either_way(&first.scope, &second.scope) {
+                // Checked before the token tier, which a class and its own
+                // method often also pass (`PaymentService` against
+                // `PaymentService::charge`), so that the finding names the
+                // member and can assert when the class is being destroyed.
+                containment = Some(found);
+                match (found.nesting, first.scope.kind.eq_ignore_ascii_case("file")) {
+                    (Nesting::Full, true) => (0.9, "a path inside a declared directory", false),
+                    (Nesting::Full, false) => (0.9, "a member of a declared class", false),
+                    (Nesting::Alias, _) => (
+                        0.8,
+                        "a member of a same-named class under a different namespace or path",
+                        false,
+                    ),
+                }
             } else {
                 let similarity = jaccard(&tokenize(&first.scope.key), &tokenize(&second.scope.key));
                 if similarity < 0.66 {
@@ -639,15 +784,30 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
             let Some(interaction) = Interaction::classify(first.operation, second.operation) else {
                 continue;
             };
+            let declared = !first.inferred && !second.inferred;
+            // Only an exact scope match between two declared operations is a
+            // fact this detector may state on its own authority, plus the one
+            // containment that follows from the declarations just as surely:
+            // a destructive operation on a container whose full scope holds
+            // the other side's.
+            let asserted = declared
+                && (exact
+                    || containment.is_some_and(|found| {
+                        let container = if found.container_is_source {
+                            first
+                        } else {
+                            second
+                        };
+                        found.nesting == Nesting::Full && container.operation.destructive()
+                    }));
             found.push(DeclaredOverlap {
                 source: first.clone(),
                 target: second.clone(),
                 interaction,
-                // Only an exact scope match between two declared operations is
-                // a fact this detector may state on its own authority.
-                asserted: exact && !first.inferred && !second.inferred,
+                asserted,
                 score,
                 reason: reason.to_string(),
+                containment,
             });
         }
     }
@@ -668,6 +828,16 @@ fn suggestion_for(
     source: &IntentCandidate,
     target: &IntentCandidate,
 ) -> String {
+    if let Some((container, inner)) = overlap.nested() {
+        if overlap.interaction != Interaction::SharedContract {
+            // A provider abstraction named after a method or a file is the
+            // wrong advice; what nested changes need is an order.
+            return format!(
+                "`{}` sits inside `{}`, so the two changes nest. Agree which lands first and rebase the other onto its outcome, or narrow the scopes so they no longer nest. This is a heuristic suggestion, not an automatic design decision.",
+                inner.scope.key, container.scope.key
+            );
+        }
+    }
     match overlap.interaction {
         Interaction::DestructiveVsAdditive => {
             if let Some(migration) = overlap.migration_scope() {
@@ -703,6 +873,25 @@ fn suggestion_for(
 }
 
 fn explain(overlap: &DeclaredOverlap) -> String {
+    if let Some((container, inner)) = overlap.nested() {
+        let consequence = match overlap.interaction {
+            Interaction::DestructiveVsAdditive => {
+                "; one of them removes or relocates what the other builds on"
+            }
+            Interaction::DivergentRewrite => ", so they point toward different outcomes",
+            Interaction::SharedContract => {
+                "; their implementations may depend on the same contract"
+            }
+        };
+        return format!(
+            "One intent will {} `{}` while the other will {} `{}` inside it ({}){consequence}.",
+            container.operation.as_str(),
+            container.scope.key,
+            inner.operation.as_str(),
+            inner.scope.key,
+            overlap.reason,
+        );
+    }
     let source_operation = overlap.source.operation.as_str();
     let target_operation = overlap.target.operation.as_str();
     let key = &overlap.source.scope.key;
@@ -760,29 +949,39 @@ pub fn detect_pair(source: &IntentCandidate, target: &IntentCandidate) -> Vec<Co
             Interaction::DivergentRewrite => "FM-C002",
             Interaction::SharedContract => "FM-C003",
         };
+        let mut evidence = json!({
+            "rule": rule,
+            "source_operation": overlap.source.operation.as_str(),
+            "target_operation": overlap.target.operation.as_str(),
+            "source_scope": overlap.source.scope.canonical(),
+            "target_scope": overlap.target.scope.canonical(),
+            "source_operation_inferred": overlap.source.inferred,
+            "target_operation_inferred": overlap.target.inferred,
+            "asserted": overlap.asserted,
+            "overlap": overlap.reason,
+            "detected_before_code": true,
+        });
+        if let (Some(container), Some(object)) = (overlap.container(), evidence.as_object_mut()) {
+            // Named by role rather than by side, so it reads the same however
+            // the stored pair is ordered.
+            object.insert(
+                "containment".to_string(),
+                json!({ "container": container, "contained": overlap.finding_scope() }),
+            );
+        }
         results.push(make_conflict(
             overlap.interaction.as_str(),
             severity_for(overlap),
             (overlap.score * 0.97).min(0.99),
             source,
             target,
-            Some(overlap.source.scope.clone()),
+            Some(overlap.finding_scope().clone()),
             explain(overlap),
             suggestion_for(overlap, source, target),
-            json!({
-                "rule": rule,
-                "source_operation": overlap.source.operation.as_str(),
-                "target_operation": overlap.target.operation.as_str(),
-                "source_scope": overlap.source.scope.canonical(),
-                "target_scope": overlap.target.scope.canonical(),
-                "source_operation_inferred": overlap.source.inferred,
-                "target_operation_inferred": overlap.target.inferred,
-                "asserted": overlap.asserted,
-                "overlap": overlap.reason,
-                "detected_before_code": true,
-            }),
+            evidence,
         ));
     }
+    strongest_first_per_identity(&mut results);
 
     // Duplicated work is never asserted: whether two intents are the same work
     // is a judgement about goals, which is the caller's to make.
@@ -799,7 +998,7 @@ pub fn detect_pair(source: &IntentCandidate, target: &IntentCandidate) -> Vec<Co
             (0.55 + summary_similarity * 0.4).min(0.96),
             source,
             target,
-            overlaps.first().map(|overlap| overlap.source.scope.clone()),
+            overlaps.first().map(|overlap| overlap.finding_scope().clone()),
             "The two intents have substantially similar goals and may be solving the same work twice."
                 .to_string(),
             "Coordinate ownership: compare intended outcomes and either split the scope or pick one implementation owner."
@@ -816,18 +1015,89 @@ pub fn detect_pair(source: &IntentCandidate, target: &IntentCandidate) -> Vec<Co
     results
 }
 
-/// The factual view of one overlap, for the `related_work` response.
+/// Move the strongest finding for each stored identity to where that identity
+/// first appears, and move nothing else.
+///
+/// Storage keeps one conflict per intent pair, kind and scope: the first
+/// finding recorded for an identity writes the row, severity included, and
+/// later ones are only appended as observations of it. Several overlaps can
+/// reach one identity, for example a class and a same-named class elsewhere
+/// both overlapping one method. Before containment the strongest always came
+/// first, because only an exact match could assert and exact matches sort
+/// first. A containment match can assert while sorting below an exact match
+/// that does not (one whose operation was inferred), and without this its
+/// HIGH would be recorded only as an observation of a MEDIUM row that never
+/// gates acceptance.
+fn strongest_first_per_identity(findings: &mut [Conflict]) {
+    let strength = |finding: &Conflict| {
+        (
+            finding.severity == "HIGH",
+            finding.evidence["asserted"] == true,
+            finding.score,
+        )
+    };
+    let mut first_at: HashMap<(String, Option<String>), usize> = HashMap::new();
+    for index in 0..findings.len() {
+        let identity = (
+            findings[index].kind.clone(),
+            findings[index].scope.as_ref().map(Scope::precise),
+        );
+        match first_at.get(&identity) {
+            None => {
+                first_at.insert(identity, index);
+            }
+            Some(&first) => {
+                if strength(&findings[index]) > strength(&findings[first]) {
+                    findings.swap(first, index);
+                }
+            }
+        }
+    }
+}
+
+/// The factual view of each overlap, for the `related_work` response.
+///
+/// One view per scope it names, keeping the strongest (asserted first, then
+/// HIGH, then the closer match). The caller sees only that scope and the two
+/// operations, so several views naming one scope read as several findings
+/// when they are one: an intent declaring one skill file against another
+/// declaring five copies of it got five views of the one shared file, one
+/// asserted and four token matches against the other copies. Containment
+/// adds more of the same, since a file is reached both by name and through
+/// its directory. Keeping an asserted view whenever there is one means the
+/// entry's own `asserted` never changes.
 pub fn overlap_views(source: &[ScopeClaim], target: &[ScopeClaim]) -> Vec<ScopeOverlapView> {
-    let mut seen = HashSet::new();
-    declared_overlaps(source, target)
-        .into_iter()
-        .filter(|overlap| seen.insert(overlap.pair_key()))
+    let strength = |overlap: &DeclaredOverlap| {
+        (
+            overlap.asserted,
+            severity_for(overlap) == "HIGH",
+            overlap.score,
+        )
+    };
+    let mut kept: Vec<DeclaredOverlap> = Vec::new();
+    let mut position: HashMap<String, usize> = HashMap::new();
+    for overlap in declared_overlaps(source, target) {
+        let scope = overlap.finding_scope().precise();
+        match position.get(&scope) {
+            None => {
+                position.insert(scope, kept.len());
+                kept.push(overlap);
+            }
+            Some(&at) => {
+                if strength(&overlap) > strength(&kept[at]) {
+                    kept[at] = overlap;
+                }
+            }
+        }
+    }
+    kept.into_iter()
         .map(|overlap| ScopeOverlapView {
-            scope: overlap.source.scope.clone(),
+            scope: overlap.finding_scope().clone(),
             your_operation: overlap.source.operation,
             their_operation: overlap.target.operation,
             interaction: overlap.interaction,
             asserted: overlap.asserted,
+            contained_in: overlap.container().cloned(),
         })
         .collect()
 }
@@ -1245,5 +1515,511 @@ mod tests {
             .as_deref(),
             Some("GatewayService")
         );
+    }
+
+    // --- containment (I-002) ---
+
+    fn scope(value: &str) -> Scope {
+        Scope::parse(value).unwrap()
+    }
+
+    #[test]
+    fn a_class_contains_its_members_on_a_double_colon_boundary() {
+        for (container, inner) in [
+            ("symbol:Invoice", "symbol:Invoice::total"),
+            ("symbol:Outer", "symbol:Outer::Inner::run"),
+            ("symbol:Outer::Inner", "symbol:Outer::Inner::run"),
+            // Separators fold together in the full scope, as for an exact match.
+            (
+                "symbol:App\\Billing\\Invoice",
+                "symbol:app/billing/Invoice::total",
+            ),
+            ("symbol:INVOICE", "symbol:invoice::Total"),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                Some(Nesting::Full),
+                "{container} should contain {inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_class_does_not_contain_a_longer_name_or_a_namespace_member() {
+        for (container, inner) in [
+            // A shared string prefix is not a segment boundary.
+            ("symbol:Invoice", "symbol:InvoiceLine::total"),
+            ("symbol:Invoice::to", "symbol:Invoice::total"),
+            // A namespace separator is not a containment boundary.
+            ("symbol:App\\Billing", "symbol:App\\Billing\\Invoice"),
+            // A dotted member keeps reading as a namespace path (I-066).
+            (
+                "symbol:CheckoutController",
+                "symbol:CheckoutController.checkout",
+            ),
+            // Containment is strict and one way.
+            ("symbol:Invoice::total", "symbol:Invoice"),
+            ("symbol:Invoice", "symbol:Invoice"),
+            ("symbol:Invoice::total", "symbol:Invoice::total"),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                None,
+                "{container} must not contain {inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_class_named_with_and_without_its_namespace_nests_only_by_alias() {
+        for (container, inner) in [
+            (
+                "symbol:App\\Services\\ConversationContextService",
+                "symbol:ConversationContextService::buildContext",
+            ),
+            ("symbol:Report", "symbol:App\\Admin\\Report::render"),
+            (
+                "symbol:App\\Billing\\Report",
+                "symbol:App\\Admin\\Report::render",
+            ),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                Some(Nesting::Alias),
+                "{container} should contain {inner} only by alias"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_contains_its_files_on_a_path_boundary() {
+        for (container, inner) in [
+            ("file:src/billing", "file:src/billing/ledger.rs"),
+            ("file:src/billing/", "file:src/billing/ledger.rs"),
+            ("file:src", "file:src/billing/ledger.rs"),
+            ("file:src", "file:src/billing/"),
+            ("file:SRC/Billing", "file:src/billing/Ledger.rs"),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                Some(Nesting::Full),
+                "{container} should contain {inner}"
+            );
+        }
+        for (container, inner) in [
+            ("file:src/a", "file:src/ab.rs"),
+            ("file:src/billing", "file:src/billing.rs"),
+            ("file:src/billing/ledger.rs", "file:src/billing"),
+            ("file:src/billing", "file:src/billing"),
+            ("file:src/billing/", "file:src/billing"),
+            ("file:/", "file:/etc/hosts"),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                None,
+                "{container} must not contain {inner}"
+            );
+        }
+    }
+
+    /// File contains symbol needs a language adapter, and no other kind has
+    /// a hierarchy Foremerge can read from the key alone.
+    #[test]
+    fn containment_never_crosses_kinds_or_reaches_other_kinds() {
+        for (container, inner) in [
+            ("file:src/billing.rs", "symbol:src/billing.rs::Ledger"),
+            ("file:src/billing", "symbol:src/billing::Ledger"),
+            ("symbol:Billing", "component:Billing::Ledger"),
+            ("component:Billing", "component:Billing::Ledger"),
+            ("api:/orders", "api:/orders/refunds"),
+            ("schema:users", "schema:users::email"),
+            ("test:tests/billing", "test:tests/billing/ledger.rs"),
+        ] {
+            assert_eq!(
+                nesting(&scope(container), &scope(inner)),
+                None,
+                "{container} must not contain {inner}"
+            );
+        }
+    }
+
+    /// The case that most matters: one agent deletes a class while another
+    /// changes one of its methods. The finding names the method whichever
+    /// side published first, and asserts.
+    #[test]
+    fn removing_a_class_against_modifying_its_method_is_asserted_on_the_method() {
+        let remove_class = candidate(
+            "a",
+            "Delete the checkout controller",
+            vec![claim("symbol:CheckoutController", Operation::Remove)],
+        );
+        let modify_method = candidate(
+            "b",
+            "Validate the basket before checkout",
+            vec![claim(
+                "symbol:CheckoutController::checkout",
+                Operation::Modify,
+            )],
+        );
+        for (source, target) in [
+            (&remove_class, &modify_method),
+            (&modify_method, &remove_class),
+        ] {
+            let conflicts = detect_pair(source, target);
+            assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+            let finding = &conflicts[0];
+            assert_eq!(finding.kind, "destructive_vs_additive");
+            assert_eq!(finding.severity, "HIGH");
+            assert_eq!(finding.evidence["asserted"], true);
+            assert_eq!(finding.evidence["overlap"], "a member of a declared class");
+            assert_eq!(
+                finding.scope.as_ref().unwrap().precise(),
+                "symbol:checkoutcontroller::checkout",
+                "the finding names the inner scope"
+            );
+            assert_eq!(
+                finding.evidence["containment"]["container"]["key"],
+                "CheckoutController"
+            );
+            assert_eq!(
+                finding.evidence["containment"]["contained"]["key"],
+                "CheckoutController::checkout"
+            );
+            assert!(finding.explanation.contains("inside it"), "{finding:?}");
+            assert!(!finding.suggestion.contains("Provider"), "{finding:?}");
+        }
+    }
+
+    #[test]
+    fn removing_a_directory_against_modifying_a_file_in_it_is_asserted_on_the_file() {
+        let conflicts = detect_pair(
+            &candidate(
+                "a",
+                "Retire the billing module",
+                vec![claim("file:src/billing/", Operation::Remove)],
+            ),
+            &candidate(
+                "b",
+                "Round ledger totals",
+                vec![claim("file:src/billing/ledger.rs", Operation::Modify)],
+            ),
+        );
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].severity, "HIGH");
+        assert_eq!(conflicts[0].evidence["asserted"], true);
+        assert_eq!(
+            conflicts[0].scope.as_ref().unwrap().key,
+            "src/billing/ledger.rs"
+        );
+        assert_eq!(
+            conflicts[0].evidence["overlap"],
+            "a path inside a declared directory"
+        );
+    }
+
+    /// Changing a class need not touch the one method another agent removes,
+    /// so the pair is surfaced, never asserted.
+    #[test]
+    fn an_additive_operation_on_the_container_is_only_a_candidate() {
+        for (container_operation, inner_operation, kind) in [
+            (
+                Operation::Modify,
+                Operation::Remove,
+                "destructive_vs_additive",
+            ),
+            (
+                Operation::Extend,
+                Operation::Rename,
+                "destructive_vs_additive",
+            ),
+            (Operation::Modify, Operation::Modify, "shared_contract"),
+        ] {
+            let conflicts = detect_pair(
+                &candidate(
+                    "a",
+                    "Rework PaymentService",
+                    vec![claim("symbol:PaymentService", container_operation)],
+                ),
+                &candidate(
+                    "b",
+                    "Change charging",
+                    vec![claim("symbol:PaymentService::charge", inner_operation)],
+                ),
+            );
+            assert_eq!(conflicts[0].kind, kind);
+            assert_eq!(conflicts[0].severity, "MEDIUM");
+            assert_eq!(conflicts[0].evidence["asserted"], false);
+            assert_eq!(
+                conflicts[0].scope.as_ref().unwrap().key,
+                "PaymentService::charge"
+            );
+        }
+    }
+
+    /// The class named with its namespace on one side and without on the
+    /// other is the outside readers' example. Like a tier 2 match it is
+    /// surfaced and capped, even when the class is being deleted.
+    #[test]
+    fn a_containment_found_only_through_the_alias_is_capped_below_high() {
+        let conflicts = detect_pair(
+            &candidate(
+                "a",
+                "Remove the context service",
+                vec![claim(
+                    "symbol:App\\Services\\ConversationContextService",
+                    Operation::Remove,
+                )],
+            ),
+            &candidate(
+                "b",
+                "Trim history in buildContext",
+                vec![claim(
+                    "symbol:ConversationContextService::buildContext",
+                    Operation::Modify,
+                )],
+            ),
+        );
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].kind, "destructive_vs_additive");
+        assert_eq!(conflicts[0].severity, "MEDIUM");
+        assert_eq!(conflicts[0].evidence["asserted"], false);
+        assert_eq!(
+            conflicts[0].scope.as_ref().unwrap().key,
+            "ConversationContextService::buildContext"
+        );
+        assert!(conflicts[0].evidence["containment"].is_object());
+    }
+
+    #[test]
+    fn an_inferred_operation_on_a_container_is_capped_below_high() {
+        let conflicts = detect_pair(
+            &candidate(
+                "a",
+                "Delete the checkout controller",
+                vec![ScopeClaim::inferred(
+                    scope("symbol:CheckoutController"),
+                    Operation::Remove,
+                )],
+            ),
+            &candidate(
+                "b",
+                "Validate the basket",
+                vec![claim(
+                    "symbol:CheckoutController::checkout",
+                    Operation::Modify,
+                )],
+            ),
+        );
+        assert_eq!(conflicts[0].severity, "MEDIUM");
+        assert_eq!(conflicts[0].evidence["asserted"], false);
+    }
+
+    /// Negative controls: names that share a string prefix but not a segment.
+    #[test]
+    fn unrelated_classes_and_sibling_paths_do_not_collide() {
+        assert!(
+            detect_pair(
+                &candidate(
+                    "a",
+                    "Remove invoices",
+                    vec![claim("symbol:Invoice", Operation::Remove)]
+                ),
+                &candidate(
+                    "b",
+                    "Change line totals",
+                    vec![claim("symbol:InvoiceLine::total", Operation::Modify)]
+                ),
+            )
+            .is_empty()
+        );
+        assert!(
+            detect_pair(
+                &candidate(
+                    "a",
+                    "Remove module a",
+                    vec![claim("file:src/a", Operation::Remove)]
+                ),
+                &candidate(
+                    "b",
+                    "Change ab",
+                    vec![claim("file:src/ab.rs", Operation::Modify)]
+                ),
+            )
+            .is_empty()
+        );
+    }
+
+    /// Containment never rates a pair above what the same two declared
+    /// operations on one identical scope would get.
+    #[test]
+    fn containment_is_never_more_severe_than_the_identical_scope() {
+        let rank = |severity: &str| if severity == "HIGH" { 2 } else { 1 };
+        for &container_operation in Operation::ALL {
+            for &inner_operation in Operation::ALL {
+                for (container, inner) in [
+                    ("symbol:Ledger", "symbol:Ledger::post"),
+                    ("file:src/ledger", "file:src/ledger/post.rs"),
+                ] {
+                    let nested = detect_pair(
+                        &candidate("a", "first", vec![claim(container, container_operation)]),
+                        &candidate("b", "second", vec![claim(inner, inner_operation)]),
+                    );
+                    let identical = detect_pair(
+                        &candidate("a", "first", vec![claim(inner, container_operation)]),
+                        &candidate("b", "second", vec![claim(inner, inner_operation)]),
+                    );
+                    assert_eq!(nested[0].kind, identical[0].kind);
+                    assert!(
+                        rank(&nested[0].severity) <= rank(&identical[0].severity),
+                        "{container_operation:?} {container} against {inner_operation:?} {inner}"
+                    );
+                    assert_eq!(
+                        nested[0].severity == "HIGH",
+                        container_operation.destructive() && identical[0].severity == "HIGH",
+                        "only a destroyed container reaches HIGH"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Regression: a pair on one identical scope keeps the kind, severity and
+    /// scope identity it had before containment existed, and its evidence
+    /// carries no containment.
+    #[test]
+    fn an_identical_scope_pair_keeps_its_kind_severity_and_identity() {
+        for value in [
+            "symbol:PaymentService",
+            "symbol:App\\Billing\\Report::render",
+            "file:src/billing/ledger.rs",
+            "file:src/billing/",
+        ] {
+            for &first in Operation::ALL {
+                for &second in Operation::ALL {
+                    let conflicts = detect_pair(
+                        &candidate("a", "first plan", vec![claim(value, first)]),
+                        &candidate("b", "other plan", vec![claim(value, second)]),
+                    );
+                    let interaction = Interaction::classify(first, second).unwrap();
+                    assert_eq!(conflicts[0].kind, interaction.as_str());
+                    assert_eq!(conflicts[0].severity, interaction.severity());
+                    assert_eq!(conflicts[0].evidence["asserted"], true);
+                    assert_eq!(conflicts[0].evidence["overlap"], "the same semantic scope");
+                    assert!(conflicts[0].evidence.get("containment").is_none());
+                    assert_eq!(conflicts[0].scope, Some(scope(value)));
+                }
+            }
+        }
+        // The exact pair keeps its identity when a containment pair sits
+        // beside it in the same two intents.
+        let conflicts = detect_pair(
+            &candidate(
+                "a",
+                "Replace PaymentService",
+                vec![claim("symbol:PaymentService", Operation::Replace)],
+            ),
+            &candidate(
+                "b",
+                "Extend PaymentService",
+                vec![
+                    claim("symbol:PaymentService", Operation::Extend),
+                    claim("symbol:PaymentService::charge", Operation::Modify),
+                ],
+            ),
+        );
+        let exact = conflicts
+            .iter()
+            .find(|conflict| conflict.scope == Some(scope("symbol:PaymentService")))
+            .expect("the exact finding");
+        assert_eq!(exact.kind, "destructive_vs_additive");
+        assert_eq!(exact.severity, "HIGH");
+        assert!(exact.evidence.get("containment").is_none());
+        assert!(conflicts.iter().any(|conflict| {
+            conflict.scope == Some(scope("symbol:PaymentService::charge"))
+                && conflict.evidence["containment"].is_object()
+        }));
+    }
+
+    /// Storage keeps the first finding for an identity, so a HIGH containment
+    /// that sorts below a MEDIUM exact match on the same member and kind must
+    /// be moved ahead of it, or it would never gate acceptance.
+    #[test]
+    fn the_strongest_finding_for_one_identity_is_recorded_first() {
+        let conflicts = detect_pair(
+            &candidate(
+                "a",
+                "Delete the ledger",
+                vec![
+                    claim("symbol:Ledger", Operation::Remove),
+                    ScopeClaim::inferred(scope("symbol:Ledger::post"), Operation::Remove),
+                ],
+            ),
+            &candidate(
+                "b",
+                "Post in batches",
+                vec![claim("symbol:Ledger::post", Operation::Extend)],
+            ),
+        );
+        let on_post: Vec<_> = conflicts
+            .iter()
+            .filter(|conflict| {
+                conflict.kind == "destructive_vs_additive"
+                    && conflict.scope.as_ref().map(Scope::precise)
+                        == Some("symbol:ledger::post".to_string())
+            })
+            .collect();
+        assert_eq!(on_post.len(), 2, "{conflicts:?}");
+        assert_eq!(on_post[0].severity, "HIGH");
+        assert_eq!(on_post[0].evidence["asserted"], true);
+        assert_eq!(on_post[1].severity, "MEDIUM");
+    }
+
+    /// I-095: one shared file against five copies of it is one view, the
+    /// asserted one, not one per copy.
+    #[test]
+    fn overlap_views_list_one_view_per_scope_keeping_the_strongest() {
+        let copies: Vec<ScopeClaim> = [
+            ".codex/skills/foremerge/SKILL.md",
+            ".claude/skills/foremerge/SKILL.md",
+            ".agents/skills/foremerge/SKILL.md",
+            ".cursor/skills/foremerge/SKILL.md",
+            "plugins/foremerge/skills/foremerge/SKILL.md",
+        ]
+        .iter()
+        .map(|path| claim(&format!("file:{path}"), Operation::Modify))
+        .collect();
+        let one = [claim(
+            "file:.codex/skills/foremerge/SKILL.md",
+            Operation::Modify,
+        )];
+        let views = overlap_views(&one, &copies);
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert!(views[0].asserted);
+        assert_eq!(views[0].scope.key, ".codex/skills/foremerge/SKILL.md");
+        // From the other side each of the five is a different scope of the
+        // caller's own, so each keeps its view.
+        assert_eq!(overlap_views(&copies, &one).len(), 5);
+
+        // A file reached both by name and through its directory is one view:
+        // the destroyed directory's, which is stronger than a shared edit.
+        let views = overlap_views(
+            &[
+                claim("file:src/billing/", Operation::Remove),
+                claim("file:src/billing/ledger.rs", Operation::Modify),
+            ],
+            &[claim("file:src/billing/ledger.rs", Operation::Modify)],
+        );
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert_eq!(views[0].scope.key, "src/billing/ledger.rs");
+        assert_eq!(views[0].interaction, Interaction::DestructiveVsAdditive);
+        assert_eq!(views[0].your_operation, Operation::Remove);
+        assert_eq!(
+            views[0]
+                .contained_in
+                .as_ref()
+                .map(|container| container.key.as_str()),
+            Some("src/billing/")
+        );
+        assert!(views[0].asserted);
     }
 }

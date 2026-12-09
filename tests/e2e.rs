@@ -6795,6 +6795,277 @@ async fn mcp_resolve_conflict_is_limited_to_conflict_parties() {
     );
 }
 
+/// Register a fresh agent and publish one intent for it over MCP, returning
+/// the publish response.
+async fn publish_scopes_over_mcp(
+    service: &Foremerge,
+    agent: &str,
+    summary: &str,
+    scopes: Value,
+) -> Value {
+    let registered = mcp_tool_call(service, 1, "register_agent", json!({ "name": agent })).await;
+    mcp_tool_call(
+        service,
+        2,
+        "publish_intent",
+        json!({
+            "agent_id": registered["id"],
+            "task": format!("{agent}-task"),
+            "summary": summary,
+            "scopes": scopes,
+        }),
+    )
+    .await
+}
+
+/// I-002, positive fixtures: deleting a class collides with a change to one
+/// of its methods, and deleting a directory with a change to a file inside
+/// it. Each finding names the inner scope, is stored under it, says which
+/// declared scope contained it, and asserts, because a destroyed container
+/// destroys what is inside it.
+#[tokio::test]
+async fn containment_collides_a_destroyed_container_with_work_inside_it() {
+    for (container, inner, overlap) in [
+        (
+            ("symbol", "CheckoutController"),
+            ("symbol", "CheckoutController::checkout"),
+            "a member of a declared class",
+        ),
+        (
+            ("file", "src/billing/"),
+            ("file", "src/billing/ledger.rs"),
+            "a path inside a declared directory",
+        ),
+    ] {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        publish_scopes_over_mcp(
+            &service,
+            "container-remover",
+            "Retire the old module",
+            json!([{ "kind": container.0, "key": container.1, "operation": "remove" }]),
+        )
+        .await;
+        let published = publish_scopes_over_mcp(
+            &service,
+            "inner-modifier",
+            "Tighten validation",
+            json!([{ "kind": inner.0, "key": inner.1, "operation": "modify" }]),
+        )
+        .await;
+
+        let conflicts = published["conflicts"].as_array().unwrap();
+        assert_eq!(conflicts.len(), 1, "{published}");
+        let finding = &conflicts[0];
+        assert_eq!(finding["kind"], "destructive_vs_additive", "{finding}");
+        assert_eq!(finding["severity"], "HIGH", "{finding}");
+        assert_eq!(finding["scope"], json!({ "kind": inner.0, "key": inner.1 }));
+        assert_eq!(finding["evidence"]["asserted"], true, "{finding}");
+        assert_eq!(finding["evidence"]["overlap"], overlap, "{finding}");
+        assert_eq!(
+            finding["evidence"]["containment"]["container"],
+            json!({ "kind": container.0, "key": container.1 })
+        );
+
+        let related = &published["related_work"][0];
+        assert_eq!(related["asserted"], true, "{published}");
+        let views = related["overlap"].as_array().unwrap();
+        assert_eq!(views.len(), 1, "{published}");
+        assert_eq!(views[0]["scope"]["key"], inner.1);
+        assert_eq!(views[0]["contained_in"]["key"], container.1);
+        assert_eq!(views[0]["your_operation"], "modify");
+        assert_eq!(views[0]["their_operation"], "remove");
+
+        let stored = mcp_tool_call(
+            &service,
+            3,
+            "check_conflicts",
+            json!({ "intent_id": published["intent"]["id"] }),
+        )
+        .await;
+        assert_eq!(stored["ephemeral"], false, "{stored}");
+        assert_eq!(stored["blocking"], true, "{stored}");
+        assert_eq!(stored["conflicts"][0]["id"], finding["id"], "{stored}");
+        assert_eq!(stored["conflicts"][0]["scope"]["key"], inner.1);
+    }
+}
+
+/// I-002, negative control: two independent intents whose names share a
+/// string prefix but not a `::` segment or a path segment.
+#[tokio::test]
+async fn containment_ignores_unrelated_classes_and_sibling_paths() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    publish_scopes_over_mcp(
+        &service,
+        "invoice-remover",
+        "Remove the invoice model and module a",
+        json!([
+            { "kind": "symbol", "key": "Invoice", "operation": "remove" },
+            { "kind": "file", "key": "src/a", "operation": "remove" }
+        ]),
+    )
+    .await;
+    let published = publish_scopes_over_mcp(
+        &service,
+        "line-rounder",
+        "Round line totals in ab",
+        json!([
+            { "kind": "symbol", "key": "InvoiceLine::total", "operation": "modify" },
+            { "kind": "file", "key": "src/ab.rs", "operation": "modify" }
+        ]),
+    )
+    .await;
+    assert_eq!(published["conflicts"], json!([]), "{published}");
+    assert!(published.get("related_work").is_none(), "{published}");
+    assert_eq!(published["assessment_required"], false, "{published}");
+}
+
+/// I-095: a stored conflict that several overlapping scopes reach is listed
+/// once, and related_work states one overlap for the one shared file rather
+/// than one per scope that resembles it. Containment reaches a file both by
+/// name and through its directory, which is the same case again.
+#[tokio::test]
+async fn publish_lists_each_stored_conflict_once_and_one_overlap_per_shared_scope() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    publish_scopes_over_mcp(
+        &service,
+        "skill-editor",
+        "Rewrite the coordination section of every skill copy",
+        Value::Array(
+            [
+                ".codex/skills/foremerge/SKILL.md",
+                ".claude/skills/foremerge/SKILL.md",
+                ".agents/skills/foremerge/SKILL.md",
+                ".cursor/skills/foremerge/SKILL.md",
+                "plugins/foremerge/skills/foremerge/SKILL.md",
+            ]
+            .iter()
+            .map(|path| json!({ "kind": "file", "key": path, "operation": "modify" }))
+            .collect(),
+        ),
+    )
+    .await;
+    let published = publish_scopes_over_mcp(
+        &service,
+        "typo-fixer",
+        "Fix a typo in the codex skill copy",
+        json!([{ "kind": "file", "key": ".codex/skills/foremerge/SKILL.md", "operation": "modify" }]),
+    )
+    .await;
+    let conflicts = published["conflicts"].as_array().unwrap();
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "one stored conflict is listed once: {published}"
+    );
+    assert_eq!(conflicts[0]["kind"], "shared_contract");
+    let related = published["related_work"].as_array().unwrap();
+    assert_eq!(related.len(), 1, "{published}");
+    let views = related[0]["overlap"].as_array().unwrap();
+    assert_eq!(
+        views.len(),
+        1,
+        "one overlap for the one shared file: {published}"
+    );
+    assert_eq!(views[0]["asserted"], true);
+    assert_eq!(views[0]["scope"]["key"], ".codex/skills/foremerge/SKILL.md");
+    // Only the response changed: storage held one row all along.
+    let stored = mcp_tool_call(
+        &service,
+        3,
+        "check_conflicts",
+        json!({ "intent_id": published["intent"]["id"] }),
+    )
+    .await;
+    assert_eq!(stored["conflicts"].as_array().unwrap().len(), 1, "{stored}");
+    assert_eq!(stored["conflicts"][0]["id"], conflicts[0]["id"]);
+
+    publish_scopes_over_mcp(
+        &service,
+        "docs-remover",
+        "Drop the old docs tree",
+        json!([
+            { "kind": "file", "key": "docs/", "operation": "remove" },
+            { "kind": "file", "key": "docs/guide.md", "operation": "remove" }
+        ]),
+    )
+    .await;
+    let published = publish_scopes_over_mcp(
+        &service,
+        "guide-editor",
+        "Clarify the install steps",
+        json!([{ "kind": "file", "key": "docs/guide.md", "operation": "modify" }]),
+    )
+    .await;
+    let conflicts = published["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{published}");
+    assert_eq!(conflicts[0]["severity"], "HIGH");
+    assert_eq!(conflicts[0]["scope"]["key"], "docs/guide.md");
+    let related = published["related_work"].as_array().unwrap();
+    assert_eq!(related.len(), 1, "{published}");
+    assert_eq!(
+        related[0]["overlap"].as_array().unwrap().len(),
+        1,
+        "{published}"
+    );
+}
+
+/// Regression for containment: a pair on one identical scope is stored with
+/// the kind, severity and scope identity it always had, even when the same
+/// two intents also nest a member inside that scope.
+#[tokio::test]
+async fn an_identical_scope_pair_keeps_its_stored_identity_beside_a_containment_pair() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    publish_scopes_over_mcp(
+        &service,
+        "stripe-consolidator",
+        "Consolidate all payment handling onto Stripe",
+        json!([{ "kind": "symbol", "key": "PaymentService", "operation": "replace" }]),
+    )
+    .await;
+    let published = publish_scopes_over_mcp(
+        &service,
+        "paypal-extender",
+        "Back PaymentService with an additional PayPal gateway",
+        json!([
+            { "kind": "symbol", "key": "PaymentService", "operation": "extend" },
+            { "kind": "symbol", "key": "PaymentService::refund", "operation": "modify" }
+        ]),
+    )
+    .await;
+    let stored = mcp_tool_call(
+        &service,
+        3,
+        "check_conflicts",
+        json!({ "intent_id": published["intent"]["id"] }),
+    )
+    .await;
+    let stored = stored["conflicts"].as_array().unwrap();
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let exact = stored
+        .iter()
+        .find(|conflict| conflict["scope"]["key"] == "PaymentService")
+        .expect("the identical-scope conflict");
+    assert_eq!(exact["kind"], "destructive_vs_additive");
+    assert_eq!(exact["severity"], "HIGH");
+    assert_eq!(
+        exact["scope"],
+        json!({ "kind": "symbol", "key": "PaymentService" })
+    );
+    assert_eq!(exact["evidence"]["overlap"], "the same semantic scope");
+    assert_eq!(exact["evidence"]["asserted"], true);
+    assert!(exact["evidence"].get("containment").is_none(), "{exact}");
+    let nested = stored
+        .iter()
+        .find(|conflict| conflict["scope"]["key"] == "PaymentService::refund")
+        .expect("the containment conflict");
+    assert_eq!(nested["kind"], "destructive_vs_additive");
+    assert_eq!(nested["severity"], "HIGH");
+    assert_eq!(
+        nested["evidence"]["containment"]["container"]["key"],
+        "PaymentService"
+    );
+}
+
 #[test]
 fn doctor_gates_readiness_on_unconfigured_clients_and_keeps_a_typed_envelope() {
     let repo = create_repo();

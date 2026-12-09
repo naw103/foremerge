@@ -29,6 +29,29 @@ changes when they are called out here with a migration note.
   language adapter; `not_checked` lists each one, and an intent that declares
   no `file:` scope gets drift reported as not computed rather than every file
   flagged. No schema change.
+- Conflict detection now matches by containment. A class contains its members:
+  `symbol:X` contains `symbol:X::m` when `X` is a strict prefix on a `::`
+  boundary. A directory contains its files: `file:src/billing/` contains
+  `file:src/billing/ledger.rs` on a `/` boundary, while `file:src/a` does not
+  contain `file:src/ab.rs`. Before, an agent deleting `CheckoutController`
+  and another changing `CheckoutController::checkout` met only when their
+  names happened to share enough tokens, as a MEDIUM candidate, and a
+  directory never met a file inside it. The finding's `scope` names the inner
+  scope, the member or the file, and its evidence carries `containment` with
+  the container; a `related_work` overlap names it as `contained_in`. Severity
+  follows the two declared operations as for a direct overlap and never
+  exceeds what they would get on one identical scope. It asserts, so it can
+  reach HIGH and gate acceptance, only when both operations were declared, the
+  full scopes nest, and the container's operation is destructive: deleting a
+  class while another agent modifies one of its methods is an asserted HIGH.
+  An additive operation on the container, and a class matched only by its
+  name without its namespace, give a MEDIUM candidate. A file does not contain
+  the symbols in it, and nothing follows dependencies or calls. Findings on
+  one identical scope keep their kind, severity and conflict identity.
+  Existing conflicts are not rewritten: a class-and-member pair recorded
+  before this change through the token match keeps its old conflict, keyed on
+  the publishing side's scope, and a new conflict for the pair is keyed on the
+  member.
 
 ### Changed
 
@@ -53,6 +76,15 @@ changes when they are called out here with a migration note.
   tool whose schema has one, so the tool was missing from Claude Code sessions.
   The schema no longer has it; a call with neither field is still refused with
   `INVALID_INPUT`, as before.
+- `publish_intent` lists a stored conflict once, however many overlapping
+  scopes reach it, and each `related_work` entry states one overlap per scope
+  it names, keeping the strongest, instead of one per pair of scopes. An intent
+  declaring one skill file, published against an intent declaring five copies
+  of it, got the same `cfl_` id five times and five overlaps for the one shared
+  file, one asserted and four token matches against the other copies. Storage
+  always held one conflict; only the response changes. When several overlaps
+  reach one conflict, the strongest is now the one recorded first, so an
+  asserted HIGH is never stored only as an observation of a MEDIUM conflict.
 
 ## [0.7.0] - 2026-11-12
 
