@@ -124,13 +124,66 @@ accepted or committed state.
 - Run `make msrv` before pushing. CI lints on the pinned minimum supported Rust
   version as well as stable, and Clippy's lint set differs between them, so a
   clean `make verify` on a newer toolchain does not guarantee a green CI run.
-- Update `CHANGELOG.md` under `Unreleased` for user-visible behavior.
+- Add a changelog fragment for user-visible behavior, as
+  [Changelog entries](#changelog-entries) describes. Do not edit
+  `CHANGELOG.md` itself.
 - Call out migrations, compatibility implications, and security considerations.
 - Do not rewrite unrelated work or commit generated `.foremerge` state.
 
 Maintainers may ask for an architecture decision to be documented before merging
 a protocol or storage change. Public interfaces are still pre-1.0, but avoid
 breaking them without a migration path and a clear changelog entry.
+
+## Changelog entries
+
+A user-visible change adds one small file under [`changelog.d/`](changelog.d/)
+in the same pull request, and leaves `CHANGELOG.md` alone. When every branch
+added its entries under `## [Unreleased]`, any two pull requests in flight
+edited the same lines and conflicted in Git, however independent their changes.
+Separate files do not. The release commit folds the fragments into
+`CHANGELOG.md` and deletes them, so between releases `Unreleased` stays empty.
+
+Name the file `<slug>.<section>.md`:
+
+- `<slug>` is your branch name in lowercase, with `/` and any other character
+  outside `a-z`, `0-9` and `-` replaced by `-`: `fix/check-conflicts-schema`
+  writes `fix-check-conflicts-schema.fixed.md`. Branch names are unique, so two
+  open pull requests cannot pick the same file.
+- `<section>` is `added`, `changed`, `deprecated`, `removed`, `fixed`,
+  `security` or `migration`. A change with entries in two sections adds two
+  files.
+
+The file holds the entries exactly as `CHANGELOG.md` will show them, in the
+style the changelog already uses: each entry starts with `- ` at the start of a
+line, continuation lines and further paragraphs are indented by two spaces, and
+lines wrap at 80 columns. Write for someone using Foremerge: what changed, why
+it matters, and what they need to do, such as a migration note. Use no headings,
+because the release writes them, and no em dashes.
+
+```markdown
+- `foremerge doctor` now names the ledger it checked, so a report from a
+  worktree says which repository's coordination state it describes.
+```
+
+`make changelog` prints the next release's sections as the fragments stand. The
+release lists sections in the order above and, within a section, fragments in
+file-name order; the maintainer may reorder or edit entries in the release
+commit, and writes the release's summary paragraph there by hand.
+
+`tests/changelog_fragments.rs`, which `cargo test` and so `make verify` run,
+fails when a fragment is misnamed or names an unknown section, when its text
+has a heading, a line outside any entry or an em dash, or when `CHANGELOG.md`
+has anything under `## [Unreleased]`. A branch that wrote its entries there the
+old way moves them into fragments with:
+
+```console
+cargo run --quiet --example changelog -- convert <slug>
+```
+
+It writes one fragment per section and empties `Unreleased` again. The tool is
+a Cargo example rather than a script so it needs nothing beyond the Rust
+toolchain, behaves the same on every platform, and shares its parser with the
+test that checks the format.
 
 ## Benchmark contributions
 
