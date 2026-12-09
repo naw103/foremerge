@@ -4,6 +4,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// The newest legacy MCP revision: a session opened by `initialize`.
@@ -109,6 +111,10 @@ pub struct StoreUnavailable {
     /// resolved and so there is no ledger to name.
     database: Option<String>,
     remedy: String,
+    /// Whether the server answering with this tries the store again, which
+    /// [`run_stdio_recovering`] does and [`run_stdio_unavailable`] does not.
+    /// It changes what the instructions and the remedy promise.
+    recovers: bool,
 }
 
 impl StoreUnavailable {
@@ -116,12 +122,13 @@ impl StoreUnavailable {
     /// and `message` its full text.
     pub fn new(code: impl Into<String>, message: impl Into<String>, database: &Path) -> Self {
         let code = code.into();
-        let remedy = remedy(&code);
+        let remedy = remedy(&code, false);
         Self {
             code,
             message: message.into(),
             database: Some(database.display().to_string()),
             remedy,
+            recovers: false,
         }
     }
 
@@ -136,19 +143,67 @@ impl StoreUnavailable {
             code: code.to_string(),
             message: message.into(),
             database: None,
-            remedy: remedy(code),
+            remedy: remedy(code, false),
+            recovers: false,
+        }
+    }
+
+    /// The error's typed prefix, such as `NOT_INITIALIZED`, or `ERROR`.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The full reason, as the server writes it to its stderr log.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The same reason, served by a server that tries the store again.
+    fn recovering(mut self) -> Self {
+        self.recovers = true;
+        self.remedy = remedy(&self.code, true);
+        self
+    }
+
+    /// What a request is told while an attempt to open the store has been
+    /// running for `waited` and has not finished. Nothing has failed yet, so
+    /// repeating the last failure would be stale: the ledger may well exist
+    /// now. An open that outlasts the wait is almost always queued behind
+    /// another process's write lock, so that is what it says.
+    fn still_opening(&self, waited: Duration) -> Self {
+        let seconds = waited.as_secs().max(1);
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        let message = format!(
+            "an attempt to open the coordination ledger has been waiting for {seconds} {unit}, usually because another process holds its write lock; the server keeps that attempt running and serves every call normally once it opens"
+        );
+        Self {
+            code: "ERROR".to_string(),
+            message,
+            database: self.database.clone(),
+            remedy: remedy("ERROR", true),
+            recovers: true,
         }
     }
 
     fn instructions(&self) -> String {
         let reason = self.message.trim_end().trim_end_matches('.');
+        // A server that tries again must not tell the agent the error is
+        // permanent: the agent would stop calling, and never see the fix.
+        let (tools, recovery) = if self.recovers {
+            (
+                "Foremerge tools return this error until it does",
+                format!(" {RECOVERY_NOTICE}"),
+            )
+        } else {
+            ("every Foremerge tool returns this error", String::new())
+        };
         match &self.database {
             Some(database) => format!(
-                "Foremerge unavailable: {reason}. The server is running, but it could not open the coordination ledger at {database}, so every Foremerge tool returns this error and this session is not coordinated with other agents. {UNAVAILABLE_GUIDANCE} For the user: {}",
+                "Foremerge unavailable: {reason}. The server is running, but it could not open the coordination ledger at {database}, so {tools} and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
             ),
             None => format!(
-                "Foremerge unavailable: {reason}. The server is running, but it could not resolve a Git repository where it was started, so there is no coordination ledger, every Foremerge tool returns this error, and this session is not coordinated with other agents. {UNAVAILABLE_GUIDANCE} For the user: {}",
+                "Foremerge unavailable: {reason}. The server is running, but it could not resolve a Git repository where it was started, so there is no coordination ledger, {tools}, and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
             ),
         }
@@ -194,9 +249,25 @@ pub const REPOSITORY_UNREADABLE: &str = "REPOSITORY_UNREADABLE";
 
 const UNAVAILABLE_GUIDANCE: &str = "Tell the user and leave the fix to them: do not delete, move, or edit the ledger, and do not change the MCP client configuration.";
 
+/// What an unavailable server that tries the store again tells the agent, in
+/// the instructions, on top of the reason and the remedy.
+const RECOVERY_NOTICE: &str = "The server tries again when a Foremerge tool is called, at most once a second, so once the cause is fixed the next call is served normally, without a restart.";
+
 /// What the operator does about a store the server could not open.
-fn remedy(code: &str) -> String {
+///
+/// `recovers` says whether this server tries the store again on later calls.
+/// When it does, a fix that leaves the server's own launch alone, such as
+/// `init`, `ledger migrate` or a lock clearing, needs no restart. A fix that
+/// changes where or how the client launches it still does.
+fn remedy(code: &str, recovers: bool) -> String {
     const RELAUNCH: &str = "then restart the client session so it relaunches `foremerge mcp`";
+    // What follows the operator's fix, completing the sentence that names it.
+    let then = if recovers {
+        "; the server tries again on the next Foremerge tool call, so the session needs no restart"
+            .to_string()
+    } else {
+        format!(", {RELAUNCH}")
+    };
     if code == NOT_A_REPOSITORY {
         // Nothing is broken: the client started the server somewhere that is
         // not a repository. Which repository to coordinate is the operator's
@@ -205,28 +276,41 @@ fn remedy(code: &str) -> String {
             "Start the client from inside the repository you want coordinated, or register the server as `foremerge --cwd /absolute/path/to/repository mcp`, {RELAUNCH}. Nothing else is wrong."
         )
     } else if code == GIT_UNAVAILABLE {
-        format!(
-            "Install Git, or make it available on the PATH of the client that starts Foremerge, {RELAUNCH}."
-        )
+        if recovers {
+            // A running process keeps the PATH it was started with, so only
+            // Git installed into a directory already on it is found again.
+            "Install Git, or make it available on the PATH of the client that starts Foremerge. The server looks for Git again on the next Foremerge tool call, but with the PATH it was started with: if the client's PATH had to change, restart the client session so it relaunches `foremerge mcp`.".to_string()
+        } else {
+            format!(
+                "Install Git, or make it available on the PATH of the client that starts Foremerge, {RELAUNCH}."
+            )
+        }
     } else if code == REPOSITORY_UNREADABLE {
         // Git's own error, carried in the message, names the cause: commonly
         // `safe.directory` ownership protection, a gitfile pointing nowhere,
         // or metadata the client's user cannot read.
         format!(
-            "Run `git status` in that directory as the user the client runs as, fix what Git reports there, {RELAUNCH}."
+            "Run `git status` in that directory as the user the client runs as, fix what Git reports there{then}."
         )
     } else if code == "NOT_INITIALIZED" {
         // Initializing a repository is the operator's decision, so the server
         // says what to run rather than running it. A client starting is not
-        // permission to opt a repository into coordination.
+        // permission to opt a repository into coordination, and neither is a
+        // later retry: it only opens a ledger `init` has already created.
         format!(
-            "Run `foremerge init` in this repository if you want its agents coordinated, {RELAUNCH}. Until then Foremerge is inactive here, which is a valid state: nothing else is wrong."
+            "Run `foremerge init` in this repository if you want its agents coordinated{then}. Until then Foremerge is inactive here, which is a valid state: nothing else is wrong."
         )
     } else if code == "MIGRATION_REQUIRED" {
         // Migrating is one way, so it is the operator's step, never the
         // server's: an older client still using the ledger would be locked out.
+        // A retry opens the ledger only once the operator has migrated it.
+        let close = if recovers {
+            "close the sessions still running an older one"
+        } else {
+            "close their sessions"
+        };
         format!(
-            "This server is Foremerge {} and the ledger is at an older schema. Upgrade every client in this repository to this version and close their sessions. Then, in the repository, run `foremerge ledger migrate` to see what it will do and `foremerge ledger migrate --yes` to do it (it backs the ledger up first), {RELAUNCH}.",
+            "This server is Foremerge {} and the ledger is at an older schema. Upgrade every client in this repository to this version and {close}. Then, in the repository, run `foremerge ledger migrate` to see what it will do and `foremerge ledger migrate --yes` to do it (it backs the ledger up first){then}.",
             crate::db::build_label()
         )
     } else if code == "UNSUPPORTED_SCHEMA" {
@@ -237,34 +321,292 @@ fn remedy(code: &str) -> String {
             |_| "foremerge".to_string(),
             |path| path.display().to_string(),
         );
+        // A new binary needs a new process, so upgrading always means a
+        // restart. Setting the ledger aside does not.
+        let reset = if recovers {
+            ", and the server tries the resulting ledger on the next Foremerge tool call, with no restart"
+        } else {
+            ""
+        };
         format!(
-            "This server is {binary} (version {}). Upgrade the binary this client launches to a Foremerge release that supports the ledger's schema, and run `foremerge setup` with it, {RELAUNCH}. If no release supports that schema yet, a development build has migrated this ledger: `foremerge ledger reset` sets it aside and starts a fresh one or restores a backup.",
+            "This server is {binary} (version {}). Upgrade the binary this client launches to a Foremerge release that supports the ledger's schema, and run `foremerge setup` with it, {RELAUNCH}. If no release supports that schema yet, a development build has migrated this ledger: `foremerge ledger reset` sets it aside and starts a fresh one or restores a backup{reset}.",
             env!("CARGO_PKG_VERSION")
         )
     } else {
+        let transient = if recovers {
+            "nothing needs doing: the server opens the ledger once the lock clears"
+        } else {
+            "the restart alone is enough"
+        };
         format!(
-            "Run `foremerge doctor` in the repository to diagnose the ledger and fix the cause, {RELAUNCH}. If the cause was transient, such as another process holding the database lock, the restart alone is enough."
+            "Run `foremerge doctor` in the repository to diagnose the ledger and fix the cause{then}. If the cause was transient, such as another process holding the database lock, {transient}."
         )
     }
 }
 
-/// The state the server answers from.
+/// The state one request is answered from.
 #[derive(Clone, Copy)]
 enum Backend<'a> {
     Ready(&'a Foremerge),
     Unavailable(&'a StoreUnavailable),
 }
 
+/// Opens the store again, exactly as the server tried to at startup.
+type Reopen = Arc<dyn Fn() -> Result<Foremerge, StoreUnavailable> + Send + Sync>;
+
+/// How often an unavailable server tries the store, and how long a request
+/// waits for one try.
+#[derive(Clone, Copy, Debug)]
+struct Pacing {
+    /// The least time from the end of one attempt to the start of the next.
+    interval: Duration,
+    /// The longest a request waits for the attempt it started.
+    wait: Duration,
+}
+
+/// One attempt a second at most, and never more than two seconds of waiting
+/// for one.
+///
+/// An attempt resolves the repository with a few short `git` processes and,
+/// when a ledger exists, opens it, which holds the ledger's write lock for the
+/// length of a schema check. A failure that never clears, a repository that
+/// never runs `foremerge init` above all, therefore costs at most one attempt
+/// a second however fast an agent calls, and nothing while the server is
+/// idle, because only requests start attempts. A second is still shorter than
+/// any fix takes an operator, so the agent's first call after the fix is
+/// served.
+///
+/// A healthy open takes tens of milliseconds, so two seconds is ample for it,
+/// yet it is a fifth of the ten-second busy timeout an attempt queued behind
+/// another process's write lock can run to. Such an attempt keeps running on
+/// its blocking thread after its request gives up, only the request that
+/// started an attempt waits for it, and no attempt starts while one runs. A
+/// lock held for minutes therefore costs one two-second wait per attempt, not
+/// one per call.
+const PACING: Pacing = Pacing {
+    interval: Duration::from_secs(1),
+    wait: Duration::from_secs(2),
+};
+
+/// An attempt to open the store, running on a blocking thread. It yields when
+/// it finished, so a result collected late is not mistaken for a fresh one.
+struct Attempt {
+    started: Instant,
+    handle: tokio::task::JoinHandle<(Instant, Result<Foremerge, StoreUnavailable>)>,
+}
+
+/// An unavailable server's way back to ready.
+struct Recovery {
+    /// The newest failure: the startup one until an attempt fails.
+    failure: StoreUnavailable,
+    /// Shown instead of `failure` while an attempt outlasts the wait.
+    opening: Option<StoreUnavailable>,
+    /// `None` for a server that never tries again.
+    reopen: Option<Reopen>,
+    attempt: Option<Attempt>,
+    /// When the last attempt finished, or the server started.
+    finished_at: Instant,
+    pacing: Pacing,
+}
+
+impl Recovery {
+    fn never(failure: StoreUnavailable) -> Self {
+        Self {
+            failure,
+            opening: None,
+            reopen: None,
+            attempt: None,
+            finished_at: Instant::now(),
+            pacing: PACING,
+        }
+    }
+
+    fn new(failure: StoreUnavailable, reopen: Reopen, pacing: Pacing) -> Self {
+        Self {
+            failure: failure.recovering(),
+            opening: None,
+            reopen: Some(reopen),
+            attempt: None,
+            // The caller has just tried and failed, so the first retry waits
+            // out the interval like any other.
+            finished_at: Instant::now(),
+            pacing,
+        }
+    }
+
+    /// What a request is told while the store stays unavailable.
+    fn reason(&self) -> &StoreUnavailable {
+        self.opening.as_ref().unwrap_or(&self.failure)
+    }
+
+    /// Try the store when the pacing allows, and return it once it opens.
+    async fn try_open(&mut self) -> Option<Foremerge> {
+        let reopen = Arc::clone(self.reopen.as_ref()?);
+        if let Some(attempt) = self.attempt.take() {
+            if !attempt.handle.is_finished() {
+                // An earlier request already waited for this attempt. Waiting
+                // again would make every call as slow as the wait while a lock
+                // is held, and starting another would queue two behind it.
+                self.opening = Some(self.failure.still_opening(attempt.started.elapsed()));
+                self.attempt = Some(attempt);
+                return None;
+            }
+            if let Some(service) = self.settle(attempt.handle.await) {
+                return Some(service);
+            }
+        }
+        if self.finished_at.elapsed() < self.pacing.interval {
+            return None;
+        }
+        let started = Instant::now();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let outcome = reopen();
+            (Instant::now(), outcome)
+        });
+        match tokio::time::timeout(self.pacing.wait, &mut handle).await {
+            Ok(joined) => self.settle(joined),
+            Err(_) => {
+                self.opening = Some(self.failure.still_opening(started.elapsed()));
+                self.attempt = Some(Attempt { started, handle });
+                None
+            }
+        }
+    }
+
+    /// Record how an attempt ended. A failure replaces the reason every later
+    /// request is given, and reaches the server's log when it changed.
+    fn settle(
+        &mut self,
+        joined: Result<(Instant, Result<Foremerge, StoreUnavailable>), tokio::task::JoinError>,
+    ) -> Option<Foremerge> {
+        self.opening = None;
+        let (finished_at, outcome) = joined.unwrap_or_else(|error| {
+            let stopped = StoreUnavailable {
+                code: "ERROR".to_string(),
+                message: format!("the attempt to open the coordination ledger stopped: {error}"),
+                database: self.failure.database.clone(),
+                remedy: String::new(),
+                recovers: false,
+            };
+            (Instant::now(), Err(stopped))
+        });
+        self.finished_at = finished_at;
+        match outcome {
+            Ok(service) => Some(service),
+            Err(failure) => {
+                let failure = failure.recovering();
+                if failure.code != self.failure.code || failure.message != self.failure.message {
+                    log(format_args!("error: {}", failure.message));
+                }
+                self.failure = failure;
+                None
+            }
+        }
+    }
+}
+
+/// Write one line to the server's log, its stderr, which clients keep beside
+/// the session. `eprintln!` panics when the write fails, and a client that
+/// closed the pipe mid-session must cost the line, not the server.
+fn log(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// What the server answers from, owned by the loop that reads stdin.
+///
+/// It only ever moves from unavailable to ready. A ready server never reopens:
+/// a ledger replaced or migrated under it is refused by every call with
+/// `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA`, because reopening would quietly
+/// move the session onto a different ledger.
+enum State {
+    Ready(Foremerge),
+    Unavailable(Box<Recovery>),
+}
+
+impl State {
+    /// Before answering `message`, give an unavailable store another try if
+    /// the answer depends on it, and become ready if it opens.
+    async fn prepare(&mut self, message: &Value) {
+        let Self::Unavailable(recovery) = self else {
+            return;
+        };
+        if !reads_store(message) {
+            return;
+        }
+        let Some(service) = recovery.try_open().await else {
+            return;
+        };
+        log(format_args!(
+            "foremerge mcp: opened the coordination ledger at {}; serving every call normally",
+            service.store().path().display()
+        ));
+        *self = Self::Ready(service);
+    }
+
+    fn backend(&self) -> Backend<'_> {
+        match self {
+            Self::Ready(service) => Backend::Ready(service),
+            Self::Unavailable(recovery) => Backend::Unavailable(recovery.reason()),
+        }
+    }
+}
+
+/// Whether answering `message` depends on the store: a tool call, or the
+/// instructions `initialize` and `server/discover` carry. Only these make an
+/// unavailable server try the store again. The catalog, `ping` and
+/// notifications read the same either way.
+fn reads_store(message: &Value) -> bool {
+    let reads = |entry: &Value| {
+        entry.get("id").is_some()
+            && matches!(
+                entry.get("method").and_then(Value::as_str),
+                Some("tools/call" | "initialize" | "server/discover")
+            )
+    };
+    match message {
+        Value::Array(batch) => batch.iter().any(reads),
+        message => reads(message),
+    }
+}
+
 pub async fn run_stdio(service: Foremerge) -> anyhow::Result<()> {
-    serve_stdio(Backend::Ready(&service)).await
+    serve_stdio(State::Ready(service)).await
 }
 
 /// Serve MCP without a store, so the client can still tell the agent why.
+///
+/// This server never tries the store again: every tool call returns the same
+/// reason until the client relaunches it. `foremerge mcp` serves with
+/// [`run_stdio_recovering`] instead.
 pub async fn run_stdio_unavailable(unavailable: StoreUnavailable) -> anyhow::Result<()> {
-    serve_stdio(Backend::Unavailable(&unavailable)).await
+    serve_stdio(State::Unavailable(Box::new(Recovery::never(unavailable)))).await
 }
 
-async fn serve_stdio(backend: Backend<'_>) -> anyhow::Result<()> {
+/// Serve MCP without a store, and keep trying to open it.
+///
+/// A lock held past the busy timeout at startup, or an operator's fix such as
+/// `foremerge init` or `foremerge ledger migrate --yes`, used to need the
+/// client to relaunch the server. Now, while the store is unavailable, a
+/// request whose answer depends on it calls `reopen`, which must repeat what
+/// the caller tried at startup, and the first success makes the server ready
+/// for that request and every later one, exactly as if it had started ready.
+/// A failure is answered with its own reason rather than the startup one.
+/// Attempts start at most once a second, only one runs at a time, and a
+/// request waits at most two seconds for the one it started.
+///
+/// `reopen` runs again and again, so it must leave nothing behind when it
+/// fails: it must not create a ledger the operator has not initialized, nor
+/// migrate one.
+pub async fn run_stdio_recovering<F>(unavailable: StoreUnavailable, reopen: F) -> anyhow::Result<()>
+where
+    F: Fn() -> Result<Foremerge, StoreUnavailable> + Send + Sync + 'static,
+{
+    let recovery = Recovery::new(unavailable, Arc::new(reopen), PACING);
+    serve_stdio(State::Unavailable(Box::new(recovery))).await
+}
+
+async fn serve_stdio(mut state: State) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
     // A terminal on stdin means a person is here, not a client. Real clients
     // get byte-identical behaviour because their stdin is a pipe.
@@ -279,7 +621,10 @@ async fn serve_stdio(backend: Backend<'_>) -> anyhow::Result<()> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => dispatch(backend, message).await,
+            Ok(message) => {
+                state.prepare(&message).await;
+                dispatch(state.backend(), message).await
+            }
             Err(error) => {
                 if interactive {
                     eprintln!("\n{}", interactive_parse_hint(line.trim()));
@@ -2783,7 +3128,11 @@ mod tests {
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert_eq!(error["code"], NOT_A_REPOSITORY, "{refused}");
         assert_eq!(error["database"], Value::Null, "{refused}");
-        assert_eq!(error["remedy"], remedy(NOT_A_REPOSITORY), "{refused}");
+        assert_eq!(
+            error["remedy"],
+            remedy(NOT_A_REPOSITORY, false),
+            "{refused}"
+        );
     }
 
     #[tokio::test]
@@ -2859,6 +3208,332 @@ mod tests {
             "{instructions}"
         );
         assert!(!instructions.contains('\u{2014}'), "{instructions}");
+    }
+
+    // I-074: an unavailable server tries the store again.
+
+    fn not_initialized() -> StoreUnavailable {
+        StoreUnavailable::new(
+            "NOT_INITIALIZED",
+            "NOT_INITIALIZED: Foremerge is not initialized in /repo; run `foremerge init` there to coordinate its agents",
+            Path::new(LEDGER),
+        )
+    }
+
+    /// A `reopen` that hands `open` the number of the attempt, counting from
+    /// one, and the count of attempts so far.
+    fn counted(
+        open: impl Fn(usize) -> Result<Foremerge, StoreUnavailable> + Send + Sync + 'static,
+    ) -> (Reopen, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let reopen: Reopen = Arc::new(move || open(counter.fetch_add(1, Ordering::SeqCst) + 1));
+        (reopen, attempts)
+    }
+
+    fn attempts(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn retrying(failure: StoreUnavailable, reopen: Reopen, pacing: Pacing) -> State {
+        State::Unavailable(Box::new(Recovery::new(failure, reopen, pacing)))
+    }
+
+    /// Answer one message as the stdio loop does.
+    async fn serve(state: &mut State, message: Value) -> Value {
+        state.prepare(&message).await;
+        dispatch(state.backend(), message)
+            .await
+            .expect("a response")
+    }
+
+    /// Every request may try the store, and the wait is long enough for any
+    /// in-memory open.
+    const EAGER: Pacing = Pacing {
+        interval: Duration::ZERO,
+        wait: Duration::from_secs(10),
+    };
+
+    #[tokio::test]
+    async fn an_unavailable_server_becomes_ready_once_the_store_opens_in_both_eras() {
+        // The same requests in each era: a legacy session, and modern
+        // per-request envelopes.
+        let request = |modern_era: bool, id: u64, method: &str, params: Value| {
+            if modern_era {
+                modern(id, method, params)
+            } else {
+                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+            }
+        };
+        for modern_era in [false, true] {
+            let (reopen, counter) = counted(|attempt| match attempt {
+                1 => Err(unsupported_schema()),
+                _ => Ok(Foremerge::new(Store::in_memory().unwrap())),
+            });
+            let mut state = retrying(not_initialized(), reopen, EAGER);
+
+            // The catalog does not depend on the store, so it tries nothing.
+            let listed = serve(&mut state, request(modern_era, 1, "tools/list", json!({}))).await;
+            assert_eq!(listed["result"]["tools"], Value::Array(tool_catalog()));
+            assert_eq!(attempts(&counter), 0, "tools/list must not try the store");
+
+            // A failed attempt is answered with its own reason, not the
+            // startup one.
+            let status = json!({ "name": "status", "arguments": {} });
+            let refused = serve(
+                &mut state,
+                request(modern_era, 2, "tools/call", status.clone()),
+            )
+            .await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            assert_eq!(
+                refused["result"]["structuredContent"]["code"], "UNSUPPORTED_SCHEMA",
+                "{refused}"
+            );
+            assert_eq!(attempts(&counter), 1);
+
+            // The next attempt opens it, and this very call is served.
+            let registered = serve(
+                &mut state,
+                request(
+                    modern_era,
+                    3,
+                    "tools/call",
+                    json!({ "name": "register_agent", "arguments": { "name": "late", "model": "test" } }),
+                ),
+            )
+            .await;
+            assert_eq!(registered["result"]["isError"], false, "{registered}");
+            assert!(matches!(state, State::Ready(_)));
+
+            // From then on it is a ready server, and it never tries again.
+            let served = serve(&mut state, request(modern_era, 4, "tools/call", status)).await;
+            assert_eq!(served["result"]["isError"], false, "{served}");
+            assert_eq!(
+                served["result"]["structuredContent"]["agents"][0]["name"], "late",
+                "{served}"
+            );
+            let instructions = if modern_era {
+                let discovered =
+                    serve(&mut state, request(true, 5, "server/discover", json!({}))).await;
+                assert_eq!(
+                    discovered["result"]["ttlMs"], CATALOG_TTL_MS,
+                    "{discovered}"
+                );
+                discovered["result"]["instructions"].clone()
+            } else {
+                serve(&mut state, request(false, 5, "initialize", json!({}))).await["result"]
+                    ["instructions"]
+                    .clone()
+            };
+            assert_eq!(instructions, INSTRUCTIONS);
+            assert_eq!(attempts(&counter), 2, "a ready server never reopens");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retrying_server_says_it_recovers_without_a_restart() {
+        let (reopen, _) = counted(|_| Err(not_initialized()));
+        let mut state = retrying(not_initialized(), reopen, EAGER);
+        let initialized = serve(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+        let instructions = initialized["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with("Foremerge unavailable: NOT_INITIALIZED:"),
+            "{instructions}"
+        );
+        assert!(instructions.contains(RECOVERY_NOTICE), "{instructions}");
+        assert!(
+            !instructions.contains("every Foremerge tool returns this error")
+                && !instructions.contains("restart the client session"),
+            "a server that recovers must not call the error permanent: {instructions}"
+        );
+        assert!(!instructions.contains('\u{2014}'), "{instructions}");
+        let refused = serve(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "status", "arguments": {} }
+            }),
+        )
+        .await;
+        let remedy = refused["result"]["structuredContent"]["remedy"]
+            .as_str()
+            .unwrap();
+        assert!(
+            remedy.contains("foremerge init") && remedy.contains("needs no restart"),
+            "{remedy}"
+        );
+
+        // A fix that changes how the client launches the server still needs
+        // a restart, retrying or not.
+        for code in [NOT_A_REPOSITORY, "UNSUPPORTED_SCHEMA"] {
+            assert!(
+                remedy_for_both(code)
+                    .iter()
+                    .all(|remedy| remedy.contains("restart the client session")),
+                "{code}"
+            );
+        }
+        // Every other code needs no restart once the server retries.
+        for code in [
+            REPOSITORY_UNREADABLE,
+            "NOT_INITIALIZED",
+            "MIGRATION_REQUIRED",
+            "ERROR",
+        ] {
+            let [retrying, never] = remedy_for_both(code);
+            assert!(
+                retrying.contains("needs no restart")
+                    && !retrying.contains("restart the client session"),
+                "{code}: {retrying}"
+            );
+            assert!(
+                never.contains("restart the client session"),
+                "{code}: {never}"
+            );
+        }
+        for remedy in remedy_for_both(GIT_UNAVAILABLE) {
+            assert!(!remedy.contains('\u{2014}'), "{remedy}");
+        }
+
+        // A server that never retries keeps saying so.
+        let never = unsupported_schema();
+        assert!(
+            never
+                .instructions()
+                .contains("every Foremerge tool returns this error"),
+            "{}",
+            never.instructions()
+        );
+    }
+
+    fn remedy_for_both(code: &str) -> [String; 2] {
+        [remedy(code, true), remedy(code, false)]
+    }
+
+    /// Make the last attempt `ago` old, as if that much time had passed, so
+    /// pacing is tested without racing the clock on a busy machine.
+    fn age_last_attempt(state: &mut State, ago: Duration) {
+        let State::Unavailable(recovery) = state else {
+            panic!("the server is no longer unavailable");
+        };
+        recovery.finished_at = Instant::now()
+            .checked_sub(ago)
+            .expect("the monotonic clock has run that long");
+    }
+
+    #[tokio::test]
+    async fn retries_wait_out_the_interval_whatever_the_call_rate() {
+        let (reopen, counter) = counted(|_| Err(unsupported_schema()));
+        let pacing = Pacing {
+            interval: Duration::from_secs(60),
+            wait: Duration::from_secs(10),
+        };
+        let mut state = retrying(not_initialized(), reopen, pacing);
+        let call = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "status", "arguments": {} }
+            })
+        };
+        // The startup attempt counts: calls straight after it try nothing.
+        for id in 0..20 {
+            let answer = serve(&mut state, call(id)).await;
+            assert_eq!(
+                answer["result"]["structuredContent"]["code"],
+                "NOT_INITIALIZED"
+            );
+        }
+        assert_eq!(attempts(&counter), 0);
+
+        // Once the interval has passed, the next call tries, and the calls
+        // after it, however many, wait for the interval again.
+        age_last_attempt(&mut state, Duration::from_secs(61));
+        for id in 20..40 {
+            let answer = serve(&mut state, call(id)).await;
+            assert_eq!(
+                answer["result"]["structuredContent"]["code"], "UNSUPPORTED_SCHEMA",
+                "every call after the attempt carries its reason: {answer}"
+            );
+        }
+        assert_eq!(attempts(&counter), 1, "one attempt per interval");
+
+        age_last_attempt(&mut state, Duration::from_secs(61));
+        serve(&mut state, call(40)).await;
+        assert_eq!(attempts(&counter), 2, "and one more in the next interval");
+    }
+
+    #[tokio::test]
+    async fn a_slow_attempt_holds_no_call_past_the_wait_and_never_runs_twice() {
+        // An open queued behind another process's write lock runs until the
+        // busy timeout. Calls meanwhile must answer promptly, and must not
+        // queue a second attempt behind the first.
+        // The bounds below leave a second or more either side of what they
+        // tell apart, so a busy machine cannot flip them.
+        let (reopen, counter) = counted(|_| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(Foremerge::new(Store::in_memory().unwrap()))
+        });
+        let pacing = Pacing {
+            interval: Duration::ZERO,
+            wait: Duration::from_secs(2),
+        };
+        let mut state = retrying(not_initialized(), reopen, pacing);
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "status", "arguments": {} }
+        });
+
+        let started = Instant::now();
+        let first = serve(&mut state, call.clone()).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the call that started the attempt waits only the wait: {:?}",
+            started.elapsed()
+        );
+        let error = &first["result"]["structuredContent"];
+        assert_eq!(error["code"], "ERROR", "{first}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("has been waiting")),
+            "{first}"
+        );
+        assert_eq!(error["database"], LEDGER, "{first}");
+
+        let again = Instant::now();
+        let second = serve(&mut state, call.clone()).await;
+        assert!(
+            again.elapsed() < Duration::from_secs(1),
+            "a later call does not wait for an attempt it did not start: {:?}",
+            again.elapsed()
+        );
+        assert_eq!(second["result"]["isError"], true, "{second}");
+        assert_eq!(attempts(&counter), 1, "no second attempt while one runs");
+
+        // Once the attempt finishes in the background, the next call is
+        // served without starting another.
+        tokio::time::sleep(Duration::from_secs(5).saturating_sub(started.elapsed())).await;
+        let served = loop {
+            let answer = serve(&mut state, call.clone()).await;
+            if answer["result"]["isError"] == false || started.elapsed() > Duration::from_secs(30) {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(served["result"]["isError"], false, "{served}");
+        assert_eq!(attempts(&counter), 1);
     }
 
     async fn tools_call_result(service: &Foremerge, name: &str, arguments: Value) -> Value {

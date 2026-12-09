@@ -555,7 +555,11 @@ repository and so has none, it still answers both revisions: `initialize`,
 `initialize` and `server/discover` results start with `Foremerge unavailable:`
 and give the reason, and every
 tool call returns `isError: true` with `code`, `message`, `guidance` for the
-agent, and `remedy` for the operator in `structuredContent`. See
+agent, and `remedy` for the operator in `structuredContent`. While it is
+unavailable, the server tries the store again before answering a tool call,
+`initialize` or `server/discover`, at most once a second, in either revision.
+Once the store opens, that request and every later one are served as by a
+server that started ready. See
 [Tools answer "Foremerge unavailable"](#tools-answer-foremerge-unavailable).
 
 Do not use pretty-printed multi-line JSON on stdin because newline framing is
@@ -590,6 +594,22 @@ written to the server's stderr log. The instructions ask the agent to tell you
 and to leave the ledger and the client configuration alone. Until it is fixed,
 the session is not coordinated with other agents.
 
+Most fixes need no restart. While the store is unavailable, the server tries it
+again when a Foremerge tool is called, at most once a second, the same way it
+tried at startup, and the first call that finds it open is served normally, as
+is every call after it. The stderr log records the recovery. A retry never
+creates the store and never migrates it, so it only finds what `foremerge
+init` or `foremerge ledger migrate --yes` has left there. Each refusal carries
+the reason from the newest attempt, so the code can change as the cause does.
+An attempt queued behind another process's write lock can wait up to ten
+seconds; a call waits for it at most two, then answers `ERROR` with a message
+saying the attempt is still waiting, and calls after that answer at once while
+the attempt carries on. Only one attempt runs at a time.
+
+A fix that changes how the client launches the server, such as a new binary,
+another `--cwd`, or a different `PATH`, still needs the client session
+restarted.
+
 - `NOT_A_REPOSITORY` means the client started the server outside a Git
   repository, so there is nothing to coordinate. Start the client inside the
   repository, or register the server with `--cwd /absolute/path/to/repository`
@@ -600,7 +620,9 @@ the session is not coordinated with other agents.
 - `GIT_UNAVAILABLE` means the server could not run `git`. Clients started from
   a desktop launcher do not inherit your shell's `PATH`, so Git can be
   installed and still missing for them. Make it available on the client's
-  `PATH`, then restart the client.
+  `PATH`, then restart the client. The server looks for Git again on each
+  retry, but with the `PATH` it started with, so Git installed into a
+  directory already on that `PATH` is found without a restart.
 - `REPOSITORY_UNREADABLE` means there is a repository but Git refused to open
   it. The message carries Git's own error. Run `git status` there as the user
   the client runs as: common causes are `safe.directory` ownership protection,
@@ -610,7 +632,9 @@ the session is not coordinated with other agents.
   uses, and this build will not migrate it on its own. Follow
   [Upgrading Foremerge](#upgrading-foremerge): upgrade every client, close the
   sessions, run `foremerge ledger migrate` to see what it will do, then
-  `foremerge ledger migrate --yes`, and restart them.
+  `foremerge ledger migrate --yes`, and restart them. A session whose server
+  already runs this build and is still open opens the migrated ledger on its
+  next tool call.
 - `UNSUPPORTED_SCHEMA` means a newer Foremerge build has already migrated the
   ledger. From 0.4.3 the message names that build's version when the ledger
   recorded it. Upgrade the binary the client launches to that version or newer,
@@ -621,14 +645,17 @@ the session is not coordinated with other agents.
   [Recovering a ledger](#recovering-a-ledger).
 - For any other code, run `foremerge doctor` in the repository. Its
   `database_error` field reports why the store cannot be used. A transient
-  cause, such as another process holding the database lock, clears when the
-  client session restarts.
+  cause, such as another process holding the database lock, clears on its
+  own: the first tool call after it clears is served.
 
 ### Tools answer `UNSUPPORTED_SCHEMA` or `LEDGER_REPLACED` mid-session
 
 The server opened the ledger normally, and the ledger changed afterwards. Every
 call rechecks, so the server stops rather than writing into a ledger it no
-longer understands.
+longer understands. Unlike a server that has not opened its ledger yet, it does
+not try again: a server that has opened one ledger never opens another, so a
+session cannot move onto a different ledger without a restart. That holds for
+a server that recovered from an unavailable start, too.
 
 - `UNSUPPORTED_SCHEMA` means another Foremerge build migrated the ledger while
   this server was running, typically `foremerge ledger migrate` run by a newer

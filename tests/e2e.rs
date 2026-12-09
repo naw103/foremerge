@@ -7042,6 +7042,386 @@ fn both_eras_get_the_reason_outside_any_repository() {
     );
 }
 
+// I-074: an unavailable MCP server tries the store again, so a lock that
+// clears or an operator's fix takes effect without the client relaunching it.
+
+/// A `foremerge mcp` server kept running across requests, so a test can change
+/// the repository underneath it and hear the same process answer.
+struct LiveMcp {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl LiveMcp {
+    /// Start the server the way a client does, from the repository and
+    /// without `--database`, so it resolves the default repository store.
+    fn start(repo: &Path) -> Self {
+        let mut child = Command::new(foremerge_bin())
+            .arg("--cwd")
+            .arg(repo)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn MCP server");
+        let stdin = child.stdin.take().expect("MCP stdin");
+        let reader = std::io::BufReader::new(child.stdout.take().expect("MCP stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            reader,
+            next_id: 0,
+        }
+    }
+
+    /// Send one request, in the legacy era or with the modern `_meta`.
+    fn request(&mut self, modern_era: bool, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let message = if modern_era {
+            modern_request(self.next_id, method, params)
+        } else {
+            json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params })
+        };
+        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
+        stdio_request(stdin, &mut self.reader, message)
+    }
+
+    /// The handshake's instructions: `initialize` for a legacy session,
+    /// `server/discover` for a modern client.
+    fn instructions(&mut self, modern_era: bool) -> String {
+        let response = if modern_era {
+            self.request(true, "server/discover", json!({}))
+        } else {
+            self.request(
+                false,
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "foremerge-e2e", "version": "1" }
+                }),
+            )
+        };
+        response["result"]["instructions"]
+            .as_str()
+            .unwrap_or_else(|| panic!("instructions in {response}"))
+            .to_string()
+    }
+
+    fn call(&mut self, modern_era: bool, name: &str, arguments: Value) -> Value {
+        self.request(
+            modern_era,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    /// Call a tool until it is served, as an agent told the server recovers
+    /// would, and return the first answer that is not an error.
+    fn call_until_served(&mut self, modern_era: bool, name: &str, arguments: Value) -> Value {
+        let budget = wait_budget(Duration::from_secs(20));
+        let deadline = Instant::now() + budget;
+        loop {
+            let response = self.call(modern_era, name, arguments.clone());
+            if response["result"]["isError"] == false {
+                return response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name} was still refused after {}s: {response}\n\
+                 If this machine is busy, raise FOREMERGE_TEST_TIMEOUT_SCALE and retry \
+                 before assuming a regression.",
+                budget.as_secs()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Close stdin, require a clean exit, and return the server's stderr.
+    fn finish(mut self) -> String {
+        drop(self.stdin.take());
+        let status = self.child.wait().expect("wait for MCP server");
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(
+            &mut self.child.stderr.take().expect("MCP stderr"),
+            &mut stderr,
+        )
+        .expect("read MCP stderr");
+        assert!(status.success(), "MCP process failed: {stderr}");
+        stderr
+    }
+}
+
+impl Drop for LiveMcp {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Where a repository's default ledger lives, for commands that name it.
+fn default_ledger(repo: &Path) -> PathBuf {
+    repo.join(".git").join("foremerge").join("state.sqlite3")
+}
+
+#[test]
+fn mcp_recovers_once_the_repository_is_initialized_without_a_restart() {
+    // The server used to answer every call from the reason it captured at
+    // startup, so `foremerge init` took effect only once the client relaunched
+    // it. Both revisions are served by the same state, and each is checked.
+    for modern_era in [false, true] {
+        let repo = create_repo();
+        let database = default_ledger(&repo.root);
+        let runtime = database.parent().expect("runtime directory").to_path_buf();
+        let mut server = LiveMcp::start(&repo.root);
+
+        let instructions = server.instructions(modern_era);
+        assert!(
+            instructions.starts_with("Foremerge unavailable: NOT_INITIALIZED:"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("without a restart"),
+            "the agent must learn the server recovers: {instructions}"
+        );
+        let refused = server.call(modern_era, "status", json!({}));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(
+            refused["result"]["structuredContent"]["code"], "NOT_INITIALIZED",
+            "{refused}"
+        );
+        // Past the retry interval: a retry must not do what `init` does.
+        std::thread::sleep(Duration::from_millis(1100));
+        let refused = server.call(modern_era, "status", json!({}));
+        assert_eq!(
+            refused["result"]["structuredContent"]["code"], "NOT_INITIALIZED",
+            "{refused}"
+        );
+        assert!(
+            !runtime.exists(),
+            "retrying must not create coordination state before `foremerge init`"
+        );
+
+        cli_success(&repo.root, Some(&database), ["init"]);
+
+        let registered = server.call_until_served(
+            modern_era,
+            "register_agent",
+            json!({ "name": "after-init", "model": "e2e" }),
+        );
+        let agent_id = registered["result"]["structuredContent"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("agent id in {registered}"))
+            .to_string();
+        let status = server.call(modern_era, "status", json!({}));
+        assert_eq!(status["result"]["isError"], false, "{status}");
+        if modern_era {
+            let discovered = server.request(true, "server/discover", json!({}));
+            let result = &discovered["result"];
+            assert!(
+                result["instructions"]
+                    .as_str()
+                    .is_some_and(|text| !text.starts_with("Foremerge unavailable")),
+                "a recovered server hands out the working instructions: {discovered}"
+            );
+            assert_eq!(result["ttlMs"], 3_600_000, "{discovered}");
+        }
+        let stderr = server.finish();
+        assert!(stderr.contains("error: NOT_INITIALIZED:"), "{stderr}");
+        assert!(
+            stderr.contains("opened the coordination ledger at"),
+            "the recovery must reach the client's server log: {stderr}"
+        );
+
+        // The call was served by the repository's real ledger.
+        let agents = cli_success(&repo.root, Some(&database), ["agent", "list"]);
+        assert!(
+            agents["data"]
+                .as_array()
+                .expect("agents")
+                .iter()
+                .any(|agent| agent["id"] == agent_id.as_str()),
+            "{agents}"
+        );
+    }
+}
+
+#[test]
+fn mcp_answers_promptly_while_the_ledger_stays_locked_and_recovers_when_it_clears() {
+    // An open queued behind another process's write lock waits out a ten
+    // second busy timeout. Calls meanwhile must not wait that long each.
+    let repo = create_repo();
+    let database = default_ledger(&repo.root);
+    let mut server = LiveMcp::start(&repo.root);
+    server.instructions(false);
+    cli_success(&repo.root, Some(&database), ["init"]);
+
+    let holder = Connection::open(&database).expect("open the ledger");
+    holder
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE;
+             UPDATE meta SET value = value WHERE key = 'schema_version';",
+        )
+        .expect("take a lock that blocks every other connection");
+    // Past the interval since the startup attempt, so the next call tries.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        let started = Instant::now();
+        let answer = server.call(false, "status", json!({}));
+        answers.push((started.elapsed(), answer));
+    }
+    // The call that starts an attempt waits for it at most two seconds; the
+    // calls after it do not wait for an attempt they did not start.
+    assert!(
+        answers[0].0 < Duration::from_secs(6),
+        "first call took {:?}",
+        answers[0].0
+    );
+    for (elapsed, answer) in &answers[1..] {
+        assert!(
+            *elapsed < Duration::from_millis(1500),
+            "a call waited {elapsed:?} for an attempt it did not start: {answer}"
+        );
+    }
+    for (_, answer) in &answers {
+        let error = &answer["result"]["structuredContent"];
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert_eq!(error["code"], "ERROR", "{answer}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("has been waiting")),
+            "a call made while the attempt waits says so: {answer}"
+        );
+    }
+
+    holder.execute_batch("COMMIT").expect("release the lock");
+    drop(holder);
+    let served = server.call_until_served(false, "status", json!({}));
+    assert_eq!(served["result"]["isError"], false, "{served}");
+    let stderr = server.finish();
+    assert!(
+        stderr.contains("opened the coordination ledger at"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn mcp_keeps_refusing_an_older_ledger_promptly_and_opens_it_once_migrated() {
+    // A failure that never clears on its own: every call keeps answering at
+    // once, retries never migrate, and the operator's migration needs no
+    // restart.
+    let repo = create_repo();
+    let database = default_ledger(&repo.root);
+    cli_success(&repo.root, Some(&database), ["init"]);
+    let (current, older) = stamp_older_schema(&database);
+    let mut server = LiveMcp::start(&repo.root);
+    let instructions = server.instructions(false);
+    assert!(
+        instructions.starts_with("Foremerge unavailable: MIGRATION_REQUIRED:"),
+        "{instructions}"
+    );
+
+    // Long enough for at least three retries.
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    let mut calls = 0;
+    while started.elapsed() < Duration::from_millis(3500) {
+        let call_started = Instant::now();
+        let answer = server.call(false, "status", json!({}));
+        slowest = slowest.max(call_started.elapsed());
+        calls += 1;
+        assert_eq!(
+            answer["result"]["structuredContent"]["code"], "MIGRATION_REQUIRED",
+            "{answer}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        slowest < Duration::from_secs(3),
+        "the slowest of {calls} calls took {slowest:?}"
+    );
+    assert_eq!(
+        schema_stamp(&database),
+        older.to_string(),
+        "retrying must never migrate"
+    );
+
+    cli_success(
+        &repo.root,
+        Some(&database),
+        ["ledger", "migrate", "--yes", "--allow-development-build"],
+    );
+    assert_eq!(schema_stamp(&database), current.to_string());
+    server.call_until_served(false, "status", json!({}));
+    server.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recovered_mcp_server_stops_when_its_ledger_is_replaced_instead_of_reopening() {
+    // Recovering from a store that never opened is not the same as reopening
+    // one that did. Once ready, a replaced ledger is refused, as it is for a
+    // server that started ready, and the session never moves onto the new one.
+    let repo = create_repo();
+    let database = default_ledger(&repo.root);
+    let mut server = LiveMcp::start(&repo.root);
+    server.instructions(false);
+    cli_success(&repo.root, Some(&database), ["init"]);
+    server.call_until_served(
+        false,
+        "register_agent",
+        json!({ "name": "before-replace", "model": "e2e" }),
+    );
+
+    // Set the ledger aside with its sidecars and start a fresh one in its place.
+    let aside = repo.temp.path().join("aside");
+    fs::create_dir(&aside).expect("create the aside directory");
+    for suffix in ["", "-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{suffix}", database.display()));
+        if from.exists() {
+            fs::rename(&from, aside.join(format!("state.sqlite3{suffix}")))
+                .expect("set the ledger aside");
+        }
+    }
+    cli_success(&repo.root, Some(&database), ["init"]);
+
+    // Past the retry interval, so a server that still retried would reopen.
+    std::thread::sleep(Duration::from_millis(1200));
+    for (name, arguments) in [
+        (
+            "register_agent",
+            json!({ "name": "after-replace", "model": "e2e" }),
+        ),
+        ("status", json!({})),
+    ] {
+        let refused = server.call(false, name, arguments);
+        assert_eq!(refused["result"]["isError"], true, "{name}: {refused}");
+        assert!(
+            refused["result"]["structuredContent"]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("LEDGER_REPLACED:")),
+            "{name}: {refused}"
+        );
+    }
+    let stderr = server.finish();
+    assert_eq!(
+        stderr.matches("opened the coordination ledger").count(),
+        1,
+        "{stderr}"
+    );
+    let agents = cli_success(&repo.root, Some(&database), ["agent", "list"]);
+    assert_eq!(agents["data"], json!([]), "nothing reaches the new ledger");
+}
+
 #[test]
 fn doctor_does_not_offer_init_for_a_ledger_that_exists_but_cannot_be_read() {
     // `init` only fixes a missing store. Offered for a damaged one, it is
