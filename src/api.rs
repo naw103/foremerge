@@ -426,7 +426,7 @@ async fn record_assessment(
     State(state): State<ApiState>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<RecordAssessmentRequest>,
-) -> ApiResult<Assessment> {
+) -> ApiResult<AssessmentOutcome> {
     authorize(&state, &headers)?;
     let service = state.service;
     Ok(success(

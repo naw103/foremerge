@@ -669,7 +669,12 @@ impl Foremerge {
     /// work is better placed to make it than any rule here. Recording the
     /// judgement turns it into provenance: a later reader sees not only that
     /// two intents overlapped but what the agent decided and why.
-    pub fn record_assessment(&self, request: RecordAssessmentRequest) -> Result<Assessment> {
+    ///
+    /// An assessment whose action is `waiting` can close a wait cycle: the
+    /// intent it waits on is already waiting, directly or through others, on
+    /// this one. The response then carries that cycle in `wait_cycle`. It is
+    /// advisory and changes nothing else.
+    pub fn record_assessment(&self, request: RecordAssessmentRequest) -> Result<AssessmentOutcome> {
         if request.rationale.trim().is_empty() {
             bail!("INVALID_INPUT: record_assessment requires a rationale");
         }
@@ -744,8 +749,21 @@ impl Foremerge {
             Some(&agent.id),
             &serde_json::to_value(&assessment)?,
         )?;
+        // Read inside the same transaction as the insert, so the cycle is
+        // judged on exactly the edges this assessment left behind.
+        let wait_cycle = if assessment.action == AssessmentAction::Waiting {
+            find_wait_cycles(&tx)?.into_iter().find(|cycle| {
+                cycle.intent_ids.contains(&assessment.intent_id)
+                    && cycle.intent_ids.contains(&assessment.related_intent_id)
+            })
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(assessment)
+        Ok(AssessmentOutcome {
+            assessment,
+            wait_cycle,
+        })
     }
 
     /// Every assessment this intent has recorded, oldest first.
@@ -3541,6 +3559,8 @@ impl Foremerge {
             conflict.target_agent_name = owner_name(&conflict.target_intent_id);
         }
 
+        let (wait_cycles, wait_cycles_omitted) = cap(find_wait_cycles(&tx)?);
+
         let mut statement =
             tx.prepare("SELECT id, status FROM changesets ORDER BY created_at DESC, id DESC")?;
         let changeset_rows = statement
@@ -3594,9 +3614,135 @@ impl Foremerge {
             conflicts,
             conflicts_on_stopped_work: stopped.len(),
             conflicts_omitted,
+            wait_cycles,
+            wait_cycles_omitted,
             changesets,
             as_of_event,
         })
+    }
+}
+
+/// Every wait cycle among open intents, sorted by first intent id.
+///
+/// An intent waits on another when the latest assessment it recorded about
+/// that intent has action `waiting`; a later assessment with any other action
+/// takes the edge away. Only open intents take part: an ACCEPTED, COMMITTED
+/// or DISCARDED intent is waiting on nothing, and nothing has to wait behind
+/// it. A cycle is a set of two or more intents that can each reach every
+/// other along those edges, found by intersecting what each one reaches
+/// forwards and backwards. The edge count is the number of `waiting`
+/// assessments still standing, which stays small, so the quadratic bound does
+/// not matter here.
+fn find_wait_cycles(conn: &Connection) -> Result<Vec<WaitCycle>> {
+    let mut statement = conn.prepare(
+        "SELECT a.id, a.agent_id, a.intent_id, a.related_intent_id, a.action, a.created_at,
+                waiting.status, awaited.status
+         FROM assessments a
+         JOIN intents waiting ON waiting.id = a.intent_id
+         JOIN intents awaited ON awaited.id = a.related_intent_id
+         ORDER BY a.created_at, a.rowid",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                WaitEdge {
+                    assessment_id: row.get(0)?,
+                    agent_id: row.get(1)?,
+                    intent_id: row.get(2)?,
+                    waiting_on: row.get(3)?,
+                    recorded_at: row.get(5)?,
+                },
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Later rows replace earlier ones, so each pair keeps its latest action.
+    let mut latest: HashMap<(String, String), (WaitEdge, String)> = HashMap::new();
+    for (edge, action, waiting_status, awaited_status) in rows {
+        if TERMINAL_INTENT_STATES.contains(&waiting_status.as_str())
+            || TERMINAL_INTENT_STATES.contains(&awaited_status.as_str())
+        {
+            continue;
+        }
+        latest.insert(
+            (edge.intent_id.clone(), edge.waiting_on.clone()),
+            (edge, action),
+        );
+    }
+    let mut edges: Vec<WaitEdge> = latest
+        .into_values()
+        .filter(|(_, action)| action == AssessmentAction::Waiting.as_str())
+        .map(|(edge, _)| edge)
+        .collect();
+    edges.sort_by(|a, b| (&a.intent_id, &a.waiting_on).cmp(&(&b.intent_id, &b.waiting_on)));
+
+    let mut forward: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut backward: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &edges {
+        forward
+            .entry(edge.intent_id.as_str())
+            .or_default()
+            .push(edge.waiting_on.as_str());
+        backward
+            .entry(edge.waiting_on.as_str())
+            .or_default()
+            .push(edge.intent_id.as_str());
+    }
+    let reach = |start: &str, adjacency: &HashMap<&str, Vec<&str>>| -> BTreeSet<String> {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut queue = vec![start.to_string()];
+        while let Some(node) = queue.pop() {
+            for next in adjacency.get(node.as_str()).into_iter().flatten() {
+                if seen.insert((*next).to_string()) {
+                    queue.push((*next).to_string());
+                }
+            }
+        }
+        seen
+    };
+    let nodes: BTreeSet<&str> = edges.iter().map(|edge| edge.intent_id.as_str()).collect();
+    let mut placed: HashSet<String> = HashSet::new();
+    let mut cycles = Vec::new();
+    for node in nodes {
+        if placed.contains(node) {
+            continue;
+        }
+        let ahead = reach(node, &forward);
+        if !ahead.contains(node) {
+            // Not on any cycle: nothing it waits on waits back on it.
+            continue;
+        }
+        let behind = reach(node, &backward);
+        let members: Vec<String> = ahead.intersection(&behind).cloned().collect();
+        placed.extend(members.iter().cloned());
+        let waits: Vec<WaitEdge> = edges
+            .iter()
+            .filter(|edge| members.contains(&edge.intent_id) && members.contains(&edge.waiting_on))
+            .cloned()
+            .collect();
+        cycles.push(WaitCycle {
+            message: wait_cycle_message(&members),
+            intent_ids: members,
+            waits,
+        });
+    }
+    Ok(cycles)
+}
+
+fn wait_cycle_message(intent_ids: &[String]) -> String {
+    let named: Vec<String> = intent_ids.iter().map(|id| format!("`{id}`")).collect();
+    let advice = "Record a new assessment with another action to break the cycle: a waiting assessment never expires.";
+    match named.as_slice() {
+        [first, second] => format!(
+            "{first} and {second} are each waiting on the other, so neither will move until one of them proceeds or the conflict between them is resolved. {advice}"
+        ),
+        [rest @ .., last] => format!(
+            "{} and {last} are waiting on one another in a cycle, so none of them will move until one of them proceeds or the conflicts between them are resolved. {advice}",
+            rest.join(", ")
+        ),
+        [] => String::new(),
     }
 }
 

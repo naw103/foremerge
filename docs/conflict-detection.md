@@ -103,7 +103,8 @@ Foremerge scores every declared scope pair:
    the canonical aliases do. Asserted only in the case described under
    [Containment](#containment).
 5. Scope-key token Jaccard similarity of at least `0.66`: overlap score between
-   `0.782` and `0.85`.
+   `0.782` and `0.85`. Opaque identifiers and paths are narrower; see
+   [What the token tier leaves out](#what-the-token-tier-leaves-out).
 
 Each pair of declared scopes takes the first tier it meets. Containment comes
 before the token tier because a class and its own method often pass both
@@ -153,6 +154,56 @@ case-insensitive comparison below, which is never asserted.
 
 Tier 3 compares keys case-insensitively. Tier 5 splits CamelCase before token
 comparison.
+
+### What the token tier leaves out
+
+Tier 4 exists for one thing named two ways, such as `CreditLedgerService` and
+`CreditLedger`. Two kinds of key need a narrower rule, because for them alike
+tokens do not mean the same thing.
+
+**Opaque identifiers.** Two keys of the `env` kind, or two of the `migration`
+kind, never match through tier 4. `BILLING_STRIPE_SECRET_KEY_LIVE` and
+`BILLING_STRIPE_SECRET_KEY_TEST` share four of six tokens and are two
+variables; `2026_12_05_add_voice_flags_to_users` and
+`2026_12_05_add_voice_flags_to_teams` are two migrations. They still meet
+through tiers 1 to 3. Against a key of another kind, tier 4 still applies,
+because there the shared words are the name of the thing one key refers to:
+`migration:users-email-unique` still meets `schema:users.email`.
+
+**Paths.** Keys of the `file` and `test` kinds are paths, and so is a key of
+any other kind written with `/`, except a symbol, whose separators the alias
+already folds together, and an API route, whose last segment is more often a
+parameter or a verb than a name. Compared whole, two files side by side in a
+deep directory share most of their tokens: `resources/js/views/Knowledge.vue`
+and `resources/js/views/Conversation.vue` share four of six, and passed the
+threshold on location alone. So two paths are compared on their last segments:
+
+- Different names are compared on their own tokens. `package.json` and
+  `package-lock.json`, or `useMessageSending.js` and
+  `usePaneMessageSending.js`, still match; `Knowledge.vue` and
+  `Conversation.vue` do not.
+- The same name in two directories is two files and does not match:
+  `src/billing/index.ts` and `src/orders/index.ts`, or two copies of one
+  `SKILL.md`.
+- Paths where one is the other followed by `/`, `:`, `.` or `#` are compared
+  whole, as before: `resources/js/voice/` and `resources/js/voice/effects.js`,
+  or `project.pbxproj` and `project.pbxproj:MARKETING_VERSION`. So is one path
+  written two ways, such as `tests/voice/` and `./tests/voice`.
+
+A path against a key that is not one, such as `file:app/Billing/Invoice.php`
+against `symbol:App\Billing\Invoice`, keeps the whole-key comparison. That is
+how a file still meets the class it defines.
+
+Measured on one repository whose agents declare deep framework paths (3.7
+segments on average, against 1.9 to 2.4 in the others measured), token matches
+were 64% of all findings, and agents called 0.6% of the pairs they assessed on
+a token match alone anything but compatible. Replaying the stored findings
+under these rules keeps 2,118 of its 7,387 token matches. Of the 46 pairs where
+an agent recorded anything other than compatible and proceeding and every
+finding was a token match, 14 lose their findings: 8 the agent called
+compatible and rescoped anyway, 5 `depends_on`, and one `duplicate`. None was
+called a conflict. On another repository with shallower paths, 36 of 341 token
+matches go.
 
 The strongest interaction is reported once per pair of full scopes, so an
 intent declaring several related scopes does not produce a wall of findings.
@@ -484,6 +535,41 @@ resumes it: `mark_waiting` with `waiting: false` (CLI: `foremerge work
 resume`), or a claim on it. Publishing a ChangeSet revision does not end it,
 because a revision answering a review is still in review. Nothing ends it on a
 timer: work whose human never acts stays listed as waiting, with its age.
+
+## Wait cycles
+
+An assessment's `action` says what its agent will do next, and `waiting` means
+holding until the other work lands. An intent waits on another while the latest
+assessment its owner recorded about that intent says `waiting`; a later
+assessment with any other action ends the wait. Only open intents take part:
+ACCEPTED, COMMITTED and DISCARDED work waits on nothing, and nothing has to
+wait behind it.
+
+When two open intents each wait on the other, neither will move. Foremerge
+finds this from the assessments already stored, with no new declaration:
+
+- The `record_assessment` answer that closes the loop carries `wait_cycle`,
+  with `intent_ids`, the `waits` (each the waiting intent, the agent that
+  recorded it, the intent it waits on, and the `asm_` id), and a `message`
+  naming both intents.
+- `status` lists every open cycle in `wait_cycles`, under the same 25-entry
+  limit as its other lists, and the CLI screen shows a `Wait cycles` section
+  when there is one.
+
+A longer loop, such as three intents each waiting on the next, is found the
+same way: a cycle is every intent that can reach every other along waiting
+edges, so each one waits, directly or through the others, on all of them.
+
+A cycle ends when either owner records a new assessment with another action,
+or either intent is closed. Resolving the conflict between them does not end
+it by itself, because the assessments still say `waiting`; the agents record
+what they will do once they agree. It is advisory, like every finding here: it
+changes no status and blocks nothing.
+
+A `waiting` assessment has no expiry, and none is added here. A timeout would
+bound a stalled wait without naming it, and would be safe only if expiry meant
+no rather than go ahead. A wait cycle is how a stalled negotiation shows up
+instead: named, with both sides, for as long as it lasts.
 
 ## Known limitations
 

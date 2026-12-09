@@ -622,6 +622,63 @@ pub struct Assessment {
     pub created_at: String,
 }
 
+/// What `record_assessment` returns: the stored assessment, plus the wait
+/// cycle it closed, if it closed one.
+///
+/// It dereferences to the [`Assessment`], and serializes as the assessment's
+/// own fields with `wait_cycle` beside them only when there is one, so a
+/// caller that reads the assessment sees no difference.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssessmentOutcome {
+    #[serde(flatten)]
+    pub assessment: Assessment,
+    /// Set when this assessment's action is `waiting` and the intent it waits
+    /// on is already waiting, directly or through other intents, on this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_cycle: Option<WaitCycle>,
+}
+
+impl std::ops::Deref for AssessmentOutcome {
+    type Target = Assessment;
+
+    fn deref(&self) -> &Assessment {
+        &self.assessment
+    }
+}
+
+/// Open intents that are waiting on one another, so that none of them will
+/// move on its own.
+///
+/// An intent waits on another when the latest assessment its owner recorded
+/// about that intent has action `waiting`. Every intent here waits, directly
+/// or through the others, on every other one. Two intents each waiting on the
+/// other is the common case; longer cycles are reported the same way. Nothing
+/// expires a `waiting` assessment, so this is how a negotiation that stalled
+/// shows up. It is advisory: it changes no status and blocks nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitCycle {
+    /// The intents in the cycle, sorted by id.
+    pub intent_ids: Vec<String>,
+    /// The `waiting` assessments between them that make the cycle.
+    pub waits: Vec<WaitEdge>,
+    /// One sentence naming the intents and what breaks the cycle.
+    pub message: String,
+}
+
+/// One `waiting` assessment inside a [`WaitCycle`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitEdge {
+    /// The intent that is waiting.
+    pub intent_id: String,
+    /// The agent that recorded the assessment.
+    pub agent_id: String,
+    /// The intent it is waiting on.
+    pub waiting_on: String,
+    /// The `asm_` id of the latest assessment between the two.
+    pub assessment_id: String,
+    pub recorded_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterAgentRequest {
     pub name: String,
@@ -1447,6 +1504,15 @@ pub struct StatusReport {
     /// included when there are more of them than the limit.
     #[serde(default)]
     pub conflicts_omitted: usize,
+    /// Open intents waiting on one another, each a stalled negotiation that
+    /// will not move until one of them records another action. Listed
+    /// whether or not their agents are still calling Foremerge, sorted by
+    /// their first intent id.
+    #[serde(default)]
+    pub wait_cycles: Vec<WaitCycle>,
+    /// Wait cycles left out of `wait_cycles` by the limit.
+    #[serde(default)]
+    pub wait_cycles_omitted: usize,
     /// All ChangeSets grouped by status in lifecycle order; empty groups are
     /// omitted.
     pub changesets: Vec<StatusChangeSetGroup>,

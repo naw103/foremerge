@@ -244,7 +244,9 @@ fm_curl \
   }' | jq .
 ```
 
-`GET /v1/intents/{id}/assessments` reads them back.
+`GET /v1/intents/{id}/assessments` reads them back. When the action is
+`waiting` and the other intent is already waiting on this one, the answer also
+carries `wait_cycle`; see [Wait cycles](conflict-detection.md#wait-cycles).
 
 ## Claim semantic work
 

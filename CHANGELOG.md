@@ -109,6 +109,17 @@ changes when they are called out here with a migration note.
   intent's declared `file:` scopes. It is advisory and costs two
   `git rev-list --count` calls at most. It counts the agent's own commits too,
   and it is left out for ACCEPTED, COMMITTED and DISCARDED work.
+- Wait cycles. When two open intents are each waiting on the other, because the
+  latest assessment each owner recorded about the other has action `waiting`,
+  neither will move, and nothing in the record said so. The
+  `record_assessment` answer that closes such a loop now carries `wait_cycle`,
+  naming both intents and the two assessments, and `status` (CLI, MCP and
+  `GET /v1/status`) lists every open cycle in `wait_cycles`. Longer loops, such
+  as three intents each waiting on the next, are found the same way. A cycle
+  ends when either owner records another action or either intent is closed.
+  It is advisory: it changes no status, and a `waiting` assessment still never
+  expires. `Foremerge::record_assessment` now returns an `AssessmentOutcome`,
+  which dereferences to the `Assessment` and serializes as the same fields.
 
 ### Changed
 
@@ -212,6 +223,23 @@ changes when they are called out here with a migration note.
   tasks, are compared exactly as before. Conflicts an earlier version
   recorded between one agent's own intents stay until one of the intents is
   discarded.
+- The token-similarity tier no longer matches different files by where they
+  sit. Compared whole, files side by side in one deep directory share most of
+  their tokens, so `resources/js/views/Knowledge.vue` surfaced against
+  `resources/js/views/Conversation.vue`. Two paths are now compared on their
+  file names, and the same file name in two directories does not match at all.
+  A path inside a declared directory, a section of a declared file, and the
+  same path written two ways are still compared whole. Keys of the `file` and
+  `test` kinds are paths, and so is a key of any other kind written with `/`,
+  except a symbol or an API route. On one repository whose agents declare deep
+  paths, replaying the rule over the stored findings removes 5,269 of 7,387
+  token matches, about 46% of all its findings.
+- Two keys of the `env` kind, or two of the `migration` kind, no longer match
+  through the token tier: `BILLING_STRIPE_SECRET_KEY_LIVE` and
+  `BILLING_STRIPE_SECRET_KEY_TEST` are two variables, however alike they read.
+  They still meet through an exact match, and a key of another kind can still
+  meet them by its tokens, so a migration named after a column still meets
+  that column.
 
 ### Fixed
 

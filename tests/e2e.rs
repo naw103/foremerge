@@ -2116,6 +2116,280 @@ async fn mcp_tool_call(service: &Foremerge, id: u64, name: &str, arguments: Valu
     }
 }
 
+/// Publishing against sibling files in one deep directory, the same file name
+/// in another directory, or a neighbouring environment variable surfaces
+/// nothing: different paths and different variables are different things.
+/// Alike file names, and a file inside a declared directory, still surface
+/// as candidates in related_work.
+#[tokio::test]
+async fn mcp_publish_ignores_sibling_paths_and_opaque_ids_but_not_alike_names() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    let first = mcp_tool_call(&service, 1, "register_agent", json!({ "name": "views" })).await;
+    let second = mcp_tool_call(&service, 2, "register_agent", json!({ "name": "pages" })).await;
+    mcp_tool_call(
+        &service,
+        3,
+        "publish_intent",
+        json!({
+            "agent_id": first["id"],
+            "task": "billing-chart",
+            "summary": "Add a usage chart to the billing view",
+            "scopes": [
+                { "kind": "file", "key": "resources/js/views/Billing.vue", "operation": "modify" },
+                { "kind": "file", "key": "resources/js/components/MobileChat.vue", "operation": "modify" },
+                { "kind": "env", "key": "BILLING_STRIPE_SECRET_KEY_LIVE", "operation": "add" },
+                { "kind": "file", "key": "resources/js/composables/useMessageSending.js", "operation": "modify" }
+            ]
+        }),
+    )
+    .await;
+    let unrelated = mcp_tool_call(
+        &service,
+        4,
+        "publish_intent",
+        json!({
+            "agent_id": second["id"],
+            "task": "knowledge-health",
+            "summary": "Show connector health on the knowledge page",
+            "scopes": [
+                { "kind": "file", "key": "resources/js/views/Knowledge.vue", "operation": "modify" },
+                { "kind": "file", "key": "resources/js/components/mobile/MobileChat.vue", "operation": "modify" },
+                { "kind": "env", "key": "BILLING_STRIPE_SECRET_KEY_TEST", "operation": "add" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(unrelated["conflicts"], json!([]), "{unrelated}");
+    assert!(unrelated.get("related_work").is_none(), "{unrelated}");
+    assert_eq!(unrelated["assessment_required"], false, "{unrelated}");
+
+    let alike = mcp_tool_call(
+        &service,
+        5,
+        "publish_intent",
+        json!({
+            "agent_id": second["id"],
+            "task": "pane-sending",
+            "summary": "Send messages from a split pane",
+            "scopes": [
+                { "kind": "file", "key": "resources/js/composables/usePaneMessageSending.js", "operation": "add" }
+            ]
+        }),
+    )
+    .await;
+    let related = alike["related_work"].as_array().unwrap();
+    assert_eq!(related.len(), 1, "{alike}");
+    assert_eq!(related[0]["asserted"], false, "{alike}");
+    let conflicts = alike["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{alike}");
+    assert_eq!(conflicts[0]["severity"], "MEDIUM");
+    assert_eq!(
+        conflicts[0]["evidence"]["overlap"],
+        "overlapping semantic scope tokens"
+    );
+}
+
+/// Register an agent and publish one intent for it over MCP, returning the
+/// agent id and the intent id.
+async fn mcp_agent_with_intent(
+    service: &Foremerge,
+    id: u64,
+    name: &str,
+    key: &str,
+    operation: &str,
+) -> (String, String) {
+    let agent = mcp_tool_call(service, id, "register_agent", json!({ "name": name })).await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let published = mcp_tool_call(
+        service,
+        id + 1,
+        "publish_intent",
+        json!({
+            "agent_id": agent_id,
+            "task": name,
+            "summary": format!("{name} changes {key}"),
+            "scopes": [{ "kind": "symbol", "key": key, "operation": operation }]
+        }),
+    )
+    .await;
+    let intent_id = published["intent"]["id"].as_str().unwrap().to_string();
+    (agent_id, intent_id)
+}
+
+async fn mcp_assess(
+    service: &Foremerge,
+    id: u64,
+    agent_id: &str,
+    intent_id: &str,
+    related_intent_id: &str,
+    action: &str,
+) -> Value {
+    mcp_tool_call(
+        service,
+        id,
+        "record_assessment",
+        json!({
+            "agent_id": agent_id,
+            "intent_id": intent_id,
+            "related_intent_id": related_intent_id,
+            "verdict": "depends_on",
+            "rationale": "Mine builds on theirs, so I hold until it lands.",
+            "action": action,
+        }),
+    )
+    .await
+}
+
+/// Two agents that each wait for the other to land will wait for good, and
+/// nothing in the record said so. The assessment that closes the loop names
+/// both intents, `status` lists the cycle until one side records another
+/// action or closes its intent, and a one-way wait is never reported.
+#[tokio::test]
+async fn mcp_names_a_wait_cycle_when_two_intents_wait_on_each_other() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    let (ledger_agent, ledger_intent) =
+        mcp_agent_with_intent(&service, 1, "ledger-rounding", "CreditLedger", "extend").await;
+    let (promo_agent, promo_intent) =
+        mcp_agent_with_intent(&service, 3, "promo-credits", "CreditLedger", "extend").await;
+    let (_, other_intent) =
+        mcp_agent_with_intent(&service, 5, "avatar-upload", "UserProfile", "extend").await;
+    let mut pair = [ledger_intent.clone(), promo_intent.clone()];
+    pair.sort();
+
+    // A one-way wait, including one on an unrelated intent, is no cycle.
+    let first = mcp_assess(
+        &service,
+        7,
+        &ledger_agent,
+        &ledger_intent,
+        &promo_intent,
+        "waiting",
+    )
+    .await;
+    assert!(first.get("wait_cycle").is_none(), "{first}");
+    assert!(first["id"].as_str().unwrap().starts_with("asm_"), "{first}");
+    let aside = mcp_assess(
+        &service,
+        8,
+        &promo_agent,
+        &promo_intent,
+        &other_intent,
+        "waiting",
+    )
+    .await;
+    assert!(aside.get("wait_cycle").is_none(), "{aside}");
+    let status = mcp_tool_call(&service, 9, "status", json!({})).await;
+    assert_eq!(status["wait_cycles"], json!([]), "{status}");
+
+    // The second side closes the loop, and its response says so.
+    let second = mcp_assess(
+        &service,
+        10,
+        &promo_agent,
+        &promo_intent,
+        &ledger_intent,
+        "waiting",
+    )
+    .await;
+    assert_eq!(
+        second["action"], "waiting",
+        "the assessment itself is unchanged"
+    );
+    let cycle = &second["wait_cycle"];
+    assert_eq!(cycle["intent_ids"], json!(pair), "{second}");
+    let waits = cycle["waits"].as_array().unwrap();
+    assert_eq!(
+        waits.len(),
+        2,
+        "only the two edges inside the cycle: {cycle}"
+    );
+    assert!(waits.iter().any(|wait| wait["intent_id"] == ledger_intent
+        && wait["waiting_on"] == promo_intent
+        && wait["assessment_id"] == first["id"]));
+    assert!(waits.iter().any(|wait| wait["intent_id"] == promo_intent
+        && wait["waiting_on"] == ledger_intent
+        && wait["assessment_id"] == second["id"]));
+    let message = cycle["message"].as_str().unwrap();
+    assert!(
+        message.contains(&ledger_intent) && message.contains(&promo_intent),
+        "{message}"
+    );
+    assert!(message.contains("neither will move"), "{message}");
+
+    let status = mcp_tool_call(&service, 11, "status", json!({})).await;
+    assert_eq!(status["wait_cycles"], json!([cycle]), "{status}");
+    assert_eq!(status["wait_cycles_omitted"], 0, "{status}");
+
+    // A later assessment with another action takes the edge away.
+    mcp_assess(
+        &service,
+        12,
+        &ledger_agent,
+        &ledger_intent,
+        &promo_intent,
+        "proceeding",
+    )
+    .await;
+    let status = mcp_tool_call(&service, 13, "status", json!({})).await;
+    assert_eq!(status["wait_cycles"], json!([]), "{status}");
+
+    // Waiting again restores it; closing either intent ends it.
+    let again = mcp_assess(
+        &service,
+        14,
+        &ledger_agent,
+        &ledger_intent,
+        &promo_intent,
+        "waiting",
+    )
+    .await;
+    assert_eq!(again["wait_cycle"]["intent_ids"], json!(pair), "{again}");
+    mcp_tool_call(
+        &service,
+        15,
+        "discard_work",
+        json!({ "agent_id": promo_agent, "intent_id": promo_intent, "reason": "folded into the ledger work" }),
+    )
+    .await;
+    let status = mcp_tool_call(&service, 16, "status", json!({})).await;
+    assert_eq!(status["wait_cycles"], json!([]), "{status}");
+}
+
+/// A longer loop is found the same way: the assessment that closes a
+/// three-intent cycle names all three.
+#[tokio::test]
+async fn mcp_names_every_intent_in_a_longer_wait_cycle() {
+    let service = Foremerge::new(Store::in_memory().unwrap());
+    let (first_agent, first) =
+        mcp_agent_with_intent(&service, 1, "schema-owner", "users.email", "migrate").await;
+    let (second_agent, second) =
+        mcp_agent_with_intent(&service, 3, "contract-owner", "UserContract", "extend").await;
+    let (third_agent, third) =
+        mcp_agent_with_intent(&service, 5, "client-owner", "UserClient", "extend").await;
+
+    let one = mcp_assess(&service, 7, &first_agent, &first, &second, "waiting").await;
+    let two = mcp_assess(&service, 8, &second_agent, &second, &third, "waiting").await;
+    assert!(one.get("wait_cycle").is_none() && two.get("wait_cycle").is_none());
+    let closing = mcp_assess(&service, 9, &third_agent, &third, &first, "waiting").await;
+    let mut all = [first.clone(), second.clone(), third.clone()];
+    all.sort();
+    assert_eq!(closing["wait_cycle"]["intent_ids"], json!(all), "{closing}");
+    assert_eq!(closing["wait_cycle"]["waits"].as_array().unwrap().len(), 3);
+    assert!(
+        closing["wait_cycle"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("none of them will move"),
+        "{closing}"
+    );
+    let status = mcp_tool_call(&service, 10, "status", json!({})).await;
+    assert_eq!(
+        status["wait_cycles"].as_array().unwrap().len(),
+        1,
+        "{status}"
+    );
+}
+
 /// The publish warnings and the conflict-report markers reach an MCP client:
 /// a scope-less intent warns without being refused, a dotted member key no
 /// longer warns because it keeps its class, `check_conflicts` says whether
