@@ -713,6 +713,34 @@ pub struct IntentDetail {
     /// time it was last active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_stopped_since: Option<String>,
+    /// How far the owning agent's worktree has moved since the intent was
+    /// published. Absent when the intent has no recorded base commit, its
+    /// owner has no worktree, either commit cannot be read, or the intent is
+    /// already ACCEPTED, COMMITTED or DISCARDED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<BaseDrift>,
+}
+
+/// An intent's recorded base commit against its owner's worktree `HEAD` now.
+///
+/// Advisory and cheap: two `git rev-list --count` calls at most. The agent's
+/// own commits count as well as anyone else's, because Git cannot tell them
+/// apart; what it answers is whether the tree the plan was made against has
+/// changed under the scopes the plan declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseDrift {
+    /// The commit the intent was planned against: its `metadata.base_commit`.
+    pub base_commit: String,
+    /// The owning agent's worktree `HEAD` at the time of this read.
+    pub head: String,
+    /// True when `head` is no longer `base_commit`.
+    pub moved: bool,
+    /// Commits reachable from `head` and not from `base_commit`.
+    pub commits_since_base: usize,
+    /// Of those, the commits that change a declared `file:` scope. Absent
+    /// when the intent declares no `file:` scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_touching_scopes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -204,6 +204,38 @@ itself, when there is something to say. Two are always checked:
 A repository can opt in to a third, for a symbol that appears nowhere in the
 agent's worktree. None of them refuses the publish.
 
+`depends_on` takes intent ids. Each must name an intent that exists, or the
+publish is refused with `INVALID_INPUT` naming every unknown id, so a typo or
+a package name cannot pass for a dependency. One naming a DISCARDED intent is
+kept, with a warning that the work it stood for will not land. Repeated ids
+are stored once. Acceptance does not enforce `depends_on`: to make acceptance
+require another intent's work, list its id in the ChangeSet's `dependencies`
+as well.
+
+Publication records the commit the plan was made against: the publishing
+agent's worktree `HEAD`, stored as `metadata.base_commit`. A caller that knows
+its true base, such as a branch's fork point, can set that key itself, and it
+is kept. Nothing is recorded for an agent without a worktree or a commit.
+
+Publishing is idempotent for a retry. When an agent publishes on a task with
+the same summary, the same scopes and operations, and the same `depends_on` as
+an intent of its own that is still active, the response returns that intent
+with a warning, stores nothing new, and lists its stored conflicts and its
+`related_work` again, for a caller whose first response was lost. Rationale
+and metadata are not compared, and the stored ones stand. A `depends_on`
+naming that intent itself is refused with `INVALID_INPUT`, because an intent
+cannot depend on itself. Any other difference makes the publish new work.
+
+An agent's own intents on one task are not compared as a pair. Two that
+overlap are one plan published twice, not two agents colliding, so nothing is
+recorded between them, and the later publish warns that the agent already
+published the earlier one on this task and should discard one of the two with
+`discard_work`. The same holds for a what-if `check_conflicts` on a published
+intent and for the findings recorded when a silent agent returns. A different
+agent on the same task, or the same agent on another task, is compared as
+usual. Intents on one task with no overlap raise nothing at all, so a task can
+still be split into separate intents.
+
 Foremerge states what overlaps. Whether that constitutes a conflict, a
 duplicate or a dependency is a judgement about intent, and the agent doing the
 work records it:
@@ -361,6 +393,26 @@ verification; `start_work` and `publish_changeset` responses also include an
 On those write responses `as_of_event` already includes the write's own events.
 `get_intent` (CLI `intent show`) and `status` carry `as_of_event` too, read in
 the same transaction as their conflict lists.
+
+`get_intent` (CLI `intent show`, `GET /v1/intents/{id}`) also returns `base`
+when the intent has a recorded base commit and its owner has a worktree:
+
+```json
+{
+  "base_commit": "4f1c...",
+  "head": "9b2e...",
+  "moved": true,
+  "commits_since_base": 3,
+  "commits_touching_scopes": 1
+}
+```
+
+`commits_since_base` counts the commits on the owner's `HEAD` that are not in
+the base, and `commits_touching_scopes` those of them that change one of the
+intent's declared `file:` scopes; it is absent when the intent declares none.
+Git cannot tell the agent's own commits from anyone else's, so both counts
+include them. The field is advisory: it is left out when either commit cannot
+be read, and for ACCEPTED, COMMITTED and DISCARDED work.
 
 ## ChangeSet publication
 

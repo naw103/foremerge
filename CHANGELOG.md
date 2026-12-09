@@ -99,6 +99,16 @@ changes when they are called out here with a migration note.
   only when it finishes, so work under a running check is never stopped work
   and cannot be adopted mid-run. The validation timeout cap (an hour) stays
   below the two-hour stopped-work threshold.
+- An intent now records the commit its plan was made against. Publishing
+  stores the publishing agent's worktree `HEAD` as `metadata.base_commit`,
+  unless the caller set that key itself, and records nothing when the agent
+  has no worktree or no commit yet. `get_intent`, `foremerge intent show` and
+  `GET /v1/intents/{id}` then return `base`: that commit, the owner's `HEAD`
+  now, whether it `moved`, `commits_since_base`, and
+  `commits_touching_scopes`, the commits since the base that change one of the
+  intent's declared `file:` scopes. It is advisory and costs two
+  `git rev-list --count` calls at most. It counts the agent's own commits too,
+  and it is left out for ACCEPTED, COMMITTED and DISCARDED work.
 
 ### Changed
 
@@ -171,6 +181,32 @@ changes when they are called out here with a migration note.
   test, refuses work active within two hours or waiting on a human, and still
   requires the owning agent itself to be silent. `stranded` in `status` follows
   it.
+- `publish_intent` refuses a `depends_on` that names an intent that does not
+  exist, with `INVALID_INPUT` naming every unknown id. It used to store any
+  string without a word, so an intent could depend on a typo or a package
+  name. A `depends_on` naming a DISCARDED intent is kept, with a warning that
+  the work will not land. Repeated ids are stored once. Acceptance still does
+  not enforce `depends_on`; list an id in the ChangeSet's `dependencies` for
+  that.
+
+  Migration: a client that sent a placeholder or package name in `depends_on`
+  drops it, or names the intent id it meant.
+- Publishing the same intent again is idempotent. When an agent publishes on a
+  task with the same summary, scopes and `depends_on` as an intent of its own
+  that is still active, the response returns that intent, with a warning, and
+  stores nothing new; its findings and `related_work` are returned again for a
+  caller whose first response was lost. Rationale and metadata are not
+  compared. A `depends_on` naming that intent itself is refused with
+  `INVALID_INPUT`, because an intent cannot depend on itself.
+- One agent's overlapping intents on one task are no longer compared as a
+  pair. Publishing a revised plan used to flag it against the agent's own
+  earlier one, as `duplicate_work` MEDIUM and `divergent_rewrite` HIGH in the
+  case that was reproduced, and the HIGH finding refused that agent's own
+  acceptance. Now nothing is recorded between them, on publish, on a what-if
+  `check_conflicts` or when the agent returns from silence, and the publish
+  warns that the agent already published that intent on this task and should
+  discard one of the two. Different agents on one task, and one agent on two
+  tasks, are compared exactly as before.
 
 ### Fixed
 

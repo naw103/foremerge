@@ -275,10 +275,15 @@ paths:
       summary: Publish intent and return pre-code conflicts plus related work to assess
       description: >-
         The response data may carry warnings, advisory strings about the
-        intent itself: no scopes declared, a symbol key such as
-        CheckoutController.checkout whose class the matching alias drops, or
-        a key that ends with an operation such as file:src/app.rs:modify. They
-        never refuse the publish.
+        intent itself: no scopes declared, a key that ends with an operation
+        such as file:src/app.rs:modify, a depends_on naming a DISCARDED
+        intent, or an overlapping intent this agent already published on the
+        same task. They never refuse the publish. A depends_on naming an
+        intent that does not exist is refused with INVALID_INPUT. Publishing
+        the same summary, scopes and depends_on again on a task while this
+        agent's earlier intent is active returns that intent with a warning
+        and stores nothing new. The publishing agent's worktree HEAD is stored
+        as metadata.base_commit unless the request sets it.
       requestBody:
         required: true
         content:
@@ -301,6 +306,11 @@ paths:
         seq the ids were read at. waiting_on_human (a WaitingOnHuman) is set
         for finished work waiting on a person, and owner_stopped_since for
         stopped work, with the time it was last active.
+        base, when the intent has a recorded
+        base_commit and its owner a worktree, carries base_commit, head,
+        moved, commits_since_base and, when the intent declares file scopes,
+        commits_touching_scopes. It is absent for ACCEPTED, COMMITTED and
+        DISCARDED work.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       responses:
@@ -849,9 +859,16 @@ components:
           items:
             type: string
           default: []
+          description: >-
+            Intent ids this work relies on. Each must exist, or the publish is
+            refused with INVALID_INPUT naming every unknown id. Not enforced at
+            acceptance; list ids in a ChangeSet's dependencies for that.
         metadata:
           type: object
           default: {}
+          description: >-
+            Extra context stored with the intent. Foremerge adds base_commit,
+            the publishing agent's worktree HEAD, unless it is already set.
     ClaimWorkRequest:
       type: object
       required: [agent_id, intent_id, scopes]
