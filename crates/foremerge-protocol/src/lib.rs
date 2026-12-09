@@ -774,6 +774,25 @@ pub struct Intent {
     /// stored records and other reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_conflicts: Option<OpenConflicts>,
+    /// Advisory notes about the call that returned this intent. On
+    /// `start_work`, set when work started past an OPEN or COORDINATING
+    /// finding whose other intent this intent has not assessed. Never a
+    /// refusal, and absent on stored records and other reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// An OPEN or COORDINATING conflict on an intent whose other intent it has
+/// recorded no assessment of. `start_work` and `accept_changeset` name these
+/// in an `intent.proceeded_past_findings` event when they go ahead anyway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnassessedFinding {
+    pub conflict_id: String,
+    /// The other party to the conflict: the intent an assessment would name.
+    pub related_intent_id: String,
+    pub kind: String,
+    pub severity: String,
+    pub status: String,
 }
 
 /// Full read view of one intent for the CLI `intent show` convenience.
@@ -1218,6 +1237,13 @@ pub struct ChangeSet {
     /// later publishes; absent on stored records and other reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_conflicts: Option<OpenConflicts>,
+    /// Advisory notes about the call that returned this ChangeSet. On
+    /// `accept_changeset`, set when the intent was accepted past an OPEN or
+    /// COORDINATING finding it has not assessed. Never a refusal: the gates
+    /// decide exactly as they would without it. Absent on stored records and
+    /// other reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The advisory comparison, made at `publish_changeset`, of the paths a
@@ -1885,6 +1911,37 @@ pub struct StatusReport {
     /// transaction as every section above.
     #[serde(default)]
     pub as_of_event: i64,
+    /// Each time an intent still open (not COMMITTED or DISCARDED) started
+    /// work or was accepted past findings it had not assessed, newest first,
+    /// listed while at least one of those findings is still OPEN or
+    /// COORDINATING with no assessment. Assessing the other intent, or
+    /// settling the conflict, takes an entry off the list; the event stays in
+    /// the log.
+    #[serde(default)]
+    pub proceeded_past_findings: Vec<StatusProceededPastFindings>,
+    /// Entries left out of `proceeded_past_findings` by the limit.
+    #[serde(default)]
+    pub proceeded_past_findings_omitted: usize,
+}
+
+/// One `intent.proceeded_past_findings` event whose findings are still
+/// unassessed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusProceededPastFindings {
+    pub intent_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    /// The call that went ahead: `start_work` or `accept_changeset`.
+    pub action: String,
+    /// The ChangeSet accepted, for `accept_changeset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset_id: Option<String>,
+    /// The findings the event named that are still OPEN or COORDINATING and
+    /// unassessed, with their current severity and status.
+    pub findings: Vec<UnassessedFinding>,
+    /// The event's sequence number and time.
+    pub event_seq: i64,
+    pub recorded_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

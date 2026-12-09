@@ -882,6 +882,7 @@ fn intent_record(agent_id: &str, intent_id: &str, task_id: &str, created_at: &st
         created_at: created_at.to_string(),
         updated_at: created_at.to_string(),
         open_conflicts: None,
+        warnings: Vec::new(),
     }
 }
 

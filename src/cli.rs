@@ -2884,6 +2884,47 @@ fn render_status(report: &StatusReport) -> String {
         }
     }
 
+    // Shown only when there is something to show: on a ledger where agents
+    // assess what they are told about, this section never appears.
+    let proceeded_total =
+        report.proceeded_past_findings.len() + report.proceeded_past_findings_omitted;
+    if proceeded_total > 0 {
+        out.push_str(&format!(
+            "\nWent ahead past unassessed findings ({proceeded_total})\n"
+        ));
+        let name_width = column_width(
+            report
+                .proceeded_past_findings
+                .iter()
+                .map(|entry| entry.agent_name.as_str()),
+        );
+        for entry in &report.proceeded_past_findings {
+            let action = match entry.changeset_id.as_deref() {
+                Some(changeset_id) => format!("{} {changeset_id}", entry.action),
+                None => entry.action.clone(),
+            };
+            out.push_str(&format!(
+                "  {}  {}  {}  {}\n",
+                entry.intent_id,
+                pad(&entry.agent_name, name_width),
+                action,
+                entry.recorded_at,
+            ));
+            for finding in &entry.findings {
+                out.push_str(&format!(
+                    "    {}  {}  {}  not assessed: {}\n",
+                    finding.conflict_id, finding.kind, finding.severity, finding.related_intent_id,
+                ));
+            }
+        }
+        push_omitted(
+            &mut out,
+            "  ",
+            report.proceeded_past_findings_omitted,
+            "the intent.proceeded_past_findings events in foremerge events list",
+        );
+    }
+
     let changeset_total: usize = report.changesets.iter().map(|group| group.count).sum();
     out.push_str(&format!("\nChangeSets ({changeset_total})\n"));
     if report.changesets.is_empty() {
@@ -3372,5 +3413,92 @@ mod tests {
         assert!(!encoded.contains("device_code"));
         assert!(!encoded.contains("access_token"));
         assert!(!encoded.contains("refresh_token"));
+    }
+
+    /// Work that started past a finding nobody assessed gets its own section,
+    /// naming the intent, the call and each finding with the intent it is
+    /// against, and the section is gone once that intent is assessed.
+    #[test]
+    fn status_shows_work_that_went_ahead_past_an_unassessed_finding() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+        };
+        let publish = |agent: &Agent, summary: &str| {
+            service
+                .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
+                    agent_id: agent.id.clone(),
+                    task: format!("{}-task", agent.name),
+                    summary: summary.into(),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", "Ledger::append"),
+                        Operation::Modify,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+                .intent
+        };
+        let earlier = register("earlier");
+        let hasty = register("hasty");
+        let theirs = publish(&earlier, "Batch ledger appends");
+        let mine = publish(&hasty, "Record timing metrics");
+        let mut open = service.list_conflicts(Some("OPEN")).unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        let finding = open.remove(0);
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: hasty.id.clone(),
+                intent_id: mine.id.clone(),
+                scopes: vec![Scope::new("symbol", "Ledger::append")],
+                reason: None,
+                lease_seconds: 600,
+            })
+            .unwrap();
+        service.start_work(&hasty.id, &mine.id).unwrap();
+
+        let screen = render_status(&service.status().unwrap());
+        let section = screen
+            .split("\nWent ahead past unassessed findings (1)\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no section in:\n{screen}"));
+        let mut lines = section.lines();
+        let entry = lines.next().unwrap();
+        assert!(
+            entry.starts_with(&format!("  {}  hasty  start_work  ", mine.id)),
+            "{entry}"
+        );
+        let named = lines.next().unwrap();
+        assert!(named.contains(&finding.id), "{named}");
+        assert!(
+            named.ends_with(&format!("not assessed: {}", theirs.id)),
+            "{named}"
+        );
+
+        service
+            .record_assessment(RecordAssessmentRequest {
+                agent_id: hasty.id.clone(),
+                intent_id: mine.id.clone(),
+                related_intent_id: theirs.id.clone(),
+                verdict: crate::model::AssessmentVerdict::Compatible,
+                rationale: "batching and timing compose".into(),
+                action: crate::model::AssessmentAction::Proceeding,
+            })
+            .unwrap();
+        let screen = render_status(&service.status().unwrap());
+        assert!(!screen.contains("Went ahead past"), "{screen}");
     }
 }

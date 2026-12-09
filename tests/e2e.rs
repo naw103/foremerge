@@ -1127,6 +1127,196 @@ fn an_empty_changeset_is_flagged_and_still_follows_validation() {
     assert_eq!(accepted["data"]["status"], "ACCEPTED");
 }
 
+fn proceeded_actions(cwd: &Path, intent_id: &str) -> Vec<String> {
+    let events = cli_success(cwd, None, ["events", "list", "--limit", "1000"]);
+    events["data"]
+        .as_array()
+        .expect("event list")
+        .iter()
+        .filter(|event| {
+            event["event_type"] == "intent.proceeded_past_findings"
+                && event["entity_id"] == intent_id
+        })
+        .map(|event| event["payload"]["action"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn inbox_of(cwd: &Path, agent_id: &str) -> Vec<Value> {
+    cli_success(cwd, None, ["coordinate", "inbox", agent_id])["data"]
+        .as_array()
+        .expect("inbox list")
+        .clone()
+}
+
+/// I-015 through the real CLI. A failed validation refuses acceptance exactly
+/// as before: no proceeded record for the refused accept, and the ChangeSet
+/// stays PROVISIONAL. The same ChangeSet, once a check passes, is accepted
+/// with the record. Neither acceptance nor the landing commit writes a
+/// coordination message.
+#[test]
+fn notices_follow_the_acceptance_gate_and_never_get_ahead_of_it() {
+    let repo = create_repo();
+    let neighbour = register_test_agent(&repo.root, "neighbour");
+    let theirs = publish_test_intent(
+        &repo.root,
+        &neighbour,
+        "ledger-batching",
+        "Batch ledger appends",
+        "symbol:Ledger::append=modify",
+    );
+    let lander = register_test_agent(&repo.root, "lander");
+    let mine = publish_test_intent(
+        &repo.root,
+        &lander,
+        "ledger-timing",
+        "Record timing metrics",
+        "symbol:Ledger::append=modify",
+    );
+    claim_test_scope(&repo.root, &lander, &mine, "symbol:Ledger::append");
+    let started = cli_success(
+        &repo.root,
+        None,
+        ["work", "start", mine.as_str(), "--agent", lander.as_str()],
+    );
+    assert_eq!(started["data"]["status"], "IN_PROGRESS");
+    let warning = started["data"]["warnings"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("start_work warns: {started}"));
+    assert!(warning.contains(&theirs), "{warning}");
+    assert_eq!(proceeded_actions(&repo.root, &mine), ["start_work"]);
+
+    let changeset = cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "publish",
+            "--agent",
+            lander.as_str(),
+            "--intent",
+            mine.as_str(),
+            "--summary",
+            "Time each ledger append",
+            "--symbol",
+            "Ledger::append",
+        ],
+    );
+    let changeset_id = data_string(&changeset, "id").to_string();
+    let validate = |script: &str| {
+        cli_success(
+            &repo.root,
+            None,
+            [
+                "changeset",
+                "validate",
+                changeset_id.as_str(),
+                "--timeout-seconds",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ],
+        )
+    };
+
+    // Rejected transition: the check failed, so acceptance is refused.
+    assert_eq!(validate("exit 7")["data"]["passed"], false);
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        ["changeset", "accept", changeset_id.as_str()],
+    );
+    assert_eq!(refused["error"]["code"], "CHECK_FAILED", "{refused}");
+    let shown = cli_success(
+        &repo.root,
+        None,
+        ["changeset", "show", changeset_id.as_str()],
+    );
+    assert_eq!(shown["data"]["status"], "PROVISIONAL");
+    assert_eq!(
+        proceeded_actions(&repo.root, &mine),
+        ["start_work"],
+        "a refused acceptance records nothing"
+    );
+    assert!(
+        inbox_of(&repo.root, &neighbour).is_empty(),
+        "and writes no coordination message"
+    );
+
+    // Allowed transition: the check passes and acceptance goes ahead.
+    assert_eq!(validate("exit 0")["data"]["passed"], true);
+    let accepted = cli_success(
+        &repo.root,
+        None,
+        ["changeset", "accept", changeset_id.as_str()],
+    );
+    assert_eq!(accepted["data"]["status"], "ACCEPTED");
+    assert_eq!(accepted["data"]["acceptance_verification"], "VERIFIED");
+    assert!(
+        accepted["data"]["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains(&theirs)),
+        "{accepted}"
+    );
+    assert_eq!(
+        proceeded_actions(&repo.root, &mine),
+        ["start_work", "accept_changeset"]
+    );
+    assert!(
+        inbox_of(&repo.root, &neighbour).is_empty(),
+        "acceptance writes no coordination message"
+    );
+
+    let status = cli_success(&repo.root, None, ["status"]);
+    let listed = status["data"]["proceeded_past_findings"]
+        .as_array()
+        .expect("status lists work that went ahead");
+    assert_eq!(listed.len(), 2, "{status}");
+    assert!(
+        listed
+            .iter()
+            .all(|entry| entry["intent_id"] == mine.as_str())
+    );
+    let screen = Command::new(foremerge_bin())
+        .arg("--cwd")
+        .arg(&repo.root)
+        .arg("status")
+        .output()
+        .expect("run foremerge status");
+    let screen = String::from_utf8_lossy(&screen.stdout);
+    assert!(
+        screen.contains("Went ahead past unassessed findings (2)"),
+        "{screen}"
+    );
+
+    let committed = cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset_id.as_str(),
+            "--git-ref",
+            "HEAD",
+        ],
+    );
+    assert_eq!(committed["data"]["status"], "COMMITTED");
+    assert!(
+        inbox_of(&repo.root, &neighbour).is_empty(),
+        "recording the landing commit writes no coordination message"
+    );
+    let audit = cli_success(&repo.root, None, ["events", "audit"]);
+    assert_eq!(audit["data"]["valid"], true, "{audit}");
+    // Committed work is history: status no longer lists it.
+    let status = cli_success(&repo.root, None, ["status"]);
+    assert_eq!(
+        status["data"]["proceeded_past_findings"],
+        json!([]),
+        "{status}"
+    );
+}
+
 #[test]
 fn stale_validation_attempt_is_retained_and_exclusion_rules_enable_a_safe_revision() {
     let repo = create_repo();
