@@ -100,6 +100,26 @@ enum Commands {
     Graph,
     /// Show what every agent is doing right now on one screen.
     Status,
+    /// See a finding in a throwaway sandbox, with nothing to set up.
+    ///
+    /// Creates a new directory under the system temporary directory holding a
+    /// Git repository, two worktrees and a Foremerge store of its own. Two
+    /// agents publish the colliding PaymentService plans from the README, and
+    /// the demo prints the finding, the related_work the second agent
+    /// receives, the assessment it records, and the acceptance gate refusing
+    /// the unresolved HIGH finding. The sandbox is removed at the end, also
+    /// when the demo fails, unless --keep is given.
+    ///
+    /// It never reads or writes the repository in the current directory or
+    /// its ledger. The global --cwd and --database options and FOREMERGE_DB
+    /// are ignored. It refuses to run while GIT_DIR, GIT_WORK_TREE or another
+    /// variable that points Git at a repository is set, and when the system
+    /// temporary directory is inside a Git repository.
+    Demo {
+        /// Leave the sandbox in place and print its path and commands to explore it.
+        #[arg(long)]
+        keep: bool,
+    },
     /// Configure trusted named verification commands available to MCP agents.
     #[command(subcommand)]
     Checks(CheckCommand),
@@ -753,6 +773,13 @@ pub fn run() {
 }
 
 async fn execute(cli: Cli) -> Result<Completion> {
+    // The demo works only in a sandbox it creates, so it is dispatched before
+    // anything below resolves the current directory, its repository or a
+    // database path from it.
+    if let Commands::Demo { keep } = cli.command {
+        run_demo(keep, &cli)?;
+        return Ok(Completion::Normal);
+    }
     let cwd = cli.cwd.canonicalize().unwrap_or(cli.cwd.clone());
     let database = git::resolve_database_path(&cwd, cli.database.as_deref());
     let mut completion = Completion::Normal;
@@ -1168,6 +1195,53 @@ async fn execute(cli: Cli) -> Result<Completion> {
         }
     }
     Ok(completion)
+}
+
+/// Run `foremerge demo`. The global `--cwd` and `--database` (or
+/// `FOREMERGE_DB`) are ignored rather than refused, so an environment that
+/// exports `FOREMERGE_DB` can still run the demo, and saying so on stderr keeps
+/// anyone from thinking they took effect.
+fn run_demo(keep: bool, cli: &Cli) -> Result<()> {
+    let mut ignored_options = Vec::new();
+    if cli.cwd.as_os_str() != "." {
+        ignored_options.push("--cwd".to_string());
+    }
+    if cli.database.is_some() {
+        ignored_options.push("--database".to_string());
+    }
+    if !ignored_options.is_empty() {
+        eprintln!(
+            "note: foremerge demo ignores {} (and FOREMERGE_DB); it uses only the sandbox it creates",
+            ignored_options.join(" and ")
+        );
+    }
+    let report = crate::demo::run(crate::demo::Options {
+        keep,
+        ignored_options,
+    })?;
+    if cli.json {
+        emit(true, serde_json::to_value(&report)?)
+    } else {
+        write_stdout_line(crate::demo::render(&report, &program_name()).trim_end())
+    }
+}
+
+/// The name this binary was invoked as, `fmg` or `foremerge`, for commands
+/// printed back to the user.
+fn program_name() -> String {
+    let invoked = std::env::args_os()
+        .next()
+        .and_then(|value| {
+            Path::new(&value)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if invoked == "fmg" {
+        invoked
+    } else {
+        "foremerge".to_string()
+    }
 }
 
 fn open_service(database: &Path, cwd: &Path) -> Result<Foremerge> {

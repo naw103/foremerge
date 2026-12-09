@@ -137,6 +137,25 @@ changes when they are called out here with a migration note.
   is revising its own, can claim its scopes before editing. It used to refuse
   them with `INVALID_TRANSITION`, which left adopted published work with no way
   to follow the claim-before-editing step.
+- `foremerge demo` shows a finding before anything is set up. It creates a
+  sandbox under the system temporary directory, with a Git repository, two
+  worktrees and a store of its own, and has two agents publish the README's
+  colliding PaymentService plans. It prints the HIGH finding, the
+  related_work the second agent receives, the assessment it records, and the
+  acceptance gate refusing the unresolved finding. The sandbox has no test
+  suite, so it uses the advisory verification policy and says so. The sandbox
+  is removed at the end of a normal run and when the demo fails with an
+  error; an interrupted run can leave it behind. `--keep` leaves it and prints
+  commands to explore it, with the path quoted when the shell needs it.
+  `--json` returns a short summary: the sandbox and database paths, the
+  verification policy, the finding (id, kind, severity, scope, explanation and
+  the agent it was raised against), the assessment's verdict and action, and
+  the acceptance gate's answer. It never reads or writes the repository it is
+  run from: the global `--cwd` and `--database` options and `FOREMERGE_DB` are
+  ignored, it refuses to run while `GIT_DIR` or another variable points Git at
+  a repository or when the temporary directory is inside one, and every Git
+  command it runs, the service's included, ignores your global and system Git
+  configuration and hooks.
 
 ### Changed
 

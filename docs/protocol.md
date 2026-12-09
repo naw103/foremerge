@@ -98,6 +98,7 @@ foremerge coordinate send|inbox
 foremerge events list|audit
 foremerge graph
 foremerge status
+foremerge demo [--keep]
 foremerge worktree create
 foremerge request get|post <path>
 ```
@@ -108,6 +109,18 @@ actor flags use `--agent` in the domain CLI, while HTTP/MCP JSON uses
 `--agent`; if both are given they must agree. `work watch` is polling over the
 event query; it is not a streaming transport. `request` is an authenticated
 local HTTP escape hatch, not another implementation of the service.
+
+`demo` ignores the global options. It plays the PaymentService example in a
+sandbox it creates under the system temporary directory and removes at the
+end of a normal run or a handled failure, ignores `--cwd`, `--database` and
+`FOREMERGE_DB`, and never reads or writes the repository it is run from.
+Every Git command it runs, including the service's, ignores global and system
+Git configuration and hooks. The sandbox uses the advisory verification
+policy. `--keep` leaves the sandbox for inspection. With `--json` it returns a
+summary: `sandbox`, `sandbox_removed`, `database`, `ignored_options`,
+`verification_policy`, `finding` (`id`, `kind`, `severity`, `scope`,
+`explanation`, `against_agent`), `assessment` (`verdict`, `action`) and
+`acceptance` (`changeset_id`, `accepted`, `code`, `message`).
 
 `agent list`, `intent show <INTENT_ID>`, `changeset show <CHANGESET_ID>`, and
 `status` have read-only HTTP and MCP equivalents. This keeps agents from
