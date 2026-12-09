@@ -7,6 +7,92 @@
 pub use foremerge_protocol::*;
 use serde::{Deserialize, Serialize};
 
+/// Run a trusted named check on the merge of two ChangeSets' candidate
+/// commits. As with `run_verification`, the caller names a registered check
+/// and never supplies the command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairValidationRequest {
+    pub changeset_ids: [String; 2],
+    pub check: String,
+}
+
+/// One of the two ChangeSets a pair validation merged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairMember {
+    pub changeset_id: String,
+    pub intent_id: String,
+    pub agent_id: String,
+    pub summary: String,
+    /// The ChangeSet's status when the pair was validated. Pair validation
+    /// never changes it.
+    pub status: String,
+    /// The candidate commit that was merged: the accepted commit once there
+    /// is one, otherwise the commit the ChangeSet was published from.
+    pub commit: String,
+}
+
+/// A recorded finding between the two intents of a pair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairFinding {
+    pub conflict_id: String,
+    pub kind: String,
+    pub severity: String,
+    pub status: String,
+}
+
+/// How the two ChangeSets of a pair overlap. Both lists can be empty: the
+/// pair is still validated, and a failing check on such a pair is a
+/// disagreement conflict detection did not see.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairOverlap {
+    /// Every finding recorded between the two intents, in any status.
+    pub findings: Vec<PairFinding>,
+    /// Paths both candidates changed, each relative to its own diff base.
+    pub shared_paths: Vec<String>,
+}
+
+/// What Git's merge of the two candidates produced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairMerge {
+    pub merge_bases: Vec<String>,
+    pub clean: bool,
+    /// The merged tree, which is exactly what the check ran on.
+    pub tree: String,
+    /// The throwaway merge commit that was checked out for the check. `None`
+    /// when the merge conflicted and nothing ran.
+    pub commit: Option<String>,
+    pub conflicted_paths: Vec<String>,
+}
+
+/// The result of validating two ChangeSets together. It is evidence only:
+/// recording it never changes either ChangeSet or intent, and it neither
+/// satisfies nor fails the acceptance gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairValidation {
+    pub id: String,
+    pub changesets: Vec<PairMember>,
+    pub check: String,
+    pub command: Vec<String>,
+    pub overlap: PairOverlap,
+    pub merge: PairMerge,
+    /// `PASSED` or `FAILED` when the check ran on a clean merge,
+    /// `MERGE_CONFLICT` when the merge conflicted and the check did not run,
+    /// or `STALE` when the check changed the merged tree while it ran, so its
+    /// result says nothing about the merge.
+    pub outcome: String,
+    /// Whether the command passed. `None` when it did not run.
+    pub passed: Option<bool>,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u128,
+    /// False only for `STALE`.
+    pub authoritative: bool,
+    pub stale_reason: Option<String>,
+    pub run_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub version: String,

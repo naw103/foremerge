@@ -5085,6 +5085,557 @@ fn a_nested_directory_cannot_turn_a_failing_root_check_into_a_pass() {
     assert_eq!(refused["error"]["code"], "CHECK_FAILED", "{refused}");
 }
 
+/// Every call in `calls/` must name something `defs.txt` defines. Each side of
+/// a pair can keep that true on its own while the merge of the two breaks it.
+const PAIR_CHECK_SCRIPT: &str = r#"#!/bin/sh
+for file in calls/*.txt; do
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    grep -qx "$name" defs.txt || { echo "undefined: $name in $file" >&2; exit 1; }
+  done < "$file"
+done
+echo "every call is defined"
+"#;
+
+/// Two agents, each in its own Git worktree with one intent on
+/// `symbol:greet`, in a repository whose trusted check `calls` runs
+/// [`PAIR_CHECK_SCRIPT`].
+struct PairFixture {
+    repo: RepoFixture,
+    worktrees: Vec<PathBuf>,
+    agents: Vec<String>,
+    intents: Vec<String>,
+    /// The CLI's `TMPDIR`, so a test can see every temporary checkout it made.
+    tmp: PathBuf,
+}
+
+fn pair_fixture() -> PairFixture {
+    let repo = create_repo();
+    fs::create_dir(repo.root.join("calls")).expect("create calls directory");
+    fs::write(repo.root.join("defs.txt"), "greet\n").expect("write defs");
+    fs::write(repo.root.join("calls/base.txt"), "greet\n").expect("write calls");
+    fs::write(repo.root.join("check.sh"), PAIR_CHECK_SCRIPT).expect("write check");
+    git(&repo.root, ["add", "-A"]);
+    git(&repo.root, ["commit", "--quiet", "-m", "pair fixture"]);
+    let _ = database_from_doctor(&repo.root);
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "checks",
+            "set",
+            "calls",
+            "--timeout-seconds",
+            "60",
+            "--",
+            "sh",
+            "check.sh",
+        ],
+    );
+    let mut worktrees = Vec::new();
+    let mut agents = Vec::new();
+    let mut intents = Vec::new();
+    for side in ["left", "right"] {
+        let worktree = repo.temp.path().join(format!("{side}-worktree"));
+        git(
+            &repo.root,
+            vec![
+                "worktree".into(),
+                "add".into(),
+                "--quiet".into(),
+                "-b".into(),
+                format!("{side}-branch").into(),
+                worktree.as_os_str().to_owned(),
+                "HEAD".into(),
+            ],
+        );
+        let agent_id = register_test_agent(&worktree, &format!("pair-{side}"));
+        let intent_id = publish_test_intent(
+            &worktree,
+            &agent_id,
+            &format!("pair-{side}"),
+            &format!("Change how greet is used ({side})"),
+            "symbol:greet=extend",
+        );
+        claim_test_scope(&worktree, &agent_id, &intent_id, "symbol:greet");
+        start_test_work(&worktree, &agent_id, &intent_id);
+        worktrees.push(worktree);
+        agents.push(agent_id);
+        intents.push(intent_id);
+    }
+    let tmp = repo.temp.path().join("tmp");
+    fs::create_dir(&tmp).expect("create the CLI's temporary directory");
+    PairFixture {
+        repo,
+        worktrees,
+        agents,
+        intents,
+        tmp,
+    }
+}
+
+impl PairFixture {
+    /// Commit `files` (a `None` body deletes the file) in one side's worktree
+    /// and publish that commit as its ChangeSet.
+    fn publish(&self, side: usize, summary: &str, files: &[(&str, Option<&str>)]) -> String {
+        let worktree = &self.worktrees[side];
+        for (path, body) in files {
+            match body {
+                Some(body) => fs::write(worktree.join(path), body).expect("write file"),
+                None => fs::remove_file(worktree.join(path)).expect("delete file"),
+            }
+        }
+        git(worktree, ["add", "-A"]);
+        git(worktree, ["commit", "--quiet", "-m", summary]);
+        let published = cli_success(
+            worktree,
+            None,
+            [
+                "changeset",
+                "publish",
+                "--agent",
+                &self.agents[side],
+                "--intent",
+                &self.intents[side],
+                "--summary",
+                summary,
+            ],
+        );
+        data_string(&published, "id").to_string()
+    }
+
+    fn validate_pair(&self, first: &str, second: &str, check: &str) -> Output {
+        cli_command(&self.repo.root, None)
+            .env("TMPDIR", &self.tmp)
+            .args([
+                "changeset",
+                "validate-pair",
+                first,
+                second,
+                "--check",
+                check,
+            ])
+            .output()
+            .expect("run validate-pair")
+    }
+
+    /// What pair validation must never change: each ChangeSet's and intent's
+    /// lifecycle record and validation history, and every worktree's HEAD and
+    /// working state.
+    fn untouchable_state(&self, changesets: &[&str]) -> Vec<Value> {
+        let mut state = Vec::new();
+        for changeset_id in changesets {
+            let shown = cli_success(&self.repo.root, None, ["changeset", "show", changeset_id]);
+            let attempts = cli_success(
+                &self.repo.root,
+                None,
+                ["changeset", "attempts", changeset_id],
+            );
+            state.push(json!({
+                "changeset": shown["data"]["id"],
+                "status": shown["data"]["status"],
+                "updated_at": shown["data"]["updated_at"],
+                "acceptance_verification": shown["data"]["acceptance_verification"],
+                "attempts": attempts["data"],
+            }));
+        }
+        for intent_id in &self.intents {
+            let shown = cli_success(&self.repo.root, None, ["intent", "show", intent_id]);
+            state.push(json!({
+                "intent": intent_id,
+                "status": shown["data"]["intent"]["status"],
+                "updated_at": shown["data"]["intent"]["updated_at"],
+            }));
+        }
+        for worktree in self.worktrees.iter().chain([&self.repo.root]) {
+            state.push(json!({
+                "worktree": worktree,
+                "head": git(worktree, ["rev-parse", "HEAD"]),
+                "status": git(worktree, ["status", "--porcelain", "--untracked-files=all"]),
+            }));
+        }
+        state
+    }
+
+    /// No temporary checkout and no extra worktree registration is left.
+    fn assert_cleaned_up(&self) {
+        let left: Vec<_> = fs::read_dir(&self.tmp)
+            .expect("read the CLI's temporary directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        assert!(left.is_empty(), "temporary files were left: {left:?}");
+        let registered = git(&self.repo.root, ["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count();
+        assert_eq!(
+            registered,
+            1 + self.worktrees.len(),
+            "a temporary worktree registration was left"
+        );
+    }
+
+    /// The `pair_validation.completed` event recorded for one result.
+    fn pair_event(&self, result_id: &str) -> Value {
+        let events = cli_success(
+            &self.repo.root,
+            None,
+            ["events", "list", "--after-seq", "0", "--limit", "10000"],
+        );
+        events["data"]
+            .as_array()
+            .expect("event array")
+            .iter()
+            .find(|event| {
+                event["event_type"] == "pair_validation.completed"
+                    && event["entity_id"] == result_id
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no pair_validation.completed event for {result_id}"))
+    }
+}
+
+fn pair_changeset_ids(result: &Value) -> Vec<String> {
+    result["changesets"]
+        .as_array()
+        .expect("changesets array")
+        .iter()
+        .map(|member| member["changeset_id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+/// Two pieces of work that each pass on their own and merge without a textual
+/// conflict can still be wrong together. Validating the pair runs the check on
+/// Git's merge of the two candidates and catches it, before either lands, and
+/// without touching either ChangeSet, either intent or any worktree.
+#[cfg(unix)]
+#[test]
+fn a_pair_that_passes_alone_but_fails_merged_is_caught_and_changes_nothing() {
+    let fixture = pair_fixture();
+    // Left renames greet everywhere it is used today; right adds a new call
+    // to greet in a file left never saw.
+    let left = fixture.publish(
+        0,
+        "Rename greet to welcome",
+        &[
+            ("defs.txt", Some("welcome\n")),
+            ("calls/base.txt", Some("welcome\n")),
+        ],
+    );
+    let right = fixture.publish(
+        1,
+        "Call greet from extra",
+        &[("calls/extra.txt", Some("greet\n"))],
+    );
+    for changeset_id in [&left, &right] {
+        let alone = cli_success(
+            &fixture.repo.root,
+            None,
+            [
+                "changeset",
+                "validate",
+                changeset_id,
+                "--",
+                "sh",
+                "check.sh",
+            ],
+        );
+        assert_eq!(alone["data"]["passed"], true, "{alone}");
+    }
+    let before = fixture.untouchable_state(&[&left, &right]);
+
+    let output = fixture.validate_pair(&left, &right, "calls");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = parse_cli_json(&output)["data"].clone();
+    assert_eq!(result["outcome"], "FAILED", "{result}");
+    assert_eq!(result["passed"], false);
+    assert_eq!(result["authoritative"], true);
+    assert_eq!(result["merge"]["clean"], true);
+    assert!(result["merge"]["commit"].is_string(), "{result}");
+    assert!(
+        result["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("undefined: greet in calls/extra.txt")),
+        "{result}"
+    );
+    assert_eq!(
+        pair_changeset_ids(&result),
+        vec![left.clone(), right.clone()]
+    );
+    // The findings between the intents are named; the two share no file.
+    let findings = result["overlap"]["findings"].as_array().expect("findings");
+    assert!(!findings.is_empty(), "{result}");
+    assert!(
+        findings.iter().all(|finding| finding["conflict_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("cfl_"))),
+        "{result}"
+    );
+    assert_eq!(result["overlap"]["shared_paths"], json!([]));
+
+    assert_eq!(fixture.untouchable_state(&[&left, &right]), before);
+    fixture.assert_cleaned_up();
+
+    let event = fixture.pair_event(result["id"].as_str().expect("result id"));
+    assert_eq!(event["payload"]["outcome"], "FAILED");
+    assert_eq!(event["agent_id"], Value::Null);
+    assert_eq!(
+        pair_changeset_ids(&event["payload"]),
+        vec![left.clone(), right.clone()]
+    );
+    assert_eq!(event["payload"]["merge"]["tree"], result["merge"]["tree"]);
+
+    // Evidence, not a gate: the failed pair blocks neither side's acceptance.
+    let accepted = cli_success(&fixture.repo.root, None, ["changeset", "accept", &left]);
+    assert_eq!(accepted["data"]["status"], "ACCEPTED", "{accepted}");
+}
+
+/// A pair whose merge passes the check is evidence that the two can coexist,
+/// and only that: it does not stand in for either ChangeSet's own validation.
+#[cfg(unix)]
+#[test]
+fn a_passing_pair_is_recorded_without_satisfying_either_acceptance_gate() {
+    let fixture = pair_fixture();
+    let left = fixture.publish(
+        0,
+        "Define farewell",
+        &[("defs.txt", Some("greet\nfarewell\n"))],
+    );
+    let right = fixture.publish(
+        1,
+        "Call greet from extra",
+        &[("calls/extra.txt", Some("greet\n"))],
+    );
+    let before = fixture.untouchable_state(&[&left, &right]);
+
+    let output = fixture.validate_pair(&right, &left, "calls");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = parse_cli_json(&output)["data"].clone();
+    assert_eq!(result["outcome"], "PASSED", "{result}");
+    assert_eq!(result["passed"], true);
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["merge"]["conflicted_paths"], json!([]));
+    assert_eq!(result["command"], json!(["sh", "check.sh"]));
+    assert_eq!(
+        pair_changeset_ids(&result),
+        vec![right.clone(), left.clone()]
+    );
+    for member in result["changesets"].as_array().expect("members") {
+        assert_eq!(member["status"], "PROVISIONAL");
+    }
+
+    assert_eq!(fixture.untouchable_state(&[&left, &right]), before);
+    fixture.assert_cleaned_up();
+    let event = fixture.pair_event(result["id"].as_str().expect("result id"));
+    assert_eq!(event["payload"]["outcome"], "PASSED");
+
+    // Neither side was validated on its own, so neither may be accepted.
+    for changeset_id in [&left, &right] {
+        let refused = cli_failure(
+            &fixture.repo.root,
+            None,
+            ["changeset", "accept", changeset_id],
+        );
+        assert_eq!(refused["error"]["code"], "CHECK_FAILED", "{refused}");
+    }
+}
+
+/// When the two candidates do not merge, that is the result: the conflicting
+/// paths are recorded and the check never runs.
+#[cfg(unix)]
+#[test]
+fn a_pair_that_does_not_merge_is_reported_without_running_the_check() {
+    let fixture = pair_fixture();
+    let ran = fixture.repo.temp.path().join("check-ran");
+    cli_success(
+        &fixture.repo.root,
+        None,
+        [
+            "checks",
+            "set",
+            "records-a-run",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch '{}'", ran.display()),
+        ],
+    );
+    let left = fixture.publish(
+        0,
+        "Rename greet to welcome",
+        &[
+            ("defs.txt", Some("welcome\n")),
+            ("calls/base.txt", Some("welcome\n")),
+        ],
+    );
+    let right = fixture.publish(
+        1,
+        "Rename greet to hello",
+        &[
+            ("defs.txt", Some("hello\n")),
+            ("calls/base.txt", Some("hello\n")),
+        ],
+    );
+    let before = fixture.untouchable_state(&[&left, &right]);
+
+    let output = fixture.validate_pair(&left, &right, "records-a-run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = parse_cli_json(&output)["data"].clone();
+    assert_eq!(result["outcome"], "MERGE_CONFLICT", "{result}");
+    assert_eq!(result["passed"], Value::Null);
+    assert_eq!(result["merge"]["clean"], false);
+    assert_eq!(result["merge"]["commit"], Value::Null);
+    assert_eq!(
+        result["merge"]["conflicted_paths"],
+        json!(["calls/base.txt", "defs.txt"])
+    );
+    assert_eq!(
+        result["overlap"]["shared_paths"],
+        json!(["calls/base.txt", "defs.txt"])
+    );
+    assert!(!ran.exists(), "the check ran on a merge that conflicted");
+
+    assert_eq!(fixture.untouchable_state(&[&left, &right]), before);
+    fixture.assert_cleaned_up();
+    let event = fixture.pair_event(result["id"].as_str().expect("result id"));
+    assert_eq!(event["payload"]["outcome"], "MERGE_CONFLICT");
+}
+
+/// A check that changes the tree it verifies says nothing about the merge, as
+/// with `run_verification`: the result is kept but not authoritative, the
+/// command reports it as an error, and the checkout is still removed.
+#[cfg(unix)]
+#[test]
+fn a_check_that_changes_the_merged_tree_is_stale_and_still_cleaned_up() {
+    let fixture = pair_fixture();
+    cli_success(
+        &fixture.repo.root,
+        None,
+        [
+            "checks",
+            "set",
+            "writes",
+            "--",
+            "sh",
+            "-c",
+            "echo generated > generated.txt",
+        ],
+    );
+    let left = fixture.publish(
+        0,
+        "Define farewell",
+        &[("defs.txt", Some("greet\nfarewell\n"))],
+    );
+    let right = fixture.publish(
+        1,
+        "Call greet from extra",
+        &[("calls/extra.txt", Some("greet\n"))],
+    );
+    let before = fixture.untouchable_state(&[&left, &right]);
+
+    let output = fixture.validate_pair(&left, &right, "writes");
+    assert!(!output.status.success());
+    let error = parse_cli_json(&output);
+    assert_eq!(error["error"]["code"], "STALE_CHANGESET", "{error}");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(message.contains("generated.txt"), "{message}");
+
+    assert_eq!(fixture.untouchable_state(&[&left, &right]), before);
+    fixture.assert_cleaned_up();
+    let result_id = message
+        .split_whitespace()
+        .find(|word| word.starts_with("pvl_"))
+        .expect("the error names the retained result");
+    let event = fixture.pair_event(result_id);
+    assert_eq!(event["payload"]["outcome"], "STALE");
+    assert_eq!(event["payload"]["authoritative"], false);
+    assert_eq!(event["payload"]["passed"], true);
+}
+
+/// Pair validation runs only a registered check, on two different intents'
+/// committed work.
+#[cfg(unix)]
+#[test]
+fn pair_validation_refuses_what_it_cannot_honestly_merge_or_run() {
+    let fixture = pair_fixture();
+    let left = fixture.publish(
+        0,
+        "Define farewell",
+        &[("defs.txt", Some("greet\nfarewell\n"))],
+    );
+    // Right publishes with an uncommitted change, so no commit holds it.
+    fs::write(fixture.worktrees[1].join("calls/extra.txt"), "greet\n").expect("write");
+    let dirty = cli_success(
+        &fixture.worktrees[1],
+        None,
+        [
+            "changeset",
+            "publish",
+            "--agent",
+            &fixture.agents[1],
+            "--intent",
+            &fixture.intents[1],
+            "--summary",
+            "Uncommitted call",
+        ],
+    );
+    let dirty = data_string(&dirty, "id").to_string();
+
+    let cases = [
+        (
+            vec![&left, &left],
+            "calls",
+            "INVALID_INPUT",
+            "two different",
+        ),
+        (vec![&left, &dirty], "calls", "INVALID_INPUT", "uncommitted"),
+        (
+            vec![&left, &dirty],
+            "unregistered",
+            "NOT_FOUND",
+            "not configured",
+        ),
+    ];
+    for (pair, check, code, text) in cases {
+        let output = fixture.validate_pair(pair[0], pair[1], check);
+        assert!(!output.status.success());
+        let error = parse_cli_json(&output);
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(text)),
+            "{error}"
+        );
+    }
+    fixture.assert_cleaned_up();
+    let events = cli_success(
+        &fixture.repo.root,
+        None,
+        ["events", "list", "--after-seq", "0", "--limit", "10000"],
+    );
+    assert!(
+        !events["data"]
+            .as_array()
+            .expect("event array")
+            .iter()
+            .any(|event| event["event_type"] == "pair_validation.completed"),
+        "a refused pair recorded a result"
+    );
+}
+
 #[test]
 fn event_log_triggers_reject_mutation_and_hash_chain_detects_insertion() {
     let temp = tempfile::tempdir().expect("create event fixture");

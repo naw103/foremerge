@@ -2075,117 +2075,17 @@ impl Foremerge {
         })
         .await?;
 
-        let started = Instant::now();
-        let mut command = Command::new(&request.command[0]);
-        command
-            .args(&request.command[1..])
-            .current_dir(&current.root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let timeout = Duration::from_secs(
-            request
-                .timeout_seconds
-                .clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS),
-        );
-        let (passed, exit_code, stdout, stderr) = match command.spawn() {
-            Ok(mut child) => {
-                #[cfg(unix)]
-                let child_pid = child.id();
-                #[cfg(any(unix, windows))]
-                let mut process_guard = child.id().map(ValidationProcessGuard::new);
-                let child_stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("capture validation stdout"))?;
-                let child_stderr = child
-                    .stderr
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("capture validation stderr"))?;
-                let execution = async {
-                    let (stdout, stderr, status) = tokio::try_join!(
-                        read_bounded_tail(child_stdout),
-                        read_bounded_tail(child_stderr),
-                        child.wait()
-                    )?;
-                    Ok::<_, std::io::Error>((stdout, stderr, status))
-                };
-                match tokio::time::timeout(timeout, execution).await {
-                    Ok(Ok((stdout, stderr, status))) => {
-                        #[cfg(any(unix, windows))]
-                        if let Some(guard) = process_guard.as_mut() {
-                            guard.disarm();
-                        }
-                        (
-                            status.success(),
-                            status.code(),
-                            String::from_utf8_lossy(&stdout).into_owned(),
-                            String::from_utf8_lossy(&stderr).into_owned(),
-                        )
-                    }
-                    Ok(Err(error)) => (
-                        false,
-                        None,
-                        String::new(),
-                        format!("failed while running: {error}"),
-                    ),
-                    Err(_) => {
-                        #[cfg(unix)]
-                        if let Some(pid) = child_pid {
-                            let _ = Command::new("/bin/kill")
-                                .args(["-KILL", "--", &format!("-{pid}")])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status()
-                                .await;
-                        }
-                        #[cfg(windows)]
-                        if let Some(pid) = child.id() {
-                            let _ = Command::new("taskkill")
-                                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status()
-                                .await;
-                        }
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        #[cfg(any(unix, windows))]
-                        if let Some(guard) = process_guard.as_mut() {
-                            guard.disarm();
-                        }
-                        (
-                            false,
-                            None,
-                            String::new(),
-                            format!(
-                                "timed out after {} seconds",
-                                request
-                                    .timeout_seconds
-                                    .clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS)
-                            ),
-                        )
-                    }
-                }
-            }
-            Err(error) => (
-                false,
-                None,
-                String::new(),
-                format!("failed to run: {error}"),
-            ),
-        };
+        let run =
+            run_check_command(&request.command, &current.root, request.timeout_seconds).await?;
         let validation = Validation {
             id: id("val"),
             changeset_id: changeset.id.clone(),
             command: request.command,
-            passed,
-            exit_code,
-            stdout,
-            stderr,
-            duration_ms: started.elapsed().as_millis(),
+            passed: run.passed,
+            exit_code: run.exit_code,
+            stdout: run.stdout,
+            stderr: run.stderr,
+            duration_ms: run.duration_ms,
             fingerprint: changeset.fingerprint.clone(),
             run_at: Utc::now().to_rfc3339(),
         };
@@ -4561,6 +4461,375 @@ struct PreparedChangeSet {
     worktree: PathBuf,
     common_dir: PathBuf,
     now: String,
+}
+
+/// ChangeSet statuses whose candidate can be validated as half of a pair:
+/// published, and neither replaced by a newer revision nor landed.
+const PAIR_VALIDATION_STATES: &[&str] = &["PROVISIONAL", "VALIDATED", "ACCEPTED"];
+const PAIR_PASSED: &str = "PASSED";
+const PAIR_FAILED: &str = "FAILED";
+const PAIR_MERGE_CONFLICT: &str = "MERGE_CONFLICT";
+const PAIR_STALE: &str = "STALE";
+
+/// Everything a pair validation reads from the ledger, read in one go before
+/// any Git work or command runs.
+struct PairInputs {
+    check_name: String,
+    check: checks::NamedCheck,
+    common_dir: PathBuf,
+    members: Vec<PairMember>,
+    /// Each candidate's recorded diff base, for finding the paths both changed.
+    bases: Vec<Option<String>>,
+    findings: Vec<PairFinding>,
+}
+
+impl Foremerge {
+    /// Run a trusted named check on Git's merge of two ChangeSets' candidate
+    /// commits, and record the result as evidence naming both.
+    ///
+    /// The check runs under the rules `run_verification` applies: only a
+    /// check from the trusted registry of the repository this store is bound
+    /// to, at the root of the tree it verifies, with the same timeout, output
+    /// bounds and process-group kill, starting with no excluded generated
+    /// files present, and counting only if it leaves the tree's fingerprint
+    /// unchanged. The tree is a throwaway checkout of the merge in a private
+    /// temporary directory, made with hooks disabled and removed together with
+    /// its worktree registration whatever happens. No agent's worktree is read
+    /// or written.
+    ///
+    /// A merge that conflicts is itself the result, and the check does not
+    /// run. Neither ChangeSet nor intent is changed, and the result counts
+    /// neither towards nor against either one's acceptance.
+    pub async fn validate_pair(&self, request: PairValidationRequest) -> Result<PairValidation> {
+        let [first_id, second_id] = request.changeset_ids;
+        if first_id == second_id {
+            bail!("INVALID_INPUT: pair validation needs two different ChangeSets");
+        }
+        let check_name = request.check;
+        let load_service = self.clone();
+        let PairInputs {
+            check_name,
+            check,
+            common_dir,
+            members,
+            bases,
+            findings,
+        } = blocking(move || load_service.load_pair(&first_id, &second_id, &check_name)).await?;
+
+        let merge_dir = common_dir.clone();
+        let commits: Vec<String> = members.iter().map(|member| member.commit.clone()).collect();
+        let (merge, shared_paths) = blocking(move || {
+            let merge = git::merge_commits(&merge_dir, &commits[0], &commits[1])?;
+            let mut shared: Option<BTreeSet<String>> = None;
+            for (base, commit) in bases.iter().zip(&commits) {
+                let paths: BTreeSet<String> =
+                    git::changed_paths_in(&merge_dir, base.as_deref(), commit)?
+                        .into_iter()
+                        .collect();
+                shared = Some(match shared {
+                    None => paths,
+                    Some(earlier) => earlier.intersection(&paths).cloned().collect(),
+                });
+            }
+            Ok((merge, shared.unwrap_or_default().into_iter().collect()))
+        })
+        .await?;
+        let mut result = PairValidation {
+            id: id("pvl"),
+            changesets: members,
+            check: check_name,
+            command: check.command.clone(),
+            overlap: PairOverlap {
+                findings,
+                shared_paths,
+            },
+            merge: PairMerge {
+                merge_bases: merge.merge_bases,
+                clean: merge.clean,
+                tree: merge.tree,
+                commit: None,
+                conflicted_paths: merge.conflicted_paths,
+            },
+            outcome: PAIR_MERGE_CONFLICT.to_string(),
+            passed: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+            authoritative: true,
+            stale_reason: None,
+            run_at: String::new(),
+        };
+
+        let mut cleanup = Ok(());
+        if result.merge.clean {
+            let checkout_dir = common_dir.clone();
+            let tree = result.merge.tree.clone();
+            let parents: Vec<String> = result
+                .changesets
+                .iter()
+                .map(|member| member.commit.clone())
+                .collect();
+            let message = format!(
+                "Foremerge pair validation of {} and {}\n\nA throwaway merge made to run a check on; not for integration.\n",
+                result.changesets[0].changeset_id, result.changesets[1].changeset_id
+            );
+            let (commit, worktree, start) = blocking(move || {
+                let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+                let commit = git::commit_merged_tree(&checkout_dir, &tree, &parents, &message)?;
+                let worktree = git::TemporaryWorktree::create(&checkout_dir, &commit)?;
+                let start = git::snapshot(worktree.path())?;
+                ensure_validation_root(worktree.path(), &start.root)?;
+                if canonical_path(&start.common_dir) != canonical_path(&checkout_dir) {
+                    bail!(
+                        "INVALID_INPUT: the temporary checkout does not belong to the repository this coordination store is bound to"
+                    );
+                }
+                // The same clean start `run_verification` requires, so every
+                // excluded path seen afterwards was produced by this run.
+                if !start.excluded_paths.is_empty() {
+                    bail!(
+                        "CHECK_FAILED: excluded generated files are already present in the temporary checkout: {}",
+                        start.excluded_paths.join(", ")
+                    );
+                }
+                Ok((commit, worktree, start))
+            })
+            .await?;
+            result.merge.commit = Some(commit);
+            // If the run itself errors, dropping `worktree` removes the
+            // checkout and its registration.
+            let run = run_check_command(&check.command, &start.root, check.timeout_seconds).await?;
+            let (final_snapshot, removed) = blocking(move || {
+                let final_snapshot = git::snapshot(worktree.path());
+                Ok((final_snapshot, worktree.remove()))
+            })
+            .await?;
+            cleanup = removed;
+            result.outcome = if run.passed { PAIR_PASSED } else { PAIR_FAILED }.to_string();
+            result.passed = Some(run.passed);
+            result.exit_code = run.exit_code;
+            result.stdout = run.stdout;
+            result.stderr = run.stderr;
+            result.duration_ms = run.duration_ms;
+            let stale_reason = match final_snapshot {
+                Err(error) => Some(format!(
+                    "the final snapshot of the merged tree failed: {error:#}"
+                )),
+                Ok(snapshot) if snapshot.fingerprint != start.fingerprint => {
+                    const SHOWN: usize = 10;
+                    let mut changed = snapshot
+                        .changed_files
+                        .iter()
+                        .take(SHOWN)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if snapshot.changed_files.len() > SHOWN {
+                        changed.push_str(&format!(
+                            ", and {} more",
+                            snapshot.changed_files.len() - SHOWN
+                        ));
+                    }
+                    Some(format!(
+                        "the check changed the merged tree while it ran ({changed}); ignore its generated output or add validation exclusions for it"
+                    ))
+                }
+                Ok(_) => None,
+            };
+            if let Some(reason) = stale_reason {
+                result.outcome = PAIR_STALE.to_string();
+                result.authoritative = false;
+                result.stale_reason = Some(reason);
+            }
+        }
+        result.run_at = Utc::now().to_rfc3339();
+        let record_service = self.clone();
+        let recorded = result.clone();
+        blocking(move || record_service.record_pair_validation(&recorded)).await?;
+        if let Err(error) = cleanup {
+            bail!(
+                "{error:#}; the pair result {} ({}) was recorded",
+                result.id,
+                result.outcome
+            );
+        }
+        if let Some(reason) = result.stale_reason.as_deref() {
+            bail!(
+                "STALE_CHANGESET: {reason}; the non-authoritative pair result {} was retained",
+                result.id
+            );
+        }
+        Ok(result)
+    }
+
+    fn load_pair(&self, first_id: &str, second_id: &str, check_name: &str) -> Result<PairInputs> {
+        // The same resolution `run_verification` uses: the registry of the
+        // repository this store is bound to, never a caller's directory.
+        let check = self.trusted_check(check_name)?;
+        let common_dir = self.repository_common_dir()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "INVALID_INPUT: this coordination store is not bound to a Git repository yet"
+            )
+        })?;
+        let conn = self.store.lock()?;
+        let mut members = Vec::with_capacity(2);
+        let mut bases = Vec::with_capacity(2);
+        for changeset_id in [first_id, second_id] {
+            let changeset = changeset_by_id(&conn, changeset_id)?;
+            require_state(
+                &changeset.status,
+                PAIR_VALIDATION_STATES,
+                "validate a ChangeSet as part of a pair",
+            )?;
+            let commit = pair_candidate(&changeset)?;
+            bases.push(
+                changeset
+                    .base_ref
+                    .clone()
+                    .filter(|base| git::is_object_id(base)),
+            );
+            members.push(PairMember {
+                changeset_id: changeset.id,
+                intent_id: changeset.intent_id,
+                agent_id: changeset.agent_id,
+                summary: changeset.summary,
+                status: changeset.status,
+                commit,
+            });
+        }
+        if members[0].intent_id == members[1].intent_id {
+            bail!(
+                "INVALID_INPUT: both ChangeSets belong to intent {}; a pair is two different intents' work",
+                members[0].intent_id
+            );
+        }
+        let findings = pair_findings(&conn, &members[0].intent_id, &members[1].intent_id)?;
+        Ok(PairInputs {
+            check_name: check_name.to_string(),
+            check,
+            common_dir,
+            members,
+            bases,
+            findings,
+        })
+    }
+
+    /// Write a pair result to the event log and the graph projection, and
+    /// nothing else. No ChangeSet, intent or validation row is read or
+    /// written, so a pair result cannot move either side's lifecycle and never
+    /// reaches the acceptance gate, which reads only `validations`.
+    fn record_pair_validation(&self, result: &PairValidation) -> Result<()> {
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        let result_node = Store::upsert_node(
+            &tx,
+            "Result",
+            &result.id,
+            &result.outcome,
+            &serde_json::to_value(result)?,
+        )?;
+        for member in &result.changesets {
+            // An empty object is a placeholder: an existing node keeps its data.
+            let changeset_node = Store::upsert_node(
+                &tx,
+                "ChangeSet",
+                &member.changeset_id,
+                &member.summary,
+                &json!({}),
+            )?;
+            Store::link_nodes(
+                &tx,
+                &changeset_node,
+                &result_node,
+                "PAIR_VALIDATION",
+                &json!({}),
+            )?;
+        }
+        Store::append_event(
+            &tx,
+            "pair_validation.completed",
+            "PairValidation",
+            &result.id,
+            None,
+            &json!({
+                "changesets": result.changesets,
+                "check": result.check,
+                "command": result.command,
+                "overlap": result.overlap,
+                "merge": result.merge,
+                "outcome": result.outcome,
+                "passed": result.passed,
+                "exit_code": result.exit_code,
+                "duration_ms": result.duration_ms,
+                "authoritative": result.authoritative,
+                "stale_reason": result.stale_reason,
+                "stdout_sha256": digest(&result.stdout),
+                "stderr_sha256": digest(&result.stderr),
+                "run_at": result.run_at,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// The commit a ChangeSet published, for merging with another ChangeSet's.
+fn pair_candidate(changeset: &ChangeSet) -> Result<String> {
+    let git = changeset.provenance.get("git");
+    if git
+        .and_then(|git| git.get("dirty"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!(
+            "INVALID_INPUT: ChangeSet {} was published from a worktree with uncommitted changes, so no commit holds what it published; publish it again from a commit to validate it as part of a pair",
+            changeset.id
+        );
+    }
+    let candidate = changeset
+        .accepted_commit
+        .clone()
+        .or_else(|| {
+            git.and_then(|git| git.get("candidate"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "INVALID_INPUT: ChangeSet {} records no candidate commit, so there is nothing to merge",
+                changeset.id
+            )
+        })?;
+    if !git::is_object_id(&candidate) {
+        bail!(
+            "INVALID_INPUT: ChangeSet {} records its candidate as '{candidate}', which is not a commit id",
+            changeset.id
+        );
+    }
+    Ok(candidate)
+}
+
+/// Every finding recorded between two intents, in either direction and any
+/// status, oldest first.
+fn pair_findings(conn: &Connection, first: &str, second: &str) -> Result<Vec<PairFinding>> {
+    let mut statement = conn.prepare(
+        "SELECT id, kind, severity, status FROM conflicts
+         WHERE (source_intent_id = ?1 AND target_intent_id = ?2)
+            OR (source_intent_id = ?2 AND target_intent_id = ?1)
+         ORDER BY detected_at, id",
+    )?;
+    let findings = statement
+        .query_map(params![first, second], |row| {
+            Ok(PairFinding {
+                conflict_id: row.get(0)?,
+                kind: row.get(1)?,
+                severity: row.get(2)?,
+                status: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(findings)
 }
 
 /// Synchronous drop guard for validation cancellation. Axum gives in-flight
@@ -7290,6 +7559,126 @@ fn from_json<T: DeserializeOwned>(value: String) -> rusqlite::Result<T> {
             rusqlite::types::Type::Text,
             Box::new(error),
         )
+    })
+}
+
+/// What one run of a verification command produced.
+struct CheckRun {
+    passed: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    duration_ms: u128,
+}
+
+/// Run a verification command the way every Foremerge-executed check runs:
+/// at `root`, in its own process group, keeping the last [`MAX_OUTPUT_BYTES`]
+/// of each output stream, and killed together with its descendants when the
+/// timeout, clamped to between 1 second and [`VALIDATION_TIMEOUT_MAX_SECONDS`], expires or the caller is
+/// cancelled. A command that cannot be started is a failed run, not an error.
+async fn run_check_command(argv: &[String], root: &Path, timeout_seconds: u64) -> Result<CheckRun> {
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        bail!("INVALID_INPUT: validation command must be a non-empty argv array");
+    }
+    let started = Instant::now();
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let timeout = Duration::from_secs(timeout_seconds.clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS));
+    let (passed, exit_code, stdout, stderr) = match command.spawn() {
+        Ok(mut child) => {
+            #[cfg(unix)]
+            let child_pid = child.id();
+            #[cfg(any(unix, windows))]
+            let mut process_guard = child.id().map(ValidationProcessGuard::new);
+            let child_stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("capture validation stdout"))?;
+            let child_stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("capture validation stderr"))?;
+            let execution = async {
+                let (stdout, stderr, status) = tokio::try_join!(
+                    read_bounded_tail(child_stdout),
+                    read_bounded_tail(child_stderr),
+                    child.wait()
+                )?;
+                Ok::<_, std::io::Error>((stdout, stderr, status))
+            };
+            match tokio::time::timeout(timeout, execution).await {
+                Ok(Ok((stdout, stderr, status))) => {
+                    #[cfg(any(unix, windows))]
+                    if let Some(guard) = process_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    (
+                        status.success(),
+                        status.code(),
+                        String::from_utf8_lossy(&stdout).into_owned(),
+                        String::from_utf8_lossy(&stderr).into_owned(),
+                    )
+                }
+                Ok(Err(error)) => (
+                    false,
+                    None,
+                    String::new(),
+                    format!("failed while running: {error}"),
+                ),
+                Err(_) => {
+                    #[cfg(unix)]
+                    if let Some(pid) = child_pid {
+                        let _ = Command::new("/bin/kill")
+                            .args(["-KILL", "--", &format!("-{pid}")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    #[cfg(windows)]
+                    if let Some(pid) = child.id() {
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    #[cfg(any(unix, windows))]
+                    if let Some(guard) = process_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    (
+                        false,
+                        None,
+                        String::new(),
+                        format!("timed out after {} seconds", timeout.as_secs()),
+                    )
+                }
+            }
+        }
+        Err(error) => (
+            false,
+            None,
+            String::new(),
+            format!("failed to run: {error}"),
+        ),
+    };
+    Ok(CheckRun {
+        passed,
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms: started.elapsed().as_millis(),
     })
 }
 
