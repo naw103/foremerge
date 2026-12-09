@@ -850,8 +850,11 @@ your shell on the new one and your clients on the old one.
 
 To upgrade:
 
-1. Upgrade with the method you installed with. If you have used both, remove
-   one copy. `foremerge doctor` lists every installation it finds in
+1. Upgrade with the method you installed with. `foremerge update` does this
+   for a binary from install.sh or a release archive on macOS and Linux, and
+   prints the command for any other install; `foremerge update --check` says
+   which without changing anything. If you have used both, remove one copy.
+   `foremerge doctor` lists every installation it finds in
    `installations` and warns about each one besides the running binary. The
    npm launcher on `PATH` (`foremerge.cmd` on Windows) is listed with
    `npm_launcher: true` and no warning,

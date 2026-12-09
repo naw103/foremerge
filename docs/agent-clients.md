@@ -270,6 +270,32 @@ Every one of these warnings also appears in the report's top-level `warnings`.
 They are warnings only: setup still writes absolute paths, and nothing stops
 the generated files being committed.
 
+## Restart clients after an upgrade
+
+A client starts `foremerge mcp` when a session begins and keeps that process
+for the whole session, so it goes on running the old binary after an upgrade
+until the session restarts. `foremerge update`, and `foremerge update --check`,
+read each client's Foremerge MCP entry in the repository they run in and say,
+for each client:
+
+- restart it, when its entry already launches the binary being upgraded. The
+  path stays the same, so the entry needs no change;
+- run `foremerge setup <client>` with the upgraded binary, then restart it,
+  when its entry pins a path that no longer exists, or one the upgrade moves
+  (npx unpacks each version into its own cache directory);
+- that it launches another installation, which this update does not change,
+  and that `foremerge setup <client> --force` run with the upgraded binary
+  moves it.
+
+The entries are read, never run. The JSON report carries the same answer per
+client in `clients`, with `launches`, `launches_this_binary` and
+`setup_needed`. Codex keeps its registration in user-level configuration, so
+its answer holds for every repository. Claude Code and Cursor entries belong to
+one repository, so run `foremerge setup all` and then
+`foremerge doctor --client all` in each repository you coordinate. Setup also
+installs the new release's skill, which `doctor --client` reports as not
+current until it runs.
+
 ## Configure verification policy
 
 MCP does not accept an arbitrary command from an agent. A trusted maintainer

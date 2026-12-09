@@ -53,6 +53,10 @@ pub struct DoctorReport {
     /// that has been linked with `foremerge cloud login`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<crate::cloud::CloudDoctorDiagnostic>,
+    /// Whether a newer release exists. Present only when the doctor run was
+    /// asked to check, because checking is a network request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<crate::update::VersionCheck>,
 }
 
 /// A typed failure inside a doctor report.
