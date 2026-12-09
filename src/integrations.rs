@@ -11,6 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod client_formats;
+
 /// Client probes and Codex registration commands run external CLIs that may
 /// hang (first-run prompts, wrapper scripts waiting on stdin). Mirror the
 /// validation runner's bounded posture: closed stdin, capped capture, its own
@@ -290,6 +292,10 @@ pub enum Client {
     Codex,
     Claude,
     Cursor,
+    Gemini,
+    Copilot,
+    OpenCode,
+    Goose,
 }
 
 impl Client {
@@ -298,11 +304,22 @@ impl Client {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Cursor => "cursor",
+            Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+            Self::Goose => "goose",
         }
     }
 
+    /// Each client's own documented project skill directory. Copilot CLI reads
+    /// `.github/skills`; Goose recommends the portable `.agents/skills`.
     fn skill_path(self, root: &Path) -> PathBuf {
-        root.join(format!(".{}/skills/foremerge/SKILL.md", self.name()))
+        let directory = match self {
+            Self::Copilot => ".github",
+            Self::Goose => ".agents",
+            _ => return root.join(format!(".{}/skills/foremerge/SKILL.md", self.name())),
+        };
+        root.join(directory).join("skills/foremerge/SKILL.md")
     }
 
     /// Where this client reads skills that apply to every repository.
@@ -320,11 +337,16 @@ impl Client {
             Self::Claude | Self::Codex => {
                 Some(home.join(format!(".{}/skills/foremerge/SKILL.md", self.name())))
             }
-            Self::Cursor => None,
+            // The others read user-level skills too, but setup has no tested
+            // path for them, so they keep the repository copy.
+            Self::Cursor | Self::Gemini | Self::Copilot | Self::OpenCode | Self::Goose => None,
         }
     }
 
     fn mcp_path(self, root: &Path) -> Option<PathBuf> {
+        if client_formats::handles(self) {
+            return client_formats::config_path(self, root);
+        }
         self.mcp_relative_path().map(|relative| root.join(relative))
     }
 
@@ -335,6 +357,8 @@ impl Client {
             Self::Codex => None,
             Self::Claude => Some(".mcp.json"),
             Self::Cursor => Some(".cursor/mcp.json"),
+            // Their files, names and precedence are in `client_formats`.
+            Self::Gemini | Self::Copilot | Self::OpenCode | Self::Goose => None,
         }
     }
 
@@ -343,6 +367,10 @@ impl Client {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Cursor => "cursor-agent",
+            Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+            Self::Goose => "goose",
         }
     }
 }
@@ -396,7 +424,9 @@ pub struct ClientDiagnostic {
     /// The binary the client's MCP entry launches, when it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_command: Option<String>,
-    /// Set when that binary is not this one and reports another version.
+    /// Set when that binary is not this one and reports another version, or
+    /// when the client may not launch the entry setup wrote (another file it
+    /// reads first defines `foremerge` too).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// Problems with the project MCP file itself: a `--cwd` naming another
@@ -1265,6 +1295,9 @@ fn configure_client_mcp(
                 })
             }
         }
+        Client::Gemini | Client::Copilot | Client::OpenCode | Client::Goose => {
+            client_formats::configure(root, client, foremerge_exe, force, configure_mcp)
+        }
     }
 }
 
@@ -1289,7 +1322,16 @@ fn diagnose_client(
     // repositories. Project JSON entries only need the generic --force step.
     let mut mcp_command: Option<String> = None;
     let mut mcp_config_warnings = Vec::new();
+    let mut format_warning: Option<String> = None;
     let (mcp_configured, mcp_probe_error, mcp_entry_stale) = match mcp_path.as_deref() {
+        // Clients whose configuration Foremerge reads in the client's own
+        // format, including Goose's user-level file, which has no project path.
+        _ if client_formats::handles(client) => {
+            let probe = client_formats::probe(root, client);
+            mcp_command = probe.command;
+            format_warning = probe.warning;
+            (probe.configured, probe.problem, probe.stale)
+        }
         Some(path) => {
             if let Some(entry) = mcp_json_entry(path) {
                 mcp_command = entry
@@ -1322,6 +1364,10 @@ fn diagnose_client(
     let warning = mcp_command
         .as_deref()
         .and_then(|command| launched_binary_warning(client, command, current_exe, installations));
+    let warning = match (warning, format_warning) {
+        (Some(launched), Some(format)) => Some(format!("{launched} {format}")),
+        (launched, format) => launched.or(format),
+    };
     // Setup refuses to replace managed content that differs from this release,
     // so offering a plain `setup` here would name a command that cannot
     // succeed. Report what actually blocks it and ask for --force instead.
@@ -1333,6 +1379,7 @@ fn diagnose_client(
         blocked.push(match client {
             Client::Codex => "Codex MCP registration",
             Client::Claude | Client::Cursor => "mcpServers.foremerge entry",
+            other => client_formats::entry_label(other),
         });
     }
     let client_available = command_available(client.executable())
@@ -1341,9 +1388,13 @@ fn diagnose_client(
     let next_step = if !client_available {
         Some(format!("Install the {} client.", client.name()))
     } else if let Some(error) = mcp_probe_error {
-        Some(format!(
-            "Could not probe the codex CLI ({error}); check that `codex` works, then run `foremerge doctor --client codex` again."
-        ))
+        Some(match client {
+            Client::Codex => format!(
+                "Could not probe the codex CLI ({error}); check that `codex` works, then run `foremerge doctor --client codex` again."
+            ),
+            // The other clients' probes word their own next step.
+            _ => error,
+        })
     } else if !blocked.is_empty() {
         Some(force_setup_step(client, &blocked))
     } else if !skill_current || !mcp_configured {
@@ -1912,6 +1963,12 @@ fn write_managed(path: &Path, content: &[u8], force: bool) -> Result<FileInstall
     }
     let parent = path.parent().context("integration file parent")?;
     fs::create_dir_all(parent)?;
+    // A replaced file keeps its mode. The rename would otherwise give a
+    // private configuration file, such as a user's Goose config, the umask
+    // default.
+    let existing_permissions = fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
     let temp_path = parent.join(format!(".foremerge-{}.tmp", Uuid::new_v4().simple()));
     let write_result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
@@ -1920,6 +1977,9 @@ fn write_managed(path: &Path, content: &[u8], force: bool) -> Result<FileInstall
             .open(&temp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
+        if let Some(permissions) = existing_permissions {
+            fs::set_permissions(&temp_path, permissions)?;
+        }
         fs::rename(&temp_path, path)?;
         Ok(())
     })();

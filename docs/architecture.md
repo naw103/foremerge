@@ -45,7 +45,7 @@ src/
   git.rs       repository discovery, snapshots, and command execution
   exclusions.rs operator-owned validation exclusion policy
   checks.rs    private named-verification registry
-  integrations.rs safe Codex, Claude Code, and Cursor installation/diagnostics
+  integrations.rs safe agent client installation/diagnostics, seven clients
   api.rs       Axum JSON API
   mcp.rs       MCP stdio JSON-RPC adapter
 ```
