@@ -1017,108 +1017,25 @@ async fn execute(cli: Cli) -> Result<Completion> {
             }
         }
         Commands::Mcp => {
-            // Clients register one portable MCP entry and spawn it in the
-            // directory the operator is working in, so the repository is
-            // resolved here the way git resolves one: from where the process
-            // runs. Outside a repository that resolution has no answer, and
-            // opening a store would create a stray one beside the spawn
-            // directory rather than coordinate anything. So serve the reason
-            // without a store instead: registry and directory checkers spawn
-            // servers outside any repository to read the handshake, and so
-            // do clients launched from a home directory. Plugin hosts may
-            // start MCP automatically, so the default repository store must
-            // also exist already: starting a client is not permission to opt
-            // a repository into coordination.
-            if cli.database.is_none() {
-                if let Err(error) = git::discover(&cwd) {
-                    // Only a directory with no repository marker anywhere
-                    // above it is outside a repository. Git missing, or Git
-                    // refusing a repository that is there, has a different
-                    // cause and a different fix, so it keeps Git's own error.
-                    let (code, reason) = if !git::available() {
-                        (
-                            mcp::GIT_UNAVAILABLE,
-                            format!(
-                                "{}: could not run git to resolve the repository at {}; Foremerge needs Git on the PATH of the client that starts it: {error:#}",
-                                mcp::GIT_UNAVAILABLE,
-                                cwd.display()
-                            ),
-                        )
-                    } else if !git::repository_marker_exists(&cwd) {
-                        (
-                            mcp::NOT_A_REPOSITORY,
-                            format!(
-                                "{}: no Git repository at {}; the MCP server resolves its repository from the directory the client spawns it in, so start the client inside a repository or register it with an explicit --cwd",
-                                mcp::NOT_A_REPOSITORY,
-                                cwd.display()
-                            ),
-                        )
-                    } else {
-                        (
-                            mcp::REPOSITORY_UNREADABLE,
-                            format!(
-                                "{}: Git could not open the repository at {}: {error:#}",
-                                mcp::REPOSITORY_UNREADABLE,
-                                cwd.display()
-                            ),
-                        )
-                    };
-                    eprintln!("error: {reason}");
-                    return mcp::run_stdio_unavailable(mcp::StoreUnavailable::without_repository(
-                        code, reason,
-                    ))
-                    .await
-                    .map(|()| completion);
-                }
-                // Serve the reason rather than exiting, for the same reason
-                // an unopenable ledger does: a server that dies before the
-                // handshake reaches the operator as nothing but a closed
-                // connection, and the agent it was meant to coordinate never
-                // hears about it. Every outcome here is a reason to report,
-                // not a reason to die, and none of them creates a store.
-                if let Err(error) = std::fs::symlink_metadata(&database) {
-                    let (code, reason) = if error.kind() == io::ErrorKind::NotFound {
-                        (
-                            "NOT_INITIALIZED",
-                            format!(
-                                "NOT_INITIALIZED: Foremerge is not initialized in {}; run `foremerge init` before starting its MCP server",
-                                cwd.display()
-                            ),
-                        )
-                    } else {
-                        // A ledger that exists but cannot even be inspected,
-                        // typically a permission denial on it or its
-                        // directory. `init` cannot fix that, so it must not be
-                        // reported as an uninitialized repository.
-                        (
-                            "ERROR",
-                            format!("inspect Foremerge database {}: {error}", database.display()),
-                        )
-                    };
-                    eprintln!("error: {reason}");
-                    return mcp::run_stdio_unavailable(mcp::StoreUnavailable::new(
-                        code, reason, &database,
-                    ))
-                    .await
-                    .map(|()| completion);
-                }
-            }
-            match open_service(&database, &cwd) {
+            match open_mcp_service(&cwd, cli.database.as_deref()) {
                 Ok(service) => mcp::run_stdio(service).await?,
                 // Exiting here is reported by clients only as a closed
                 // connection, and their agents carry on uncoordinated without
                 // saying so. Stay up and serve the reason instead. The error
                 // still goes to stderr, which clients keep as the server log.
-                Err(error) => {
-                    eprintln!("error: {error:#}");
+                // The server tries again while it serves, with the same
+                // function, so a lock that clears or an operator's fix takes
+                // effect without the client relaunching it.
+                Err(unavailable) => {
+                    eprintln!("error: {}", unavailable.message());
                     eprintln!(
-                        "foremerge mcp: serving without the coordination store; initialize reports this error and every tool call returns it"
+                        "foremerge mcp: serving without the coordination store; initialize reports this error, and tool calls return it while retrying the store at most once a second"
                     );
-                    mcp::run_stdio_unavailable(mcp::StoreUnavailable::new(
-                        error_code(&error),
-                        format!("{error:#}"),
-                        &database,
-                    ))
+                    let database_override = cli.database.clone();
+                    let reopen_cwd = cwd.clone();
+                    mcp::run_stdio_recovering(unavailable, move || {
+                        open_mcp_service(&reopen_cwd, database_override.as_deref())
+                    })
                     .await?;
                 }
             }
@@ -1251,6 +1168,99 @@ fn open_service(database: &Path, cwd: &Path) -> Result<Foremerge> {
     let service = Foremerge::new(Store::open(database)?);
     service.bind_repository_cwd(cwd)?;
     Ok(service)
+}
+
+/// Resolve and open the store `foremerge mcp` serves, or say why it cannot.
+///
+/// The server runs this at startup and, while the store stays unavailable,
+/// again before requests that need it, so it resolves everything afresh each
+/// time: the repository, and from it the ledger's path. It has to be safe to
+/// repeat. It never creates the default repository store, and `Store::open`
+/// never migrates: a ledger at an older schema is refused with
+/// `MIGRATION_REQUIRED` and left as it was.
+fn open_mcp_service(
+    cwd: &Path,
+    database_override: Option<&Path>,
+) -> std::result::Result<Foremerge, mcp::StoreUnavailable> {
+    let database = git::resolve_database_path(cwd, database_override);
+    // Clients register one portable MCP entry and spawn it in the directory
+    // the operator is working in, so the repository is resolved here the way
+    // git resolves one: from where the process runs. Outside a repository that
+    // resolution has no answer, and opening a store would create a stray one
+    // beside the spawn directory rather than coordinate anything. So serve the
+    // reason without a store instead: registry and directory checkers spawn
+    // servers outside any repository to read the handshake, and so do clients
+    // launched from a home directory. Plugin hosts may start MCP
+    // automatically, so the default repository store must also exist already:
+    // starting a client is not permission to opt a repository into
+    // coordination, and neither is a retry.
+    if database_override.is_none() {
+        if let Err(error) = git::discover(cwd) {
+            // Only a directory with no repository marker anywhere above it is
+            // outside a repository. Git missing, or Git refusing a repository
+            // that is there, has a different cause and a different fix, so it
+            // keeps Git's own error.
+            let (code, reason) = if !git::available() {
+                (
+                    mcp::GIT_UNAVAILABLE,
+                    format!(
+                        "{}: could not run git to resolve the repository at {}; Foremerge needs Git on the PATH of the client that starts it: {error:#}",
+                        mcp::GIT_UNAVAILABLE,
+                        cwd.display()
+                    ),
+                )
+            } else if !git::repository_marker_exists(cwd) {
+                (
+                    mcp::NOT_A_REPOSITORY,
+                    format!(
+                        "{}: no Git repository at {}; the MCP server resolves its repository from the directory the client spawns it in, so start the client inside a repository or register it with an explicit --cwd",
+                        mcp::NOT_A_REPOSITORY,
+                        cwd.display()
+                    ),
+                )
+            } else {
+                (
+                    mcp::REPOSITORY_UNREADABLE,
+                    format!(
+                        "{}: Git could not open the repository at {}: {error:#}",
+                        mcp::REPOSITORY_UNREADABLE,
+                        cwd.display()
+                    ),
+                )
+            };
+            return Err(mcp::StoreUnavailable::without_repository(code, reason));
+        }
+        // Serve the reason rather than exiting, for the same reason an
+        // unopenable ledger does: a server that dies before the handshake
+        // reaches the operator as nothing but a closed connection, and the
+        // agent it was meant to coordinate never hears about it. Every outcome
+        // here is a reason to report, not a reason to die, and none of them
+        // creates a store.
+        if let Err(error) = std::fs::symlink_metadata(&database) {
+            let (code, reason) = if error.kind() == io::ErrorKind::NotFound {
+                (
+                    "NOT_INITIALIZED",
+                    format!(
+                        "NOT_INITIALIZED: Foremerge is not initialized in {}; run `foremerge init` there to coordinate its agents",
+                        cwd.display()
+                    ),
+                )
+            } else {
+                // A ledger that exists but cannot even be inspected, typically
+                // a permission denial on it or its directory. `init` cannot fix
+                // that, so it must not be reported as an uninitialized
+                // repository.
+                (
+                    "ERROR",
+                    format!("inspect Foremerge database {}: {error}", database.display()),
+                )
+            };
+            return Err(mcp::StoreUnavailable::new(code, reason, &database));
+        }
+    }
+    open_service(&database, cwd).map_err(|error| {
+        mcp::StoreUnavailable::new(error_code(&error), format!("{error:#}"), &database)
+    })
 }
 
 async fn execute_service(

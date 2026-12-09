@@ -120,6 +120,10 @@ changes when they are called out here with a migration note.
   It is advisory: it changes no status, and a `waiting` assessment still never
   expires. `Foremerge::record_assessment` now returns an `AssessmentOutcome`,
   which dereferences to the `Assessment` and serializes as the same fields.
+- For library users, `foremerge::mcp::run_stdio_recovering` serves MCP without
+  a store while retrying it through a function the caller supplies, and
+  `StoreUnavailable` has `code()` and `message()`. `run_stdio_unavailable` is
+  unchanged: it never retries.
 
 ### Changed
 
@@ -243,6 +247,29 @@ changes when they are called out here with a migration note.
   They still meet through an exact match, and a key of another kind can still
   meet them by its tokens, so a migration named after a column still meets
   that column.
+- `foremerge mcp` started without a usable coordination store now recovers
+  without a restart. Since 0.4.1 such a server has stayed up and answered every
+  tool call with `Foremerge unavailable:` and the reason, but it captured that
+  reason once at startup, so a cause that cleared never cleared for the
+  session. Another process holding the ledger's write lock past the ten second
+  busy timeout at startup left the whole session degraded while
+  `foremerge doctor` called the ledger healthy, and `foremerge init` or
+  `foremerge ledger migrate --yes` took effect only once the client relaunched
+  the server. While unavailable, the server now tries the store again before a
+  tool call, `initialize` or `server/discover`, in either MCP revision, at most
+  once a second, and the first success serves that request and every later one
+  as a server that started ready would. A failed attempt is answered with its
+  own code and message, not the startup ones. A retry runs the same steps as
+  startup, so it never creates the default repository store before
+  `foremerge init` and never migrates a ledger. An attempt queued behind
+  another process's lock keeps running in the background, but a call waits for
+  it at most two seconds and then answers `ERROR`, saying the attempt is still
+  waiting; later calls answer at once, and only one attempt runs at a time. The
+  `initialize` instructions and the remedies now say the server recovers on
+  the next tool call, except where the fix changes how the client launches it:
+  another binary, `--cwd` or `PATH`. A server that has opened its ledger still
+  stops with `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA` when the ledger changes
+  under it, and never opens another one.
 
 ### Fixed
 
