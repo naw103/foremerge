@@ -784,6 +784,182 @@ pub struct ChangeSet {
     /// later publishes; absent on stored records and other reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_conflicts: Option<OpenConflicts>,
+    /// What this ChangeSet changed compared with the `file:` scopes its
+    /// intent declared. Advisory: it never refuses a publish and never gates
+    /// acceptance. Populated on `publish_changeset` responses; the stored
+    /// copy is `provenance.scope_check`, which every later read returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_check: Option<ScopeCheck>,
+}
+
+/// The advisory comparison, made at `publish_changeset`, of the paths a
+/// ChangeSet changed with the scopes its intent declared.
+///
+/// Only `file:` scopes are compared. A symbol, an API route or any other kind
+/// cannot be mapped to changed files without a language adapter, so each one
+/// is listed in `not_checked` instead of being guessed at. The diff-derived
+/// symbol hints are deliberately not used: a declaration regex is the wrong
+/// tool for deciding whether work stayed inside its scopes.
+///
+/// A `null` field means that part was not computed, and `not_checked` says
+/// why. An empty list means it was computed and found nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScopeCheck {
+    /// Always `true`: these are findings, never refusals.
+    pub advisory: bool,
+    /// The paths compared, as Git reports them: the candidate's committed
+    /// diff against the same base `provenance.git.diff_hash` measures, plus
+    /// whatever was still uncommitted in the worktree. Independent of any
+    /// caller-supplied `files`.
+    pub changed_files: Option<Vec<String>>,
+    /// `true` when the ChangeSet changed no files at all.
+    pub empty_changeset: Option<bool>,
+    /// Changed files that no declared `file:` scope covers. `null` when the
+    /// intent declared no `file:` scope, since every file would otherwise be
+    /// reported.
+    pub scope_drift: Option<Vec<String>>,
+    /// Declared `file:` scopes, as `file:KEY`, that no changed file falls
+    /// under.
+    pub scope_unmet: Option<Vec<String>>,
+    /// What was not compared, and why.
+    pub not_checked: Vec<ScopeNotChecked>,
+}
+
+/// One part of a [`ScopeCheck`] that was not computed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScopeNotChecked {
+    /// A check name (`changed_files`, `scope_drift`) or a declared scope as
+    /// `kind:key`.
+    pub subject: String,
+    pub reason: String,
+}
+
+impl ScopeCheck {
+    /// Compare `changed_files` with the `file:` scopes among `scopes`.
+    /// `changed_files` is `Err` with a reason when the changed paths could not
+    /// be derived, in which case nothing is compared.
+    pub fn compare(
+        scopes: &[ScopeClaim],
+        changed_files: std::result::Result<Vec<String>, String>,
+    ) -> Self {
+        let mut not_checked = Vec::new();
+        let mut declared: Vec<(&str, String)> = Vec::new();
+        for claim in scopes {
+            let scope = &claim.scope;
+            if scope.kind.eq_ignore_ascii_case("file") {
+                let normalized = normalize_file_path(&scope.key);
+                if !declared.iter().any(|(_, seen)| *seen == normalized) {
+                    declared.push((scope.key.as_str(), normalized));
+                }
+            } else {
+                not_checked.push(ScopeNotChecked {
+                    subject: format!("{}:{}", scope.kind, scope.key),
+                    reason: format!(
+                        "only file: scopes are compared with the changed files; a {} scope cannot be mapped to files without a language adapter",
+                        scope.kind
+                    ),
+                });
+            }
+        }
+        let changed = match changed_files {
+            Ok(mut changed) => {
+                changed.sort();
+                changed.dedup();
+                changed
+            }
+            Err(reason) => {
+                not_checked.insert(
+                    0,
+                    ScopeNotChecked {
+                        subject: "changed_files".to_string(),
+                        reason: format!("{reason}; nothing was compared"),
+                    },
+                );
+                return Self {
+                    advisory: true,
+                    changed_files: None,
+                    empty_changeset: None,
+                    scope_drift: None,
+                    scope_unmet: None,
+                    not_checked,
+                };
+            }
+        };
+        let (scope_drift, scope_unmet) = if declared.is_empty() {
+            not_checked.insert(
+                0,
+                ScopeNotChecked {
+                    subject: "scope_drift".to_string(),
+                    reason: "the intent declares no file: scope, so the changed files were not compared with anything and neither scope_drift nor scope_unmet was computed".to_string(),
+                },
+            );
+            (None, None)
+        } else {
+            let normalized_changed: Vec<String> = changed
+                .iter()
+                .map(|path| normalize_file_path(path))
+                .collect();
+            let drift = changed
+                .iter()
+                .zip(&normalized_changed)
+                .filter(|(_, path)| !declared.iter().any(|(_, key)| file_scope_covers(key, path)))
+                .map(|(path, _)| path.clone())
+                .collect();
+            let unmet = declared
+                .iter()
+                .filter(|(_, key)| {
+                    !normalized_changed
+                        .iter()
+                        .any(|path| file_scope_covers(key, path))
+                })
+                .map(|(key, _)| format!("file:{key}"))
+                .collect();
+            (Some(drift), Some(unmet))
+        };
+        Self {
+            advisory: true,
+            empty_changeset: Some(changed.is_empty()),
+            changed_files: Some(changed),
+            scope_drift,
+            scope_unmet,
+            not_checked,
+        }
+    }
+}
+
+/// A file path or `file:` scope key in the form the scope check compares.
+/// Lowercased, because file scopes compare case-insensitively everywhere (see
+/// [`Scope::canonical`]); `\` read as `/`; leading `./` and `/` and trailing
+/// `/` removed. The repository root (`.` or `/`) becomes the empty string.
+pub fn normalize_file_path(path: &str) -> String {
+    let mut path = path.trim().replace('\\', "/").to_lowercase();
+    loop {
+        if let Some(rest) = path.strip_prefix("./") {
+            path = rest.to_string();
+        } else if let Some(rest) = path.strip_prefix('/') {
+            path = rest.to_string();
+        } else {
+            break;
+        }
+    }
+    let path = path.trim_end_matches('/');
+    if path == "." {
+        String::new()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Whether a normalized `file:` scope key covers a normalized path: it is the
+/// path itself or a directory above it, on a path-segment boundary, so `src`
+/// covers `src/a.rs` and `src/a` does not cover `src/ab.rs`. The repository
+/// root covers everything.
+pub fn file_scope_covers(key: &str, path: &str) -> bool {
+    key.is_empty()
+        || path == key
+        || path
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// How a recorded integration commit was shown to contain an accepted
@@ -1248,5 +1424,122 @@ mod scope_tests {
             let stripped = once.strip_prefix("symbol:").unwrap();
             assert_eq!(Scope::new("symbol", stripped).canonical(), once);
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_check_tests {
+    use super::*;
+
+    fn claims(scopes: &[(&str, &str)]) -> Vec<ScopeClaim> {
+        scopes
+            .iter()
+            .map(|(kind, key)| ScopeClaim::new(Scope::new(*kind, *key), Operation::Modify))
+            .collect()
+    }
+
+    fn files(paths: &[&str]) -> std::result::Result<Vec<String>, String> {
+        Ok(paths.iter().map(|path| path.to_string()).collect())
+    }
+
+    #[test]
+    fn a_directory_scope_covers_only_on_a_segment_boundary() {
+        assert!(file_scope_covers("src", "src/a.rs"));
+        assert!(file_scope_covers("src/a", "src/a/b.rs"));
+        assert!(file_scope_covers("src/a.rs", "src/a.rs"));
+        assert!(!file_scope_covers("src/a", "src/ab.rs"));
+        assert!(!file_scope_covers("src/a.rs", "src"));
+        assert!(file_scope_covers("", "anything/at/all.rs"));
+    }
+
+    #[test]
+    fn paths_normalize_like_file_scopes() {
+        assert_eq!(normalize_file_path("src/"), "src");
+        assert_eq!(normalize_file_path("./Src\\Lib.rs"), "src/lib.rs");
+        assert_eq!(normalize_file_path("/docs/"), "docs");
+        assert_eq!(normalize_file_path("."), "");
+        assert_eq!(normalize_file_path("./"), "");
+        // The same case folding Scope::canonical applies to file keys.
+        assert_eq!(
+            Scope::new("file", "Src/Lib.rs").canonical(),
+            format!("file:{}", normalize_file_path("Src/Lib.rs"))
+        );
+    }
+
+    #[test]
+    fn drift_and_unmet_are_computed_from_file_scopes() {
+        let check = ScopeCheck::compare(
+            &claims(&[("file", "src/"), ("file", "docs/guide.md")]),
+            files(&["src/lib.rs", "README.md"]),
+        );
+        assert!(check.advisory);
+        assert_eq!(check.empty_changeset, Some(false));
+        assert_eq!(check.scope_drift, Some(vec!["README.md".to_string()]));
+        assert_eq!(
+            check.scope_unmet,
+            Some(vec!["file:docs/guide.md".to_string()])
+        );
+        assert!(check.not_checked.is_empty());
+    }
+
+    #[test]
+    fn a_case_or_separator_difference_is_not_drift() {
+        let check = ScopeCheck::compare(
+            &claims(&[("file", "./Src\\Lib.rs")]),
+            files(&["src/lib.rs"]),
+        );
+        assert_eq!(check.scope_drift, Some(Vec::new()));
+        assert_eq!(check.scope_unmet, Some(Vec::new()));
+    }
+
+    #[test]
+    fn without_file_scopes_drift_is_not_checked_rather_than_everything() {
+        let check = ScopeCheck::compare(
+            &claims(&[("symbol", "Billing::charge"), ("api", "POST /charges")]),
+            files(&["src/billing.rs"]),
+        );
+        assert_eq!(check.scope_drift, None);
+        assert_eq!(check.scope_unmet, None);
+        assert_eq!(check.empty_changeset, Some(false));
+        let subjects: Vec<&str> = check
+            .not_checked
+            .iter()
+            .map(|entry| entry.subject.as_str())
+            .collect();
+        assert_eq!(
+            subjects,
+            ["scope_drift", "symbol:Billing::charge", "api:POST /charges"]
+        );
+    }
+
+    #[test]
+    fn an_empty_changeset_meets_no_file_scope() {
+        let check = ScopeCheck::compare(&claims(&[("file", "src/lib.rs")]), files(&[]));
+        assert_eq!(check.empty_changeset, Some(true));
+        assert_eq!(check.scope_drift, Some(Vec::new()));
+        assert_eq!(check.scope_unmet, Some(vec!["file:src/lib.rs".to_string()]));
+    }
+
+    #[test]
+    fn unknown_changed_files_compare_nothing() {
+        let check = ScopeCheck::compare(
+            &claims(&[("file", "src/lib.rs"), ("symbol", "Thing")]),
+            Err("the base is unknown".to_string()),
+        );
+        assert_eq!(check.changed_files, None);
+        assert_eq!(check.empty_changeset, None);
+        assert_eq!(check.scope_drift, None);
+        assert_eq!(check.scope_unmet, None);
+        assert_eq!(check.not_checked[0].subject, "changed_files");
+        assert_eq!(check.not_checked[1].subject, "symbol:Thing");
+    }
+
+    #[test]
+    fn duplicate_file_scopes_are_reported_once() {
+        let check = ScopeCheck::compare(
+            &claims(&[("file", "docs/"), ("file", "Docs")]),
+            files(&["src/lib.rs"]),
+        );
+        assert_eq!(check.scope_unmet, Some(vec!["file:docs/".to_string()]));
     }
 }

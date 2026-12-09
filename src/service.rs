@@ -1363,6 +1363,16 @@ impl Foremerge {
                 }
             },
         };
+        let scope_check = ScopeCheck::compare(
+            &intent.scopes,
+            scope_check_changed_files(
+                &worktree,
+                candidate.as_deref(),
+                base_ref.as_deref(),
+                base_resolution,
+                &snapshot.changed_files,
+            ),
+        );
         let now = Utc::now().to_rfc3339();
         let provenance = json!({
             "agent": {
@@ -1398,6 +1408,7 @@ impl Foremerge {
                 "symbol_inference": symbol_inference,
             },
             "declared": request.provenance,
+            "scope_check": scope_check,
             "captured_at": now,
         });
         let changeset = ChangeSet {
@@ -1425,6 +1436,7 @@ impl Foremerge {
             created_at: now.clone(),
             updated_at: now.clone(),
             open_conflicts: None,
+            scope_check: None,
         };
         Ok(PreparedChangeSet {
             agent,
@@ -1642,6 +1654,13 @@ impl Foremerge {
         // covering conflicts other agents created since this intent published.
         changeset.open_conflicts = Some(open_conflicts_for_intent(&tx, &intent.id)?);
         tx.commit()?;
+        // Surface the scope check at the top of the response too. The stored
+        // record and the event already carry it as provenance.scope_check.
+        changeset.scope_check = changeset
+            .provenance
+            .get("scope_check")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok());
         Ok(changeset)
     }
 
@@ -4562,11 +4581,48 @@ fn changeset_by_id(conn: &Connection, id: &str) -> Result<ChangeSet> {
                 created_at: row.get(21)?,
                 updated_at: row.get(22)?,
                 open_conflicts: None,
+                scope_check: None,
             })
         },
     )
     .optional()?
     .ok_or_else(|| anyhow::anyhow!("NOT_FOUND: changeset {id}"))
+}
+
+/// The paths a ChangeSet changed, for its advisory [`ScopeCheck`]: the
+/// candidate's committed diff against the base `diff_hash` measures, plus the
+/// worktree's uncommitted changes, which the fingerprint also covers.
+///
+/// `snapshot.changed_files` alone is not enough. It holds only uncommitted
+/// changes, so a ChangeSet published from a clean worktree, as acceptance
+/// requires, would look empty. An `Err` carries the reason the committed part
+/// is unknown; it never fails the publish.
+fn scope_check_changed_files(
+    worktree: &Path,
+    candidate: Option<&str>,
+    base_ref: Option<&str>,
+    base_resolution: &str,
+    uncommitted: &[String],
+) -> std::result::Result<Vec<String>, String> {
+    let committed = match (candidate, base_resolution, base_ref) {
+        // No commits yet: everything is in the worktree.
+        (None, _, _) => Ok(Vec::new()),
+        (Some(commit), "root_commit", _) => git::empty_tree_id(worktree)
+            .and_then(|empty_tree| git::changed_paths(worktree, &empty_tree, commit))
+            .map_err(|error| format!("the root commit's changed paths could not be listed: {error:#}")),
+        (Some(commit), _, Some(base)) => git::changed_paths(worktree, base, commit)
+            .map_err(|error| format!("the paths changed between {base} and {commit} could not be listed: {error:#}")),
+        (Some(_), "shallow_boundary", None) => Err(
+            "the candidate's parent lies outside this shallow clone, so its committed changes are unknown; pass base_ref with a fetched base to have them compared"
+                .to_string(),
+        ),
+        (Some(_), resolution, None) => Err(format!(
+            "the candidate has no diff base (base_resolution {resolution}), so its committed changes are unknown"
+        )),
+    }?;
+    let mut paths: BTreeSet<String> = committed.into_iter().collect();
+    paths.extend(uncommitted.iter().cloned());
+    Ok(paths.into_iter().collect())
 }
 
 fn conflict_party_agents(conn: &Connection, conflict: &Conflict) -> Result<Vec<String>> {

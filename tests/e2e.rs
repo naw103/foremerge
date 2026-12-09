@@ -796,6 +796,231 @@ fn failed_validation_cannot_accept_or_change_the_git_target() {
     assert_eq!(stored, ("PROVISIONAL".to_string(), false));
 }
 
+/// Register an agent and take one intent declaring `scopes` (each
+/// `KIND:KEY=OPERATION`) to IN_PROGRESS.
+fn start_scoped_work(cwd: &Path, name: &str, scopes: &[&str]) -> (String, String) {
+    let agent_id = register_test_agent(cwd, name);
+    let mut args = vec![
+        "intent",
+        "publish",
+        "--agent",
+        agent_id.as_str(),
+        "--task",
+        name,
+        "--summary",
+        "Exercise the advisory scope check",
+    ];
+    for scope in scopes {
+        args.extend(["--scope", scope]);
+    }
+    let published = cli_success(cwd, None, args);
+    let intent_id = published["data"]["intent"]["id"]
+        .as_str()
+        .expect("published intent id")
+        .to_string();
+    let first = scopes[0].split('=').next().expect("scope key");
+    claim_test_scope(cwd, &agent_id, &intent_id, first);
+    start_test_work(cwd, &agent_id, &intent_id);
+    (agent_id, intent_id)
+}
+
+/// Publish a ChangeSet without naming files or symbols, so every path the
+/// scope check reports comes from Git.
+fn publish_unlisted_changeset(cwd: &Path, agent_id: &str, intent_id: &str) -> Value {
+    cli_success(
+        cwd,
+        None,
+        [
+            "changeset",
+            "publish",
+            "--agent",
+            agent_id,
+            "--intent",
+            intent_id,
+            "--summary",
+            "Scope check candidate",
+        ],
+    )["data"]
+        .clone()
+}
+
+fn validate_with(cwd: &Path, changeset_id: &str, command: &str) -> Value {
+    cli_success(
+        cwd,
+        None,
+        ["changeset", "validate", changeset_id, "--", command],
+    )["data"]
+        .clone()
+}
+
+/// I-001 and I-079: committed work that strays outside its declared file
+/// scopes, and leaves one unmet, is reported at publish. The findings are
+/// advisory both ways: they do not let a failed validation through, and they
+/// do not stop a passing one from being accepted.
+#[test]
+fn publish_reports_scope_drift_and_unmet_scopes_without_changing_acceptance() {
+    let repo = create_repo();
+    let (agent_id, intent_id) = start_scoped_work(
+        &repo.root,
+        "drifting-agent",
+        &["file:src/=modify", "file:docs/guide.md=modify"],
+    );
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    fs::create_dir_all(repo.root.join("src-gen")).unwrap();
+    fs::write(repo.root.join("src/lib.rs"), "pub fn declared() {}\n").unwrap();
+    // A sibling whose name only starts like the declared directory.
+    fs::write(repo.root.join("src-gen/out.rs"), "// generated\n").unwrap();
+    fs::write(repo.root.join("README.md"), "# fixture, edited\n").unwrap();
+    git(&repo.root, ["add", "-A"]);
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-m", "work with an undeclared edit"],
+    );
+
+    // Published from a clean worktree, as acceptance requires: the paths come
+    // from the candidate's commit, not from uncommitted changes.
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let check = &changeset["scope_check"];
+    assert_eq!(check["advisory"], true, "{changeset}");
+    assert_eq!(
+        check["changed_files"],
+        json!(["README.md", "src-gen/out.rs", "src/lib.rs"])
+    );
+    assert_eq!(check["empty_changeset"], false);
+    assert_eq!(check["scope_drift"], json!(["README.md", "src-gen/out.rs"]));
+    assert_eq!(check["scope_unmet"], json!(["file:docs/guide.md"]));
+    assert_eq!(check["not_checked"], json!([]));
+    assert_eq!(changeset["status"], "PROVISIONAL");
+
+    // The stored copy is readable later; the top-level field is response-only.
+    let changeset_id = changeset["id"].as_str().unwrap().to_string();
+    let shown = cli_success(&repo.root, None, ["changeset", "show", &changeset_id]);
+    assert_eq!(shown["data"]["provenance"]["scope_check"], *check);
+    assert!(shown["data"].get("scope_check").is_none(), "{shown}");
+
+    // Rejected path: drift does not excuse a failed validation.
+    let failed = validate_with(&repo.root, &changeset_id, "false");
+    assert_eq!(failed["passed"], false);
+    let rejected = cli_failure(&repo.root, None, ["changeset", "accept", &changeset_id]);
+    assert!(
+        matches!(
+            rejected["error"]["code"].as_str(),
+            Some("INVALID_TRANSITION") | Some("CHECK_FAILED")
+        ),
+        "unexpected acceptance error: {rejected}"
+    );
+    let shown = cli_success(&repo.root, None, ["changeset", "show", &changeset_id]);
+    assert_eq!(shown["data"]["status"], "PROVISIONAL");
+
+    // Allowed path: drift and an unmet scope do not block a passing one.
+    let passed = validate_with(&repo.root, &changeset_id, "true");
+    assert_eq!(passed["passed"], true);
+    let accepted = cli_success(&repo.root, None, ["changeset", "accept", &changeset_id]);
+    assert_eq!(accepted["data"]["status"], "ACCEPTED");
+    assert_eq!(accepted["data"]["acceptance_verification"], "VERIFIED");
+}
+
+/// Negative control: an independent intent whose changes, committed and
+/// uncommitted, all fall under its declared directory and file scopes gets
+/// no drift and no unmet scope, whatever the case or the trailing slash.
+#[test]
+fn changes_inside_declared_file_scopes_are_not_drift() {
+    let repo = create_repo();
+    let (agent_id, intent_id) = start_scoped_work(
+        &repo.root,
+        "contained-agent",
+        &["file:src/=modify", "file:Docs/Guide.md=modify"],
+    );
+    fs::create_dir_all(repo.root.join("src/nested")).unwrap();
+    fs::create_dir_all(repo.root.join("docs")).unwrap();
+    fs::write(repo.root.join("src/lib.rs"), "pub fn declared() {}\n").unwrap();
+    git(&repo.root, ["add", "-A"]);
+    git(&repo.root, ["commit", "--quiet", "-m", "committed part"]);
+    // Still uncommitted, one of them untracked.
+    fs::write(repo.root.join("src/nested/mod.rs"), "// nested\n").unwrap();
+    fs::write(repo.root.join("docs/guide.md"), "# Guide\n").unwrap();
+
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let check = &changeset["scope_check"];
+    assert_eq!(
+        check["changed_files"],
+        json!(["docs/guide.md", "src/lib.rs", "src/nested/mod.rs"]),
+        "{changeset}"
+    );
+    assert_eq!(check["scope_drift"], json!([]));
+    assert_eq!(check["scope_unmet"], json!([]));
+    assert_eq!(check["empty_changeset"], false);
+    assert_eq!(check["not_checked"], json!([]));
+}
+
+/// Without a `file:` scope there is nothing to compare files with: drift is
+/// reported as not checked, never as every file, and each non-file scope says
+/// why it was not compared.
+#[test]
+fn an_intent_without_file_scopes_reports_drift_as_not_checked() {
+    let repo = create_repo();
+    let (agent_id, intent_id) = start_scoped_work(
+        &repo.root,
+        "symbol-agent",
+        &["symbol:Billing::charge=modify"],
+    );
+    fs::write(repo.root.join("billing.rs"), "fn charge() {}\n").unwrap();
+
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let check = &changeset["scope_check"];
+    assert!(
+        check["changed_files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("billing.rs")),
+        "{changeset}"
+    );
+    assert_eq!(check["scope_drift"], Value::Null);
+    assert_eq!(check["scope_unmet"], Value::Null);
+    assert_eq!(check["empty_changeset"], false);
+    let subjects: Vec<&str> = check["not_checked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects, ["scope_drift", "symbol:Billing::charge"]);
+}
+
+/// I-079: a ChangeSet that changed nothing is flagged, every declared file
+/// scope is unmet, and acceptance still follows validation alone.
+#[test]
+fn an_empty_changeset_is_flagged_and_still_follows_validation() {
+    let repo = create_repo();
+    let (agent_id, intent_id) =
+        start_scoped_work(&repo.root, "idle-agent", &["file:src/lib.rs=modify"]);
+    git(
+        &repo.root,
+        [
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "nothing changed",
+        ],
+    );
+
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let check = &changeset["scope_check"];
+    assert_eq!(check["empty_changeset"], true, "{changeset}");
+    assert_eq!(check["changed_files"], json!([]));
+    assert_eq!(check["scope_drift"], json!([]));
+    assert_eq!(check["scope_unmet"], json!(["file:src/lib.rs"]));
+
+    let changeset_id = changeset["id"].as_str().unwrap();
+    assert_eq!(
+        validate_with(&repo.root, changeset_id, "true")["passed"],
+        true
+    );
+    let accepted = cli_success(&repo.root, None, ["changeset", "accept", changeset_id]);
+    assert_eq!(accepted["data"]["status"], "ACCEPTED");
+}
+
 #[test]
 fn stale_validation_attempt_is_retained_and_exclusion_rules_enable_a_safe_revision() {
     let repo = create_repo();
@@ -1973,6 +2198,13 @@ async fn mcp_exposes_the_complete_work_lifecycle_with_named_verification() {
         }),
     )
     .await;
+    // The scope check reaches MCP clients: a symbol-only intent on a root
+    // commit compares the root commit's files and reports drift as not checked.
+    assert_eq!(
+        changeset["scope_check"]["changed_files"],
+        json!(["README.md"])
+    );
+    assert_eq!(changeset["scope_check"]["scope_drift"], Value::Null);
     let changeset_id = changeset["id"].as_str().unwrap();
     checks::set(
         &repo.root,

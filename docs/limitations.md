@@ -113,6 +113,39 @@ Prompts, command output, decisions, and intent summaries may contain secrets or
 proprietary source. The local state is not automatically redacted. Inspect and
 sanitize it before sharing benchmark data or exports.
 
+## Scope conformance is reported, not enforced
+
+An intent's scopes are what its agent declared before the work existed, and
+nothing stops the work from changing more or less than that. `publish_changeset`
+compares the two for `file:` scopes and returns the result as `scope_check`
+(see [Scope check](protocol.md#scope-check)): `scope_drift` names changed files
+no declared `file:` scope covers, `scope_unmet` names declared `file:` scopes
+nothing changed, and `empty_changeset` says the ChangeSet changed no files at
+all.
+
+These are findings, not refusals. They never block a publish and never gate
+acceptance, so work that strayed outside its declared scopes can still be
+validated and accepted, with its undeclared edits inside the validated
+fingerprint. Someone has to read the findings and act on them.
+
+What is still not checked:
+
+- Symbol, API, schema, config and every other non-file scope. Mapping one to
+  changed files needs a language adapter, which Foremerge does not have, so
+  each is listed under `not_checked` instead. The symbol hints Foremerge infers
+  from the diff are not used either: a declaration regex cannot say whether a
+  change stayed inside a declared symbol.
+- Anything about an intent that declares no `file:` scope. Its changed files
+  are listed, but drift and unmet scopes are reported as not computed rather
+  than flagging every file.
+- Changes outside the measured diff. The changed files are the candidate's
+  diff against the same base as `provenance.git.diff_hash`, plus uncommitted
+  changes. Work spread over several commits and published without `base_ref`
+  is measured against its last commit alone, so earlier commits go unseen and
+  their scopes can look unmet. At a shallow clone boundary without `base_ref`
+  nothing is compared.
+- Glob patterns in a `file:` key, which are compared literally.
+
 ## Network exposure
 
 Loopback is the only bind mode accepted by the MVP CLI. Removing that guard or
