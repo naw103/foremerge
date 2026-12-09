@@ -479,6 +479,7 @@ impl Foremerge {
                 overlap,
                 &detected,
                 stopped_since,
+                waiting_on_human(&tx, &candidate.id)?,
             )?);
             let mut recorded = false;
             for mut detected in detected {
@@ -539,9 +540,17 @@ impl Foremerge {
                 "Assess each entry in related_work against your own plan and call record_assessment for each before you write code. Foremerge states what overlaps; deciding what it means is yours.",
             );
         }
+        if related_work
+            .iter()
+            .any(|related| related.waiting_on_human.is_some())
+        {
+            steps.push(
+                "Entries with waiting_on_human are finished work waiting on a person, a review or a commit, so their code may not be in your base yet. Assess them like live work, and build on that work or wait for it to land rather than redo it.",
+            );
+        }
         if stopped > 0 {
             steps.push(
-                "Entries with owner_stopped_since belong to an agent that has stopped calling Foremerge. Unless a conflict against one is listed in conflicts, it needs no assessment. If you are continuing that work, take it over with the CLI command `foremerge work adopt` instead of duplicating it.",
+                "Entries with owner_stopped_since are work nobody has touched for two hours. Unless a conflict against one is listed in conflicts, it needs no assessment. If you are continuing that work, take it over with the CLI command `foremerge work adopt` once its agent has stopped calling Foremerge, or ask that agent with coordinate_with_agent, instead of duplicating it.",
             );
         }
         let next = (!steps.is_empty()).then(|| steps.join(" "));
@@ -560,9 +569,9 @@ impl Foremerge {
     /// An agent that dies mid-task leaves its intent owned by an agent that
     /// will never return, and ownership is otherwise permanent, so the work
     /// could only be duplicated. Adoption is deliberately narrow, and requires
-    /// the same three things `status` requires before it calls an intent
-    /// stranded: an eligible lifecycle state, no live claim, and an owner that
-    /// has actually fallen silent.
+    /// what `status` requires before it calls an intent stranded: an eligible
+    /// lifecycle state, not waiting on a human, nothing done on the intent for
+    /// two hours, no live claim, and an owner that has actually fallen silent.
     ///
     /// The absence of a live claim is not on its own evidence that the owner
     /// stopped — a freshly published intent has never held one — so it cannot
@@ -591,6 +600,26 @@ impl Foremerge {
             &["INTENT", "CLAIMED", "IN_PROGRESS", "PROVISIONAL"],
             "adopt",
         )?;
+        // Finished work waiting on a person has not stopped, however quiet its
+        // agent is: taking it over would take it from under its reviewer.
+        if let Some(waiting) = waiting_on_human(&tx, intent_id)? {
+            bail!(
+                "FORBIDDEN: intent {intent_id} is finished work waiting on a person since {}: {}. It has not stopped, so it cannot be adopted. Ask whoever reviews {}'s work whether it still waits; only its owner can end the wait, with `foremerge work resume` (MCP: mark_waiting with waiting false).",
+                waiting.since,
+                waiting.reason,
+                intent.agent_id
+            );
+        }
+        // Liveness is per intent: a claim, an assessment, a ChangeSet or a
+        // validation run on it within the window means somebody is at work on
+        // it, whoever ran the check and whatever its agent's last call was.
+        if !is_stale(&intent.updated_at) {
+            bail!(
+                "FORBIDDEN: intent {intent_id} was last active at {}, within two hours, so its work has not stopped. Wait until it falls quiet, or ask {} to discard the work.",
+                intent.updated_at,
+                intent.agent_id
+            );
+        }
         let now = Utc::now().to_rfc3339();
         let live: i64 = tx.query_row(
             "SELECT COUNT(*) FROM claims
@@ -682,6 +711,8 @@ impl Foremerge {
         if intent.agent_id != agent.id {
             bail!("FORBIDDEN: an agent may only assess related work for its own intent");
         }
+        // Deciding how this intent relates to other work is work on it.
+        note_intent_activity(&tx, &intent.id, &agent.id)?;
         let assessment = Assessment {
             id: id("asm"),
             agent_id: agent.id.clone(),
@@ -829,6 +860,20 @@ impl Foremerge {
             &["INTENT", "CLAIMED", "IN_PROGRESS"],
             "claim work",
         )?;
+        // A claim or a renewal is activity on the intent, and claiming again
+        // is how an owner picks up work it had marked as waiting on a person.
+        let was_waiting = waiting_on_human(&tx, &intent.id)?.is_some();
+        note_intent_activity(&tx, &intent.id, &agent.id)?;
+        if was_waiting {
+            Store::append_event(
+                &tx,
+                "intent.resumed",
+                "Intent",
+                &intent.id,
+                Some(&agent.id),
+                &json!({ "by": "claim_work" }),
+            )?;
+        }
         let now = Utc::now();
         let expires = now + ChronoDuration::seconds(request.lease_seconds.clamp(60, 86_400) as i64);
         let mut claims = Vec::new();
@@ -993,11 +1038,106 @@ impl Foremerge {
         }
         require_state(&intent.status, &["CLAIMED"], "start work")?;
         touch_agent(&tx, agent_id)?;
+        note_intent_activity(&tx, intent_id, agent_id)?;
         transition_intent(&tx, intent_id, agent_id, "CLAIMED", "IN_PROGRESS")?;
         let mut started = intent_by_id(&tx, intent_id)?;
         started.open_conflicts = Some(open_conflicts_for_intent(&tx, intent_id)?);
         tx.commit()?;
         Ok(started)
+    }
+
+    /// Mark one of your own intents as finished work waiting on a person: a
+    /// review, or a human commit.
+    ///
+    /// Finished work left open used to read as stopped once its lease lapsed
+    /// and its agent went quiet, so findings below HIGH against it were
+    /// dropped and another agent could adopt it while it sat in review. Marked
+    /// work is never stopped: findings against it are recorded, later agents
+    /// see it in `related_work` as waiting, and adoption refuses it. The mark
+    /// is an `intent.waiting` event, not a lifecycle state, so the intent keeps
+    /// its status. It lasts until the owner resumes the work
+    /// ([`Foremerge::resume_work`], or a claim on it), or the intent is
+    /// committed or discarded. Once accepted, the intent waits as accepted
+    /// work instead.
+    /// Marking again replaces the reason and restarts the wait.
+    pub fn mark_waiting(
+        &self,
+        agent_id: &str,
+        intent_id: &str,
+        reason: &str,
+    ) -> Result<IntentDetail> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!(
+                "INVALID_INPUT: marking work as waiting on a human requires a reason, which other agents are shown"
+            );
+        }
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        let agent = agent_by_id(&tx, agent_id)?;
+        let intent = intent_by_id(&tx, intent_id)?;
+        if intent.agent_id != agent.id {
+            bail!("FORBIDDEN: an agent may only mark its own intent as waiting on a human");
+        }
+        if intent.status == "ACCEPTED" {
+            bail!(
+                "INVALID_TRANSITION: intent {intent_id} is ACCEPTED, which already counts as waiting on a human until its landing commit is recorded with record_commit; there is nothing to mark"
+            );
+        }
+        require_state(
+            &intent.status,
+            WAITABLE_INTENT_STATES,
+            "mark as waiting on a human",
+        )?;
+        touch_agent(&tx, &agent.id)?;
+        note_intent_activity(&tx, intent_id, &agent.id)?;
+        Store::append_event(
+            &tx,
+            "intent.waiting",
+            "Intent",
+            intent_id,
+            Some(&agent.id),
+            &json!({ "reason": reason, "status": intent.status }),
+        )?;
+        let detail = intent_detail(&tx, intent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// End a wait its owner marked with [`Foremerge::mark_waiting`]: the owner
+    /// is working on the intent again. Claiming the intent's scopes does the
+    /// same for an intent that can still be claimed. Accepted work cannot be
+    /// resumed; its wait ends when the landing commit is recorded.
+    pub fn resume_work(&self, agent_id: &str, intent_id: &str) -> Result<IntentDetail> {
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        let agent = agent_by_id(&tx, agent_id)?;
+        let intent = intent_by_id(&tx, intent_id)?;
+        if intent.agent_id != agent.id {
+            bail!("FORBIDDEN: an agent may only resume its own intent");
+        }
+        match waiting_on_human(&tx, intent_id)? {
+            None => bail!(
+                "INVALID_TRANSITION: intent {intent_id} is not marked as waiting on a human, so there is nothing to resume"
+            ),
+            Some(waiting) if waiting.source == WaitingSource::Accepted => bail!(
+                "INVALID_TRANSITION: intent {intent_id} is ACCEPTED; it waits for its landing commit, which record_commit records, and cannot be resumed"
+            ),
+            Some(_) => {}
+        }
+        touch_agent(&tx, &agent.id)?;
+        note_intent_activity(&tx, intent_id, &agent.id)?;
+        Store::append_event(
+            &tx,
+            "intent.resumed",
+            "Intent",
+            intent_id,
+            Some(&agent.id),
+            &json!({ "by": "resume" }),
+        )?;
+        let detail = intent_detail(&tx, intent_id)?;
+        tx.commit()?;
+        Ok(detail)
     }
 
     pub fn query_work(&self, mut query: WorkQuery) -> Result<Vec<WorkItem>> {
@@ -1468,6 +1608,9 @@ impl Foremerge {
             &["CLAIMED", "IN_PROGRESS", "PROVISIONAL", "VALIDATED"],
             "publish a ChangeSet revision",
         )?;
+        // Publishing does not end a wait on a person: a revision answering a
+        // review is still in review.
+        note_intent_activity(&tx, &intent.id, &agent.id)?;
         if fresh_intent.status == "CLAIMED" {
             transition_intent(&tx, &intent.id, &agent.id, "CLAIMED", "IN_PROGRESS")?;
         }
@@ -2043,10 +2186,10 @@ impl Foremerge {
                     "PROVISIONAL",
                     "VALIDATED",
                 )?;
-                // A validated intent is no longer stopped work, whoever ran
-                // the check, so findings skipped while its owner was gone are
-                // recorded now or never.
-                record_missed_findings(&tx, &fresh_intent.id, &changeset.agent_id)?;
+                // Findings skipped while the intent was stopped were recorded
+                // when the run itself was, in `insert_validation_attempt`: any
+                // run brings the intent back, and a validated one is never
+                // stopped again.
             }
         } else {
             let changed = tx.execute(
@@ -2636,7 +2779,7 @@ impl Foremerge {
                 );
             }
         }
-        touch_agent_closing(&tx, agent_id, Some(intent_id))?;
+        touch_agent(&tx, agent_id)?;
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "UPDATE intents SET status = 'DISCARDED', version = version + 1, updated_at = ?2 WHERE id = ?1",
@@ -2891,18 +3034,12 @@ impl Foremerge {
         intent_by_id(&conn, intent_id)
     }
 
-    /// Full read view of one intent: the intent itself, the owning agent, and
-    /// the ids of open or coordinating conflicts touching it.
+    /// Full read view of one intent: the intent itself, the owning agent, the
+    /// ids of open or coordinating conflicts touching it, and whether it is
+    /// waiting on a human or stopped.
     pub fn show_intent(&self, intent_id: &str) -> Result<IntentDetail> {
         let conn = self.store.lock()?;
-        let intent = intent_by_id(&conn, intent_id)?;
-        let agent = agent_by_id(&conn, &intent.agent_id)?;
-        let open_conflicts = open_conflicts_for_intent(&conn, intent_id)?;
-        Ok(IntentDetail {
-            intent,
-            agent,
-            open_conflicts,
-        })
+        intent_detail(&conn, intent_id)
     }
 
     /// Every registered agent, oldest first.
@@ -3069,8 +3206,8 @@ impl Foremerge {
             .iter()
             .map(|row| (row.agent.id.clone(), row.agent.name.clone()))
             .collect();
-        // The owner test `owner_stopped_since` applies: an agent that is not
-        // ACTIVE, or is ACTIVE but silent, is not coming back for its work.
+        // Adoption also requires the agent itself to have gone: not ACTIVE,
+        // or ACTIVE but silent.
         let gone_agents: HashSet<String> = agent_rows
             .iter()
             .filter(|row| !row.active || row.agent.stale)
@@ -3110,9 +3247,12 @@ impl Foremerge {
             agent_id: String,
             summary: String,
             status: String,
+            updated_at: String,
         }
-        let mut statement = tx
-            .prepare("SELECT id, agent_id, summary, status FROM intents ORDER BY created_at, id")?;
+        let mut statement = tx.prepare(
+            "SELECT id, agent_id, summary, status, updated_at FROM intents
+             ORDER BY created_at, id",
+        )?;
         let intent_rows = statement
             .query_map([], |row| {
                 Ok(IntentRow {
@@ -3120,22 +3260,28 @@ impl Foremerge {
                     agent_id: row.get(1)?,
                     summary: row.get(2)?,
                     status: row.get(3)?,
+                    updated_at: row.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
-        // Stranded is `owner_stopped_since` computed in memory: an adoptable
-        // state, no live claim, and an owner that is not coming back.
+        let waiting = waiting_on_human_by_intent(&tx)?;
+        // Whether somebody is still there for this intent, measured per
+        // intent as `owner_stopped_since` measures it: something happened on
+        // it within the window, it holds a live claim, or it is finished work
+        // waiting on a person. Work nobody is present for is history the
+        // report counts, whatever state it stopped in.
+        let is_attended = |intent: &IntentRow| {
+            waiting.contains_key(&intent.id)
+                || intents_with_live_claims.contains(&intent.id)
+                || !is_stale(&intent.updated_at)
+        };
+        // Stranded is what `work adopt` accepts, computed in memory: stopped
+        // work, as `owner_stopped_since` defines it, whose agent has gone too.
         let is_stranded = |intent: &IntentRow| {
             ADOPTABLE_INTENT_STATES.contains(&intent.status.as_str())
+                && !is_attended(intent)
                 && gone_agents.contains(&intent.agent_id)
-                && !intents_with_live_claims.contains(&intent.id)
-        };
-        // Whether somebody is still there for this intent: its agent is still
-        // calling Foremerge, or it holds a live claim. Work nobody is present
-        // for is history the report counts, whatever state it stopped in.
-        let is_attended = |intent: &IntentRow| {
-            !gone_agents.contains(&intent.agent_id) || intents_with_live_claims.contains(&intent.id)
         };
         let live_intents: HashSet<&str> = intent_rows
             .iter()
@@ -3203,6 +3349,10 @@ impl Foremerge {
                 .iter()
                 .filter(|intent| intent.status == *status && is_stranded(intent))
                 .count();
+            let waiting_count = intent_rows
+                .iter()
+                .filter(|intent| intent.status == *status && waiting.contains_key(&intent.id))
+                .count();
             let listed: Vec<StatusIntent> = members
                 .iter()
                 .filter(|(_, intent)| listed_ids.contains(intent.id.as_str()))
@@ -3212,6 +3362,7 @@ impl Foremerge {
                     agent_name: agent_name(&intent.agent_id),
                     summary: intent.summary.clone(),
                     stranded: is_stranded(intent),
+                    waiting_on_human: waiting.get(&intent.id).cloned(),
                 })
                 .collect();
             // Finished groups list nobody and leave nobody out: they are
@@ -3221,6 +3372,7 @@ impl Foremerge {
                 status: status.clone(),
                 count,
                 stranded,
+                waiting_on_human: waiting_count,
                 intents: listed,
                 omitted,
             });
@@ -3440,6 +3592,17 @@ impl Drop for ValidationProcessGuard {
 }
 
 fn insert_validation_attempt(tx: &Transaction<'_>, attempt: &ValidationAttempt) -> Result<()> {
+    // A run is activity on the intent it validates, pass or fail, applied or
+    // stale, whoever ran it: a long check loop is work even while its agent
+    // makes no call. A validation names no agent, so it refreshes the intent
+    // and not any agent's heartbeat.
+    let (intent_id, owner): (String, String) = tx.query_row(
+        "SELECT i.id, i.agent_id FROM changesets c JOIN intents i ON i.id = c.intent_id
+         WHERE c.id = ?1",
+        [&attempt.changeset_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    note_intent_activity(tx, &intent_id, &owner)?;
     tx.execute(
         "INSERT INTO validation_attempts(
          id, changeset_id, command_json, passed, exit_code, stdout, stderr, duration_ms,
@@ -3681,10 +3844,15 @@ fn open_conflicts_for_intent(conn: &Connection, intent_id: &str) -> Result<OpenC
     })
 }
 
+/// Every intent new work is compared against: all but COMMITTED and DISCARDED.
+///
+/// ACCEPTED is included. Accepted work waits for a person to land it and record
+/// the commit, and until then its code is in one worktree or branch and not on
+/// the trunk, so later work on the same scopes needs to know about it.
 fn active_candidates(conn: &Connection, exclude: Option<&str>) -> Result<Vec<IntentCandidate>> {
     let mut statement = conn.prepare(
         "SELECT id, summary, scopes_json FROM intents
-         WHERE status NOT IN ('ACCEPTED', 'COMMITTED', 'DISCARDED')
+         WHERE status NOT IN ('COMMITTED', 'DISCARDED')
          AND (?1 IS NULL OR id <> ?1) ORDER BY created_at",
     )?;
     Ok(statement
@@ -4124,6 +4292,7 @@ fn related_work_view(
     overlap: Vec<ScopeOverlapView>,
     detected: &[Conflict],
     owner_stopped_since: Option<String>,
+    waiting_on_human: Option<WaitingOnHuman>,
 ) -> Result<RelatedWork> {
     let intent = intent_by_id(conn, &candidate.id)?;
     let agent = agent_by_id(conn, &intent.agent_id)?;
@@ -4154,6 +4323,7 @@ fn related_work_view(
         why_surfaced,
         asserted,
         owner_stopped_since,
+        waiting_on_human,
     })
 }
 
@@ -4222,54 +4392,22 @@ fn bind_repository(tx: &Transaction<'_>, common_dir: &std::path::Path) -> Result
 /// Record that an agent just acted.
 ///
 /// `last_seen_at` is documented on [`StatusAgent`] as the agent's last
-/// Foremerge call, and staleness — which drives the status report and gates
-/// adoption — is measured from it. Registration alone cannot maintain it: an
-/// agent that registered and then worked for longer than
-/// [`AGENT_STALE_AFTER_SECONDS`] would otherwise read as abandoned while it was
-/// busy. Only operations the agent itself performs touch this; being named as
-/// the recipient of someone else's message is not evidence of life.
-fn touch_agent(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
-    touch_agent_closing(tx, agent_id, None)
-}
-
-/// [`touch_agent`], for a call that is about to close `closing`.
+/// Foremerge call. The status report lists agents by it, and adoption requires
+/// the owning agent to be silent by it as well as the intent to be stopped.
+/// Registration alone cannot maintain it: an agent that registered and then
+/// worked for longer than [`AGENT_STALE_AFTER_SECONDS`] would otherwise read as
+/// abandoned while it was busy. Only operations the agent itself performs
+/// touch this; being named as the recipient of someone else's message is not
+/// evidence of life.
 ///
-/// An agent that had fallen silent may have had findings against its open
-/// intents left unrecorded (see [`owner_stopped_since`]). Its first call back
-/// is the moment those pairs become real again, so they are recorded here,
-/// once: later calls find the agent already live and do nothing. The intent
-/// being closed is left out, because recording findings against it only to
-/// dismiss them in the same transaction would be noise in the audit trail.
-fn touch_agent_closing(tx: &Transaction<'_>, agent_id: &str, closing: Option<&str>) -> Result<()> {
-    let previously_seen: Option<String> = tx
-        .query_row(
-            "SELECT last_seen_at FROM agents WHERE id = ?1",
-            [agent_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+/// It does not bring the agent's stopped intents back: liveness is per intent
+/// (see [`owner_stopped_since`]), so an intent comes back through activity on
+/// it, in [`note_intent_activity`].
+fn touch_agent(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     tx.execute(
         "UPDATE agents SET last_seen_at = ?2 WHERE id = ?1",
         params![agent_id, Utc::now().to_rfc3339()],
     )?;
-    if previously_seen.as_deref().is_some_and(is_stale) {
-        let mut statement = tx.prepare(
-            "SELECT id, status FROM intents WHERE agent_id = ?1 ORDER BY created_at, id",
-        )?;
-        let owned = statement
-            .query_map([agent_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        for (intent_id, status) in owned {
-            if BACKFILL_INTENT_STATES.contains(&status.as_str())
-                && closing != Some(intent_id.as_str())
-            {
-                record_missed_findings(tx, &intent_id, agent_id)?;
-            }
-        }
-    }
     Ok(())
 }
 
@@ -4328,37 +4466,39 @@ fn current_candidate(conn: &Connection, intent_id: &str) -> Result<Option<Curren
 /// closing it: the ones `work adopt` accepts.
 const ADOPTABLE_INTENT_STATES: &[&str] = &["INTENT", "CLAIMED", "IN_PROGRESS", "PROVISIONAL"];
 
-/// The states whose skipped findings are recorded when the owner returns: every
-/// state still compared against new work. Wider than the adoptable states,
-/// because an intent can leave stopped work for VALIDATED without its owner
-/// calling anything.
-const BACKFILL_INTENT_STATES: &[&str] = &[
-    "INTENT",
-    "CLAIMED",
-    "IN_PROGRESS",
-    "PROVISIONAL",
-    "VALIDATED",
-];
+/// The states an owner can mark as finished work waiting on a person: work
+/// exists, and it has not been accepted. ACCEPTED counts as waiting without a
+/// mark.
+const WAITABLE_INTENT_STATES: &[&str] = &["IN_PROGRESS", "PROVISIONAL", "VALIDATED"];
 
-/// The owner's last Foremerge call, when the owner of an open intent has
-/// stopped; `None` while the intent is live.
+/// When an intent was last active, if it is stopped work; `None` while
+/// somebody is doing it.
 ///
-/// This is the test [`Foremerge::adopt_intent`] applies before it hands work
-/// over: an adoptable state, no live claim, and an owner that has fallen
-/// silent. A session that ends without closing its intent leaves it in exactly
-/// this condition for good, and comparing every later intent against it is how
-/// a ledger fills with conflicts between agents that finished long ago.
+/// Stopped means: an adoptable state, not waiting on a human, no live claim,
+/// and nothing has happened on the intent itself for
+/// [`AGENT_STALE_AFTER_SECONDS`]. Liveness is measured per intent, from
+/// `updated_at` (see [`Intent::updated_at`]), not from its agent's last call:
+/// an agent busy elsewhere does not keep an untouched intent live, and a check
+/// running on an intent keeps it live although its agent is quiet.
+///
+/// A session that ends without closing its intent leaves it in exactly this
+/// condition for good, and comparing every later intent against it is how a
+/// ledger fills with conflicts between agents that finished long ago.
+/// [`Foremerge::adopt_intent`] applies this test and also requires the owning
+/// agent itself to have fallen silent.
 fn owner_stopped_since(conn: &Connection, intent_id: &str) -> Result<Option<String>> {
-    let (status, owner_status, owner_last_seen): (String, String, String) = conn.query_row(
-        "SELECT i.status, a.status, a.last_seen_at
-         FROM intents i JOIN agents a ON a.id = i.agent_id WHERE i.id = ?1",
+    let (status, last_active): (String, String) = conn.query_row(
+        "SELECT status, updated_at FROM intents WHERE id = ?1",
         [intent_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if !ADOPTABLE_INTENT_STATES.contains(&status.as_str()) {
         return Ok(None);
     }
-    if owner_status == "ACTIVE" && !is_stale(&owner_last_seen) {
+    if !is_stale(&last_active) {
+        return Ok(None);
+    }
+    if waiting_on_human(conn, intent_id)?.is_some() {
         return Ok(None);
     }
     let live: i64 = conn.query_row(
@@ -4367,7 +4507,175 @@ fn owner_stopped_since(conn: &Connection, intent_id: &str) -> Result<Option<Stri
         params![intent_id, Utc::now().to_rfc3339()],
         |row| row.get(0),
     )?;
-    Ok((live == 0).then_some(owner_last_seen))
+    Ok((live == 0).then_some(last_active))
+}
+
+/// Record that something just happened on an intent.
+///
+/// Called by every operation that counts as activity on one intent: a claim
+/// or a lease renewal, an assessment, a ChangeSet, a validation run, a waiting
+/// mark. If the intent was stopped until now, findings skipped against it in
+/// the meantime are recorded here, once: later activity finds it live and
+/// records nothing. Must run before the operation's own writes, which would
+/// otherwise make the intent look live already.
+fn note_intent_activity(tx: &Transaction<'_>, intent_id: &str, agent_id: &str) -> Result<()> {
+    let was_stopped = owner_stopped_since(tx, intent_id)?.is_some();
+    tx.execute(
+        "UPDATE intents SET updated_at = ?2 WHERE id = ?1",
+        params![intent_id, Utc::now().to_rfc3339()],
+    )?;
+    refresh_intent_node(tx, intent_id)?;
+    if was_stopped {
+        record_missed_findings(tx, intent_id, agent_id)?;
+    }
+    Ok(())
+}
+
+/// Whole seconds from an RFC 3339 time to now, never negative. A time that
+/// will not parse reads as no wait at all.
+fn seconds_since(at: &str) -> i64 {
+    DateTime::parse_from_rfc3339(at)
+        .map(|at| Utc::now().signed_duration_since(at).num_seconds().max(0))
+        .unwrap_or(0)
+}
+
+/// The view of accepted work, which waits on a person without being marked.
+fn accepted_waiting(changeset_id: String, accepted_at: String) -> WaitingOnHuman {
+    WaitingOnHuman {
+        source: WaitingSource::Accepted,
+        waited_seconds: seconds_since(&accepted_at),
+        reason: format!(
+            "ChangeSet {changeset_id} was accepted; its landing commit has not been recorded yet (record_commit)"
+        ),
+        since: accepted_at,
+        changeset_id: Some(changeset_id),
+    }
+}
+
+/// The view of work its owner marked as waiting, from the `intent.waiting`
+/// event that marked it.
+fn marked_waiting(
+    payload: &str,
+    marked_at: String,
+    changeset_id: Option<String>,
+) -> WaitingOnHuman {
+    let reason = serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|payload| payload["reason"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    WaitingOnHuman {
+        source: WaitingSource::Marked,
+        waited_seconds: seconds_since(&marked_at),
+        reason,
+        since: marked_at,
+        changeset_id,
+    }
+}
+
+/// Whether an intent is finished work waiting on a person, and since when.
+///
+/// Derived, so it needs no lifecycle state of its own: an ACCEPTED intent is
+/// waiting until its landing commit is recorded, and an intent in
+/// [`WAITABLE_INTENT_STATES`] is waiting when its latest `intent.waiting` or
+/// `intent.resumed` event is `intent.waiting`. Committing or discarding the
+/// intent leaves both sets of states, which ends the wait.
+fn waiting_on_human(conn: &Connection, intent_id: &str) -> Result<Option<WaitingOnHuman>> {
+    let status: String = conn.query_row(
+        "SELECT status FROM intents WHERE id = ?1",
+        [intent_id],
+        |row| row.get(0),
+    )?;
+    let current: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT id, status, updated_at FROM changesets
+             WHERE intent_id = ?1 AND status <> 'SUPERSEDED'",
+            [intent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if status == "ACCEPTED" {
+        return Ok(current
+            .filter(|(_, changeset_status, _)| changeset_status == "ACCEPTED")
+            .map(|(id, _, accepted_at)| accepted_waiting(id, accepted_at)));
+    }
+    if !WAITABLE_INTENT_STATES.contains(&status.as_str()) {
+        return Ok(None);
+    }
+    let latest: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT event_type, payload_json, created_at FROM events
+             WHERE entity_type = 'Intent' AND entity_id = ?1
+             AND event_type IN ('intent.waiting', 'intent.resumed')
+             ORDER BY seq DESC LIMIT 1",
+            [intent_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(latest
+        .filter(|(event_type, _, _)| event_type == "intent.waiting")
+        .map(|(_, payload, marked_at)| {
+            marked_waiting(&payload, marked_at, current.map(|(id, _, _)| id))
+        }))
+}
+
+/// [`waiting_on_human`] for every intent at once, for the status report.
+fn waiting_on_human_by_intent(conn: &Connection) -> Result<HashMap<String, WaitingOnHuman>> {
+    let mut waiting = HashMap::new();
+    let mut statement = conn.prepare(
+        "SELECT c.intent_id, c.id, c.updated_at FROM changesets c
+         JOIN intents i ON i.id = c.intent_id
+         WHERE i.status = 'ACCEPTED' AND c.status = 'ACCEPTED'",
+    )?;
+    let accepted = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for (intent_id, changeset_id, accepted_at) in accepted {
+        waiting.insert(intent_id, accepted_waiting(changeset_id, accepted_at));
+    }
+    let mut statement =
+        conn.prepare("SELECT intent_id, id FROM changesets WHERE status <> 'SUPERSEDED'")?;
+    let current: HashMap<String, String> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    drop(statement);
+    // Oldest first, so the latest mark or resumption for each intent wins.
+    let mut statement = conn.prepare(
+        "SELECT e.entity_id, e.event_type, e.payload_json, e.created_at FROM events e
+         JOIN intents i ON i.id = e.entity_id
+         WHERE e.entity_type = 'Intent'
+         AND e.event_type IN ('intent.waiting', 'intent.resumed')
+         AND i.status IN ('IN_PROGRESS', 'PROVISIONAL', 'VALIDATED')
+         ORDER BY e.seq",
+    )?;
+    let marks = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut latest: HashMap<String, (String, String, String)> = HashMap::new();
+    for (intent_id, event_type, payload, at) in marks {
+        latest.insert(intent_id, (event_type, payload, at));
+    }
+    for (intent_id, (event_type, payload, marked_at)) in latest {
+        if event_type == "intent.waiting" {
+            let changeset_id = current.get(&intent_id).cloned();
+            waiting.insert(intent_id, marked_waiting(&payload, marked_at, changeset_id));
+        }
+    }
+    Ok(waiting)
 }
 
 /// Whether a finding is recorded although the other intent's owner has
@@ -4385,8 +4693,8 @@ fn records_against_stopped_work(finding: &Conflict) -> bool {
 /// Record the findings between one intent and the live work around it that are
 /// not on record yet.
 ///
-/// Called when stopped work becomes live again, through its owner's return or
-/// an adoption. Each pair is compared in the direction publication would have
+/// Called when stopped work becomes live again, through activity on it (see
+/// [`note_intent_activity`]) or an adoption. Each pair is compared in the direction publication would have
 /// used, later intent against earlier, so a finding lands on the same conflict
 /// identity either way. Pairs already on record are left alone, settled or
 /// not: this fills gaps and never reopens a decision or appends a redetection.
@@ -4519,6 +4827,21 @@ fn intent_by_id(conn: &Connection, id: &str) -> Result<Intent> {
     )
     .optional()?
     .ok_or_else(|| anyhow::anyhow!("NOT_FOUND: intent {id}"))
+}
+
+/// The full read view of one intent, read through a connection the caller
+/// already holds.
+fn intent_detail(conn: &Connection, intent_id: &str) -> Result<IntentDetail> {
+    let intent = intent_by_id(conn, intent_id)?;
+    let agent = agent_by_id(conn, &intent.agent_id)?;
+    let open_conflicts = open_conflicts_for_intent(conn, intent_id)?;
+    Ok(IntentDetail {
+        waiting_on_human: waiting_on_human(conn, intent_id)?,
+        owner_stopped_since: owner_stopped_since(conn, intent_id)?,
+        intent,
+        agent,
+        open_conflicts,
+    })
 }
 
 fn claims_for_intent(conn: &Connection, intent_id: &str) -> Result<Vec<Claim>> {
@@ -4779,6 +5102,8 @@ mod tests {
             let conn = service.store.lock().unwrap();
             conn.execute("UPDATE agents SET last_seen_at = ?1", params![long_ago])
                 .unwrap();
+            conn.execute("UPDATE intents SET updated_at = ?1", params![long_ago])
+                .unwrap();
         }
 
         let adopted = service
@@ -4900,6 +5225,11 @@ mod tests {
             let conn = service.store.lock().unwrap();
             conn.execute(
                 "UPDATE agents SET last_seen_at = ?1 WHERE id != ?2",
+                params![long_ago, live_agent.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE intents SET updated_at = ?1 WHERE agent_id != ?2",
                 params![long_ago, live_agent.id],
             )
             .unwrap();
@@ -5038,9 +5368,13 @@ mod tests {
                 })
                 .unwrap();
         }
+        // Liveness is per intent, so coming back means activity on the
+        // intents as well as calls from their agents.
         let set_last_seen = |when: String| {
             let conn = service.store.lock().unwrap();
             conn.execute("UPDATE agents SET last_seen_at = ?1", params![when])
+                .unwrap();
+            conn.execute("UPDATE intents SET updated_at = ?1", params![when])
                 .unwrap();
         };
 
@@ -5094,6 +5428,8 @@ mod tests {
             (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
         let conn = service.store.lock().unwrap();
         conn.execute("UPDATE agents SET last_seen_at = ?1", params![long_ago])
+            .unwrap();
+        conn.execute("UPDATE intents SET updated_at = ?1", params![long_ago])
             .unwrap();
         conn.execute("UPDATE claims SET lease_expires_at = ?1", params![long_ago])
             .unwrap();
@@ -6542,8 +6878,9 @@ mod tests {
             .unwrap()
     }
 
-    /// Backdate one agent's heartbeat past the stale window: it stopped
-    /// calling Foremerge without closing anything, as a finished session does.
+    /// Backdate one agent's heartbeat, and the activity on every intent it
+    /// owns, past the stale window: it stopped calling Foremerge without
+    /// closing anything, as a finished session does.
     fn stopped_work_silence(service: &Foremerge, agent: &Agent) {
         let long_ago =
             (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
@@ -6553,6 +6890,107 @@ mod tests {
             params![long_ago, agent.id],
         )
         .unwrap();
+        conn.execute(
+            "UPDATE intents SET updated_at = ?1 WHERE agent_id = ?2",
+            params![long_ago, agent.id],
+        )
+        .unwrap();
+    }
+
+    /// Backdate everything that counts as activity on one intent past the
+    /// stale window, leaving its agent's own heartbeat alone: nothing has
+    /// happened on this intent for hours, whatever its agent did elsewhere.
+    fn stopped_work_idle(service: &Foremerge, intent_id: &str) {
+        let long_ago =
+            (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
+        let conn = service.store.lock().unwrap();
+        for sql in [
+            "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+            "UPDATE claims SET created_at = ?1, lease_expires_at = ?1 WHERE intent_id = ?2",
+            "UPDATE assessments SET created_at = ?1 WHERE intent_id = ?2",
+            "UPDATE changesets SET created_at = ?1 WHERE intent_id = ?2",
+        ] {
+            conn.execute(sql, params![long_ago, intent_id]).unwrap();
+        }
+    }
+
+    /// An agent can stay busy on one intent while another of its intents sits
+    /// untouched. Measured per agent, the untouched one read as live for as
+    /// long as its agent did anything at all, so every later intent on its
+    /// scopes recorded an advisory against work nobody was doing.
+    #[test]
+    fn an_idle_intent_of_a_busy_agent_is_stopped_work() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let busy = stopped_work_agent(&service, "busy-elsewhere");
+        let newcomer = stopped_work_agent(&service, "newcomer");
+        let voice = || Scope::new("file", "src/voice.rs");
+
+        let idle = stopped_work_publish(
+            &service,
+            &busy,
+            "Tune the voice loop",
+            voice(),
+            Operation::Modify,
+        )
+        .intent;
+        stopped_work_idle(&service, &idle.id);
+        // The same agent is busy on something else, right now.
+        let elsewhere = stopped_work_publish(
+            &service,
+            &busy,
+            "Reword the billing email",
+            Scope::new("file", "src/billing_email.rs"),
+            Operation::Modify,
+        )
+        .intent;
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: busy.id.clone(),
+                intent_id: elsewhere.id.clone(),
+                scopes: vec![Scope::new("file", "src/billing_email.rs")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+
+        let published = stopped_work_publish(
+            &service,
+            &newcomer,
+            "Log voice errors",
+            voice(),
+            Operation::Modify,
+        );
+        let entry = published
+            .related_work
+            .iter()
+            .find(|related| related.intent_id == idle.id)
+            .expect("the idle intent is listed");
+        assert!(
+            entry.owner_stopped_since.is_some(),
+            "an intent nobody has touched for hours is stopped, however busy its agent is elsewhere"
+        );
+        assert_eq!(
+            stopped_work_conflicts_between(&service, &published.intent.id, &idle.id),
+            0,
+            "an advisory finding against an idle intent is not recorded"
+        );
+        assert!(!published.assessment_required);
+
+        // Activity on the intent itself is what brings it back.
+        service
+            .record_assessment(RecordAssessmentRequest {
+                agent_id: busy.id.clone(),
+                intent_id: idle.id.clone(),
+                related_intent_id: published.intent.id.clone(),
+                verdict: AssessmentVerdict::Compatible,
+                rationale: "different functions in the same file".into(),
+                action: AssessmentAction::Proceeding,
+            })
+            .unwrap();
+        assert!(
+            stopped_work_conflicts_between(&service, &published.intent.id, &idle.id) > 0,
+            "an assessment on the idle intent is activity on it, so the skipped finding is recorded"
+        );
     }
 
     fn stopped_work_conflicts_between(service: &Foremerge, a: &str, b: &str) -> i64 {
@@ -6862,5 +7300,319 @@ mod tests {
         assert_eq!(claimed.claims.len(), 3);
         assert_eq!(claimed.scope_warnings, vec![expected.to_string()]);
         assert!(claimed.warnings.is_empty());
+    }
+
+    /// Publish, claim and start one intent on `scope`, ready to be marked.
+    fn waiting_work_in_progress(
+        service: &Foremerge,
+        agent: &Agent,
+        summary: &str,
+        scope: Scope,
+    ) -> Intent {
+        let intent =
+            stopped_work_publish(service, agent, summary, scope.clone(), Operation::Modify).intent;
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: vec![scope],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        service.start_work(&agent.id, &intent.id).unwrap()
+    }
+
+    /// Lapse every claim on one intent, as an hour-long lease does.
+    fn waiting_work_lapse_claims(service: &Foremerge, intent_id: &str) {
+        let long_ago =
+            (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
+        let conn = service.store.lock().unwrap();
+        conn.execute(
+            "UPDATE claims SET lease_expires_at = ?1 WHERE intent_id = ?2",
+            params![long_ago, intent_id],
+        )
+        .unwrap();
+    }
+
+    fn error_text(error: anyhow::Error) -> String {
+        format!("{error:#}")
+    }
+
+    /// Finished work left open for a person to review read as stopped once
+    /// its lease lapsed and its agent went quiet: findings below HIGH against
+    /// it were dropped and anyone could adopt it. Marked as waiting, it reads
+    /// as finished work instead, and stays that way however long the person
+    /// takes. Resuming ends the wait, after which the ordinary rule applies.
+    #[test]
+    fn work_marked_as_waiting_on_a_human_is_never_stopped_work() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let finished = stopped_work_agent(&service, "finished-session");
+        let newcomer = stopped_work_agent(&service, "newcomer");
+        let rescuer = stopped_work_agent(&service, "rescuer");
+        let voice = || Scope::new("file", "src/voice.rs");
+
+        let waiting = waiting_work_in_progress(&service, &finished, "Tune the voice loop", voice());
+        let marked = service
+            .mark_waiting(&finished.id, &waiting.id, "  review of pull request 61  ")
+            .unwrap();
+        let view = marked.waiting_on_human.expect("the mark is shown at once");
+        assert_eq!(view.source, WaitingSource::Marked);
+        assert_eq!(view.reason, "review of pull request 61");
+        assert_eq!(marked.intent.status, "IN_PROGRESS", "the status is kept");
+
+        // The session ends: its lease lapses and nothing happens on the work.
+        waiting_work_lapse_claims(&service, &waiting.id);
+        stopped_work_silence(&service, &finished);
+
+        let published = stopped_work_publish(
+            &service,
+            &newcomer,
+            "Log voice errors",
+            voice(),
+            Operation::Modify,
+        );
+        let entry = published
+            .related_work
+            .iter()
+            .find(|related| related.intent_id == waiting.id)
+            .expect("waiting work is listed");
+        assert!(entry.owner_stopped_since.is_none(), "{entry:?}");
+        assert_eq!(
+            entry
+                .waiting_on_human
+                .as_ref()
+                .map(|view| view.reason.as_str()),
+            Some("review of pull request 61")
+        );
+        assert!(
+            stopped_work_conflicts_between(&service, &published.intent.id, &waiting.id) > 0,
+            "a finding against waiting work is recorded, not dropped"
+        );
+        assert!(published.assessment_required);
+        assert!(
+            published
+                .next
+                .as_deref()
+                .is_some_and(|next| next.contains("waiting_on_human")),
+            "{:?}",
+            published.next
+        );
+
+        // Nobody can take it from under its reviewer.
+        let refused = error_text(
+            service
+                .adopt_intent(&rescuer.id, &waiting.id, "looks abandoned")
+                .unwrap_err(),
+        );
+        assert!(refused.starts_with("FORBIDDEN:"), "{refused}");
+        assert!(refused.contains("waiting on a person"), "{refused}");
+        assert!(refused.contains("review of pull request 61"), "{refused}");
+
+        // Status keeps it in view, attended, with how long it has waited.
+        let report = service.status().unwrap();
+        let group = report
+            .intents
+            .iter()
+            .find(|group| group.status == "IN_PROGRESS")
+            .expect("an IN_PROGRESS group");
+        assert_eq!(group.waiting_on_human, 1);
+        assert_eq!(group.stranded, 0);
+        let listed = group
+            .intents
+            .iter()
+            .find(|intent| intent.id == waiting.id)
+            .expect("waiting work is listed");
+        assert!(!listed.stranded);
+        assert!(
+            listed
+                .waiting_on_human
+                .as_ref()
+                .is_some_and(|view| view.waited_seconds >= 0)
+        );
+        assert!(
+            report.conflicts.iter().any(|conflict| {
+                conflict.target_intent_id == waiting.id
+                    || conflict.source_intent_id.as_deref() == Some(waiting.id.as_str())
+            }),
+            "a conflict with waiting work is listed, not counted as stopped work"
+        );
+
+        // Its owner picks it up again. The wait ends; the work is live.
+        let resumed = service.resume_work(&finished.id, &waiting.id).unwrap();
+        assert!(resumed.waiting_on_human.is_none());
+        assert!(resumed.owner_stopped_since.is_none());
+
+        // Left alone after resuming, it is ordinary open work, which can stop
+        // and then be adopted.
+        stopped_work_silence(&service, &finished);
+        let shown = service.show_intent(&waiting.id).unwrap();
+        assert!(shown.waiting_on_human.is_none());
+        assert!(shown.owner_stopped_since.is_some());
+        service
+            .adopt_intent(&rescuer.id, &waiting.id, "owner finished without closing")
+            .expect("resumed work that stopped again is adoptable");
+    }
+
+    /// The transitions the mark refuses, and the one claim_work makes.
+    #[test]
+    fn marking_work_as_waiting_is_for_its_owner_and_for_started_work() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let owner = stopped_work_agent(&service, "owner");
+        let other = stopped_work_agent(&service, "other");
+        let voice = || Scope::new("file", "src/voice.rs");
+
+        let unstarted = stopped_work_publish(
+            &service,
+            &owner,
+            "Plan voice work",
+            voice(),
+            Operation::Modify,
+        )
+        .intent;
+        let refused = error_text(
+            service
+                .mark_waiting(&owner.id, &unstarted.id, "review")
+                .unwrap_err(),
+        );
+        assert!(refused.starts_with("INVALID_TRANSITION:"), "{refused}");
+
+        let started = waiting_work_in_progress(&service, &owner, "Tune the voice loop", voice());
+        let refused = error_text(
+            service
+                .mark_waiting(&owner.id, &started.id, "  ")
+                .unwrap_err(),
+        );
+        assert!(refused.starts_with("INVALID_INPUT:"), "{refused}");
+        let refused = error_text(
+            service
+                .mark_waiting(&other.id, &started.id, "review")
+                .unwrap_err(),
+        );
+        assert!(refused.starts_with("FORBIDDEN:"), "{refused}");
+        let refused = error_text(service.resume_work(&owner.id, &started.id).unwrap_err());
+        assert!(
+            refused.starts_with("INVALID_TRANSITION:"),
+            "nothing to resume: {refused}"
+        );
+        assert!(
+            service
+                .show_intent(&started.id)
+                .unwrap()
+                .waiting_on_human
+                .is_none(),
+            "refused marks change nothing"
+        );
+
+        service
+            .mark_waiting(&owner.id, &started.id, "review")
+            .unwrap();
+        let refused = error_text(service.resume_work(&other.id, &started.id).unwrap_err());
+        assert!(refused.starts_with("FORBIDDEN:"), "{refused}");
+        assert!(
+            service
+                .show_intent(&started.id)
+                .unwrap()
+                .waiting_on_human
+                .is_some()
+        );
+
+        // Claiming again is picking the work up again.
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: owner.id.clone(),
+                intent_id: started.id.clone(),
+                scopes: vec![voice()],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        assert!(
+            service
+                .show_intent(&started.id)
+                .unwrap()
+                .waiting_on_human
+                .is_none()
+        );
+        let resumed_by: String = {
+            let conn = service.store.lock().unwrap();
+            conn.query_row(
+                "SELECT payload_json FROM events WHERE entity_id = ?1
+                 AND event_type = 'intent.resumed' ORDER BY seq DESC LIMIT 1",
+                [&started.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(resumed_by.contains("claim_work"), "{resumed_by}");
+
+        // A discarded intent is no longer waiting, whatever its last mark.
+        service
+            .mark_waiting(&owner.id, &started.id, "review")
+            .unwrap();
+        service
+            .discard_work(&owner.id, &started.id, "superseded")
+            .unwrap();
+        assert!(
+            service
+                .show_intent(&started.id)
+                .unwrap()
+                .waiting_on_human
+                .is_none()
+        );
+    }
+
+    /// Liveness is per intent, and the activity that keeps one live is work
+    /// on it: claims and renewals, assessments, ChangeSets and validation
+    /// runs. Calls about other things are not, so a keepalive loop that only
+    /// sends messages, or an agent busy on another intent, lets an untouched
+    /// intent stop.
+    #[test]
+    fn a_renewed_claim_keeps_an_intent_live_and_a_message_does_not() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let owner = stopped_work_agent(&service, "owner");
+        let other = stopped_work_agent(&service, "other");
+        let voice = || Scope::new("file", "src/voice.rs");
+        let intent = waiting_work_in_progress(&service, &owner, "Tune the voice loop", voice());
+        let stopped = |service: &Foremerge| {
+            let conn = service.store.lock().unwrap();
+            owner_stopped_since(&conn, &intent.id).unwrap()
+        };
+        assert!(stopped(&service).is_none(), "fresh work is live");
+
+        waiting_work_lapse_claims(&service, &intent.id);
+        stopped_work_silence(&service, &owner);
+        assert!(stopped(&service).is_some());
+
+        // A message keeps the agent's heartbeat, not the intent.
+        service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: owner.id.clone(),
+                to_agent_id: other.id.clone(),
+                conflict_id: None,
+                changeset_id: None,
+                message: "still here".into(),
+            })
+            .unwrap();
+        assert!(
+            stopped(&service).is_some(),
+            "a keepalive message is not work on the intent"
+        );
+
+        // Renewing the claim is, and it outlasts the lease it renews.
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: owner.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: vec![voice()],
+                reason: None,
+                lease_seconds: 60,
+            })
+            .unwrap();
+        waiting_work_lapse_claims(&service, &intent.id);
+        assert!(
+            stopped(&service).is_none(),
+            "a renewal is activity even after its own lease has lapsed"
+        );
     }
 }

@@ -417,31 +417,73 @@ decision, appends `conflict.overridden`, and changes affected high findings to
 `OVERRIDDEN`. Explicitly discarded work changes linked open findings to
 `DISMISSED`, so abandoned speculation cannot block the surviving intent.
 
-### Work whose agent has stopped
+### Work nobody is doing any more
 
 A session that ends without closing its intent leaves it open for good. Such
-an intent is treated as stopped when it is in `INTENT`, `CLAIMED`,
-`IN_PROGRESS` or `PROVISIONAL`, holds no live claim, and its agent has made no
-call that writes to the record for two hours. Reads and validation runs do not
-count. That is the test `work adopt` applies.
+an intent is treated as stopped when all of these hold:
+
+- it is in `INTENT`, `CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`;
+- it is not finished work waiting on a human (below);
+- it holds no live claim;
+- nothing has happened on the intent itself for two hours.
+
+Liveness is measured per intent, not per agent. What counts as activity on an
+intent is work on it: a lifecycle change, a claim or a lease renewal, an
+assessment recorded for it, a ChangeSet, and a validation run on its ChangeSet,
+passing or failing, whoever ran it. The intent's `updated_at` is the time of the
+latest. Calls about anything else do not count, so an agent busy on another
+intent, or one that only sends messages or reads, does not keep an untouched
+intent live. Reads never count. A renewal keeps the intent live for two hours
+after the renewal itself, even once the lease it set has run out. Before a long
+run or wait, renew your claims with a longer lease, up to 24 hours.
+
+`work adopt` applies this test and also requires the owning agent itself to
+have made no call for two hours, so it never takes work from an agent that is
+still around; ask that agent with `coordinate_with_agent` instead.
 
 A finding below `HIGH` against stopped work is not recorded as a conflict.
 The stopped intent is still listed in `related_work`, marked with
-`owner_stopped_since`, and a what-if check names it under `stopped_work`.
-`HIGH` findings are recorded as before, because they gate acceptance and an
-agent that was only quiet must not lose that protection.
+`owner_stopped_since` (the time it was last active), and a what-if check names
+it under `stopped_work`. `HIGH` findings are recorded as before, because they
+gate acceptance and work that was only quiet must not lose that protection.
 
-The findings skipped while the agent was silent, between its open intents and
-the live work around them, are recorded by the first of these: the agent's next
-call that writes to the record, another agent adopting the work, or a check
-that validates it. A pair stays unrecorded while the other side is also
-stopped.
+The findings skipped while an intent was stopped, between it and the live work
+around it, are recorded by the first activity on it, or by another agent
+adopting it. A pair stays unrecorded while the other side is also stopped.
 
-If none of these happens, those findings are never recorded, and nothing
-records that they were skipped. The stopped intent stays listed in
-`related_work`, but nothing requires anyone to act on it. The rule relies on
-severity: everything below `HIGH` counts as safe to skip, so a finding rated too
-low is skipped with the rest.
+If neither happens, those findings are never recorded, and nothing records that
+they were skipped. The stopped intent stays listed in `related_work`, but
+nothing requires anyone to act on it. The rule relies on severity: everything
+below `HIGH` counts as safe to skip, so a finding rated too low is skipped with
+the rest.
+
+### Finished work waiting on a human
+
+Finished work often waits on a person: a review, or a commit a human will make.
+Left open, it used to read as stopped once its lease ran out, so findings
+against it were dropped and another agent could adopt it. Two kinds of intent
+now count as waiting on a human, and neither is ever stopped work:
+
+- An `ACCEPTED` intent, until its landing commit is recorded with
+  `record_commit`. This needs no call. Accepted work is also compared against
+  new work again: it used to be left out of every comparison, although its
+  code is not on the trunk until it lands.
+- An intent in `IN_PROGRESS`, `PROVISIONAL` or `VALIDATED` whose owner marked it
+  with `mark_waiting` (CLI: `foremerge work wait`), with a reason. The intent
+  keeps its status; the mark is an `intent.waiting` event.
+
+Findings against waiting work are recorded like findings against live work, and
+it asks for an assessment like live work. `related_work`, `get_intent` and
+`status` show it with `waiting_on_human`: where the wait comes from (`marked`
+or `accepted`), when it began, how long it has waited, the reason, and the
+current ChangeSet. `status` lists it for as long as the wait lasts. Adoption
+refuses it.
+
+The wait ends when the intent is committed or discarded, or when its owner
+resumes it: `mark_waiting` with `waiting: false` (CLI: `foremerge work
+resume`), or a claim on it. Publishing a ChangeSet revision does not end it,
+because a revision answering a review is still in review. Nothing ends it on a
+timer: work whose human never acts stays listed as waiting, with its age.
 
 ## Known limitations
 

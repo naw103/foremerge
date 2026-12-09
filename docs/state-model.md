@@ -237,6 +237,14 @@ into a database mutation.
 `SUPERSEDED` is a ChangeSet status, not an intent lifecycle state. It preserves
 the older implementation snapshot when a new revision becomes current.
 
+Waiting on a human is derived, not an intent lifecycle state either. An
+`ACCEPTED` intent waits until its landing commit is recorded. An intent in
+`IN_PROGRESS`, `PROVISIONAL` or `VALIDATED` waits from its owner's latest
+`intent.waiting` event until an `intent.resumed` event follows it. Stopped work
+is derived the same way, from the intent's `updated_at`, its claims and its
+wait. Neither changes the intent's status, and reading either writes nothing.
+See [Conflict detection](conflict-detection.md#work-nobody-is-doing-any-more).
+
 ## Validation freshness
 
 Conceptually, a validation key is:

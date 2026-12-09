@@ -59,8 +59,8 @@ Setup refuses to replace differing skill or MCP entries unless the human explici
 2. Query expected scopes for active owners and related work.
 3. Publish an outcome-oriented intent with semantic scopes and dependencies.
 4. Inspect returned findings; use `check_conflicts` for a provisional preflight.
-5. Record what you concluded about each `related_work` entry with `record_assessment`, before you write code: a verdict of `conflicts`, `compatible`, `duplicate`, or `depends_on`, and the action you will take (`proceeding`, `rescoping`, `waiting`, or `abandoning`). Work marked `owner_stopped_since` needs none.
-6. Claim the scopes. Claims are leased advice, never locks.
+5. Record what you concluded about each `related_work` entry with `record_assessment`, before you write code: a verdict of `conflicts`, `compatible`, `duplicate`, or `depends_on`, and the action you will take (`proceeding`, `rescoping`, `waiting`, or `abandoning`). Work marked `owner_stopped_since` needs none; assess work marked `waiting_on_human` like live work.
+6. Claim the scopes. Claims are leased advice, never locks. Before a long test run or wait, claim again with a longer `lease_seconds`, up to 24 hours.
 7. Start the claimed work before implementation.
 
 Load Foremerge's tool schemas before the first call, and again after a context
@@ -165,9 +165,9 @@ Close every intent before you stop, unless its work is finished and waiting to m
 
 Either way it preserves history, releases claims, and dismisses linked blockers; it does not delete a worktree or reset Git.
 
-Work that is finished but not yet in Git, such as a branch waiting for review, stays open. Publish a ChangeSet for it and name the branch in its summary, so later agents still find it in `related_work`. If your session ends before it is validated, it is marked `owner_stopped_since` and records no conflicts below HIGH. Close it when it lands, with `record_commit` or with `discard_work` and `landed_ref`. Discarding it earlier hides it from every later agent while the code still sits on the branch.
+Work that is finished but not yet in Git, such as a branch waiting for review or work a human will commit, stays open. Publish a ChangeSet for it and name the branch in its summary, then, before your session ends, mark it with `mark_waiting` and a reason saying what it waits for (CLI: `foremerge work wait INTENT_ID --agent AGENT_ID --reason TEXT`). Marked work is never treated as stopped: later agents find it in `related_work` with `waiting_on_human`, findings against it are recorded, and nobody can adopt it. Unmarked, it reads as stopped once its claims lapse and nothing happens on it for two hours, and then records no conflicts below HIGH. Accepted work counts as waiting without a mark. Close it when it lands, with `record_commit` or with `discard_work` and `landed_ref`. Discarding it earlier hides it from every later agent while the code still sits on the branch. If you pick it up again, claim it, or pass `waiting: false` to `mark_waiting` (CLI: `foremerge work resume`).
 
-`publish_intent` marks related work whose agent has stopped with `owner_stopped_since`. That work needs no assessment, and findings below HIGH against it are not recorded as conflicts unless its agent returns. If you are continuing it, take it over with `foremerge work adopt` instead of duplicating it.
+`publish_intent` marks related work that nobody has touched for two hours with `owner_stopped_since`. Liveness is per intent: claims and renewals, assessments, ChangeSets and validation runs on it count, and calls about other work do not. That work needs no assessment, and findings below HIGH against it are not recorded as conflicts unless there is activity on it again. If you are continuing it, take it over with `foremerge work adopt` instead of duplicating it, once its agent has stopped calling Foremerge.
 
 Use `query_work` for current semantic state, `coordinate_with_agent` for durable proposals, and these CLI commands when needed:
 
@@ -195,7 +195,7 @@ The complete lifecycle surface is:
 - `register_agent`, `query_work`, `publish_intent`, `check_conflicts`
 - `claim_work`, `start_work`, `coordinate_with_agent`, `resolve_conflict`
 - `publish_changeset`, `run_verification`, `accept_changeset`
-- `record_commit`, `discard_work`
+- `record_commit`, `discard_work`, `mark_waiting`
 - `list_agents`, `get_intent`, `get_changeset`, `status`
 
 Do not expose the optional HTTP daemon beyond loopback, treat heuristic suggestions as authoritative architecture, accept stale evidence, delete coordination state, or use Foremerge to bypass ordinary Git review and integration.

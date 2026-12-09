@@ -159,6 +159,56 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/work/{id}/wait:
+    post:
+      operationId: markWaiting
+      summary: Mark your own finished work as waiting on a human
+      description: >-
+        Allowed in IN_PROGRESS, PROVISIONAL and VALIDATED; the intent keeps
+        its status. Waiting work is never treated as stopped work: findings
+        against it are recorded and adoption refuses it. The wait ends when
+        the owner resumes the work (POST /v1/work/{id}/resume, or a claim on
+        it) or the intent is committed or discarded. The response data is
+        the intent view GET /v1/intents/{id} returns.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WaitAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/work/{id}/resume:
+    post:
+      operationId: resumeWork
+      summary: End a wait marked on your own work
+      description: >-
+        Refused with INVALID_TRANSITION when the intent is not marked as
+        waiting, or is ACCEPTED, whose wait ends when its landing commit is
+        recorded. The response data is the intent view GET /v1/intents/{id}
+        returns.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/work/{id}/discard:
     post:
       operationId: discardWork
@@ -248,7 +298,9 @@ paths:
       summary: Read one intent, its agent, and current open conflicts
       description: >-
         open_conflicts carries count, ids and as_of_event, the ledger event
-        seq the ids were read at.
+        seq the ids were read at. waiting_on_human (a WaitingOnHuman) is set
+        for finished work waiting on a person, and owner_stopped_since for
+        stopped work, with the time it was last active.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       responses:
@@ -694,6 +746,37 @@ components:
           type: string
         asserted:
           type: boolean
+        owner_stopped_since:
+          type: string
+          description: >-
+            Set for stopped work: no live claim, not waiting on a human, and
+            nothing done on the intent for two hours. The time it was last
+            active. Findings below HIGH against it are not recorded.
+        waiting_on_human:
+          $ref: '#/components/schemas/WaitingOnHuman'
+    WaitingOnHuman:
+      type: object
+      description: >-
+        Finished work waiting on a person, never treated as stopped work.
+      required: [source, since, waited_seconds, reason]
+      properties:
+        source:
+          type: string
+          enum: [marked, accepted]
+          description: >-
+            marked when its owner marked it; accepted when its ChangeSet was
+            accepted and no landing commit has been recorded yet.
+        since:
+          type: string
+          description: When the wait began.
+        waited_seconds:
+          type: integer
+          description: Whole seconds from since to the read.
+        reason:
+          type: string
+        changeset_id:
+          type: string
+          description: The intent's current ChangeSet, when it has one.
     RecordAssessmentRequest:
       type: object
       required: [agent_id, intent_id, related_intent_id, verdict, rationale, action]
@@ -973,6 +1056,18 @@ components:
       properties:
         agent_id:
           type: string
+    WaitAction:
+      type: object
+      required: [agent_id, reason]
+      properties:
+        agent_id:
+          type: string
+        reason:
+          type: string
+          minLength: 1
+          description: >-
+            What the work waits for, shown to other agents. An empty or
+            whitespace-only reason is rejected with INVALID_INPUT.
     DiscardAction:
       type: object
       required: [agent_id, reason]

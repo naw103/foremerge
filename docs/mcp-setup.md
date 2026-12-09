@@ -127,6 +127,7 @@ The complete MVP MCP tool surface is:
 | `accept_changeset` | Apply the final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual post-integration Git commit |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and linked blockers |
+| `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
 | `get_intent` | Read one intent, its agent, and current conflicts |
 | `get_changeset` | Read one ChangeSet and its commit/provenance state |
@@ -201,6 +202,18 @@ coordination record. If it reached Git without a passing check, so that it
 cannot be accepted, call `discard_work` with `landed_ref`. Either way, close
 the intent before the session ends: an open intent is compared against every
 later one.
+
+If the work is finished but waits on a person, such as a review or a commit a
+human will make, leave it open and call `mark_waiting` with the reason before
+the session ends. Without the mark, open work whose claims have lapsed and that
+has seen no activity for two hours reads as stopped: findings below HIGH against
+it are not recorded and another agent can adopt it. Accepted work counts as
+waiting without a mark until `record_commit`.
+
+Liveness is measured per intent. Claims and renewals, assessments, ChangeSets
+and validation runs on an intent keep it live; calls about other work, messages
+and reads do not. Before a long test run or wait, renew your claims with a
+longer `lease_seconds`, up to 24 hours.
 
 Do not call tools for every keystroke. Foremerge events are semantic boundaries.
 
@@ -414,6 +427,21 @@ a fast-forward, a squash merge, and a rebase merge can all be recorded: the
 commit must have the accepted commit in its history or hold every change the
 candidate made. The result's `provenance.integration.method` says which
 (`ancestor` or `content`).
+
+### `mark_waiting`
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "reason": "Review of pull request 61"
+}
+```
+
+Allowed for your own intent in `IN_PROGRESS`, `PROVISIONAL` or `VALIDATED`;
+the intent keeps its status. Pass `"waiting": false` to resume the work, which
+a claim on it also does. The result is the intent view `get_intent` returns,
+with `waiting_on_human`.
 
 ### `discard_work`
 

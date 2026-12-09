@@ -353,8 +353,9 @@ enum WorkCommand {
         agent_id: String,
     },
     /// Take over an intent whose agent has stopped. Refused unless the intent
-    /// is stranded: no live claim and an owner that has fallen silent, so it
-    /// cannot take work from a busy agent.
+    /// is stranded: no live claim, nothing done on it for two hours, not
+    /// waiting on a human, and an owner that has fallen silent, so it cannot
+    /// take work from a busy agent or from under a reviewer.
     Adopt {
         intent_id: String,
         #[arg(long = "agent")]
@@ -362,6 +363,27 @@ enum WorkCommand {
         /// Recorded on the handover.
         #[arg(long)]
         reason: String,
+    },
+    /// Mark your own finished work as waiting on a person, such as a review
+    /// or a human commit. It is then never treated as stopped work: findings
+    /// against it are recorded, later agents see it as waiting, and it cannot
+    /// be adopted. Allowed in IN_PROGRESS, PROVISIONAL and VALIDATED; an
+    /// ACCEPTED intent already counts as waiting until its commit is recorded.
+    Wait {
+        intent_id: String,
+        #[arg(long = "agent")]
+        agent_id: String,
+        /// What the work waits for, shown to other agents, for example
+        /// "review of pull request 61".
+        #[arg(long)]
+        reason: String,
+    },
+    /// End a wait marked with `work wait`: you are working on the intent
+    /// again. Claiming its scopes does the same.
+    Resume {
+        intent_id: String,
+        #[arg(long = "agent")]
+        agent_id: String,
     },
     /// Poll semantic events as they cross useful boundaries.
     Watch {
@@ -1306,6 +1328,15 @@ async fn execute_service(
             agent_id,
             reason,
         }) => serde_json::to_value(service.adopt_intent(&agent_id, &intent_id, &reason)?)?,
+        Commands::Work(WorkCommand::Wait {
+            intent_id,
+            agent_id,
+            reason,
+        }) => serde_json::to_value(service.mark_waiting(&agent_id, &intent_id, &reason)?)?,
+        Commands::Work(WorkCommand::Resume {
+            intent_id,
+            agent_id,
+        }) => serde_json::to_value(service.resume_work(&agent_id, &intent_id)?)?,
         Commands::Work(WorkCommand::Discard {
             intent_id,
             agent_id,
@@ -1567,6 +1598,20 @@ fn pad(value: &str, width: usize) -> String {
     format!("{value:<width$}")
 }
 
+/// How long something has waited, to the minute under a day and to the hour
+/// past it: `45m`, `3h 05m`, `2d 4h`.
+fn waited_text(seconds: i64) -> String {
+    let minutes = seconds.max(0) / 60;
+    let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 /// Render the status report as one readable plain-text screen with aligned
 /// columns and no color codes. Where the report left entries out, the screen
 /// says how many and which command lists them.
@@ -1617,14 +1662,14 @@ fn render_status(report: &StatusReport) -> String {
         out.push_str("  none\n");
     }
     for group in &report.intents {
+        let mut counts = vec![group.count.to_string()];
         if group.stranded > 0 {
-            out.push_str(&format!(
-                "  {} ({}, {} stranded)\n",
-                group.status, group.count, group.stranded
-            ));
-        } else {
-            out.push_str(&format!("  {} ({})\n", group.status, group.count));
+            counts.push(format!("{} stranded", group.stranded));
         }
+        if group.waiting_on_human > 0 {
+            counts.push(format!("{} waiting on a human", group.waiting_on_human));
+        }
+        out.push_str(&format!("  {} ({})\n", group.status, counts.join(", ")));
         let name_width = column_width(
             group
                 .intents
@@ -1632,13 +1677,27 @@ fn render_status(report: &StatusReport) -> String {
                 .map(|intent| intent.agent_name.as_str()),
         );
         for intent in &group.intents {
+            let marker = match (&intent.waiting_on_human, intent.stranded) {
+                (Some(waiting), _) => format!(
+                    "[waiting on a human for {}] ",
+                    waited_text(waiting.waited_seconds)
+                ),
+                (None, true) => "[stranded] ".to_string(),
+                (None, false) => String::new(),
+            };
             out.push_str(&format!(
                 "    {}  {}  {}{}\n",
                 intent.id,
                 pad(&intent.agent_name, name_width),
-                if intent.stranded { "[stranded] " } else { "" },
+                marker,
                 intent.summary,
             ));
+            if let Some(waiting) = &intent.waiting_on_human {
+                out.push_str(&format!(
+                    "      since {}: {}\n",
+                    waiting.since, waiting.reason
+                ));
+            }
         }
         push_omitted(
             &mut out,

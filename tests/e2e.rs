@@ -1877,6 +1877,7 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
             "get_changeset",
             "get_intent",
             "list_agents",
+            "mark_waiting",
             "publish_changeset",
             "publish_intent",
             "query_work",
@@ -4604,6 +4605,11 @@ fn verification_records_findings_skipped_while_the_owner_was_stopped() {
             params![long_ago, stopped],
         )
         .expect("lapse its claims");
+        conn.execute(
+            "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+            params![long_ago, stopped],
+        )
+        .expect("leave the intent untouched");
     }
     let between = |a: &str, b: &str| -> i64 {
         Connection::open(&database)
@@ -4644,6 +4650,401 @@ fn verification_records_findings_skipped_while_the_owner_was_stopped() {
         1,
         "verification brought the intent back, so the skipped finding is recorded"
     );
+}
+
+/// A long check run is work on the intent even though its agent makes no
+/// Foremerge call while it runs, and a validation takes no agent id. A
+/// failing check loop used to read as stopped from two hours in. Any run, pass
+/// or fail, now counts as activity on the intent it validates.
+#[test]
+fn a_validation_run_keeps_its_intent_live() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, checked) = create_active_test_work(&repo.root, "checking-owner", "checking");
+    let changeset = publish_test_revision(&repo.root, &owner, &checked, "Work under test");
+    {
+        let long_ago = "2020-01-01T00:00:00+00:00";
+        let conn = Connection::open(&database).expect("open ledger");
+        for sql in [
+            "UPDATE agents SET last_seen_at = ?1 WHERE id = (SELECT agent_id FROM intents WHERE id = ?2)",
+            "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+            "UPDATE claims SET created_at = ?1, lease_expires_at = ?1 WHERE intent_id = ?2",
+            "UPDATE changesets SET created_at = ?1 WHERE intent_id = ?2",
+        ] {
+            conn.execute(sql, params![long_ago, checked])
+                .expect("backdate the intent's activity");
+        }
+    }
+    // A failing run moves no state, and still shows someone is at work.
+    let failed = cli_success(
+        &repo.root,
+        None,
+        ["changeset", "validate", changeset.as_str(), "--", "false"],
+    );
+    assert_eq!(failed["data"]["passed"], false, "{failed}");
+    // Counting the run as activity changes liveness only: the failed check
+    // still leaves the ChangeSet unaccepted and unacceptable.
+    let shown = cli_success(&repo.root, None, ["changeset", "show", changeset.as_str()]);
+    assert_eq!(shown["data"]["status"], "PROVISIONAL", "{shown}");
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        ["changeset", "accept", changeset.as_str()],
+    );
+    assert_eq!(refused["error"]["code"], "CHECK_FAILED", "{refused}");
+    let newcomer = register_test_agent(&repo.root, "newcomer");
+    let published = cli_success(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            newcomer.as_str(),
+            "--task",
+            "newcomer-task",
+            "--summary",
+            "Also extend the race target",
+            "--scope",
+            "symbol:RaceTarget=extend",
+        ],
+    );
+    let entry = published["data"]["related_work"]
+        .as_array()
+        .and_then(|related| {
+            related
+                .iter()
+                .find(|entry| entry["intent_id"] == checked.as_str())
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the checked intent is listed: {published}"));
+    assert!(
+        entry.get("owner_stopped_since").is_none(),
+        "an intent whose check ran a moment ago is not stopped: {entry}"
+    );
+    let recorded: i64 = Connection::open(&database)
+        .expect("open ledger")
+        .query_row(
+            "SELECT COUNT(*) FROM conflicts WHERE source_intent_id = ?1 OR target_intent_id = ?1",
+            [&checked],
+            |row| row.get(0),
+        )
+        .expect("count conflicts");
+    assert!(recorded > 0, "the finding against live work is recorded");
+}
+
+/// Accepted work is finished and validated, and waits only for a person to
+/// land it and record the commit. Until that commit is recorded the code is
+/// not on the trunk, so a later agent working on the same scopes needs to see
+/// it, whether or not its agent is still around. It used to be left out of
+/// every comparison, which hid it more completely than stopped work.
+#[test]
+fn accepted_work_waiting_on_its_commit_is_still_compared() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, accepted) = create_active_test_work(&repo.root, "finished-owner", "finished");
+    let changeset = publish_test_revision(&repo.root, &owner, &accepted, "Finished work");
+    cli_success(
+        &repo.root,
+        None,
+        ["changeset", "validate", changeset.as_str(), "--", "true"],
+    );
+    let accept = cli_success(
+        &repo.root,
+        None,
+        ["changeset", "accept", changeset.as_str()],
+    );
+    assert_eq!(accept["data"]["status"], "ACCEPTED", "{accept}");
+    {
+        // The owner finished its side and stopped calling Foremerge.
+        let long_ago = "2020-01-01T00:00:00+00:00";
+        let conn = Connection::open(&database).expect("open ledger");
+        conn.execute(
+            "UPDATE agents SET last_seen_at = ?1 WHERE id = ?2",
+            params![long_ago, owner],
+        )
+        .expect("silence the owner");
+        conn.execute(
+            "UPDATE claims SET lease_expires_at = ?1 WHERE intent_id = ?2",
+            params![long_ago, accepted],
+        )
+        .expect("lapse its claims");
+    }
+    let between = |a: &str, b: &str| -> i64 {
+        Connection::open(&database)
+            .expect("open ledger")
+            .query_row(
+                "SELECT COUNT(*) FROM conflicts
+                 WHERE (source_intent_id = ?1 AND target_intent_id = ?2)
+                    OR (source_intent_id = ?2 AND target_intent_id = ?1)",
+                params![a, b],
+                |row| row.get(0),
+            )
+            .expect("count conflicts")
+    };
+
+    let newcomer = register_test_agent(&repo.root, "newcomer");
+    let published = cli_success(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            newcomer.as_str(),
+            "--task",
+            "newcomer-task",
+            "--summary",
+            "Also extend the race target",
+            "--scope",
+            "symbol:RaceTarget=extend",
+        ],
+    );
+    let overlapping = published["data"]["intent"]["id"]
+        .as_str()
+        .expect("published intent id")
+        .to_string();
+    let related = published["data"]["related_work"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let entry = related
+        .iter()
+        .find(|entry| entry["intent_id"] == accepted.as_str())
+        .unwrap_or_else(|| panic!("accepted work is listed in related_work: {published}"));
+    assert_eq!(entry["status"], "ACCEPTED", "{entry}");
+    assert!(
+        entry.get("owner_stopped_since").is_none(),
+        "accepted work is never stopped work: {entry}"
+    );
+    assert_eq!(entry["waiting_on_human"]["source"], "accepted", "{entry}");
+    assert_eq!(
+        entry["waiting_on_human"]["changeset_id"],
+        changeset.as_str(),
+        "{entry}"
+    );
+    assert_eq!(
+        published["data"]["assessment_required"], true,
+        "finished work still asks the newcomer to decide: {published}"
+    );
+    assert_eq!(
+        between(&accepted, &overlapping),
+        1,
+        "the finding against accepted work is recorded, not dropped"
+    );
+
+    // It is derived: there is nothing for the owner to mark.
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        [
+            "work",
+            "wait",
+            accepted.as_str(),
+            "--agent",
+            owner.as_str(),
+            "--reason",
+            "review",
+        ],
+    );
+    assert_eq!(refused["error"]["code"], "INVALID_TRANSITION", "{refused}");
+
+    // Status keeps it in view for as long as it waits.
+    let status = cli_success(&repo.root, None, ["status"]);
+    let group = status["data"]["intents"]
+        .as_array()
+        .and_then(|groups| groups.iter().find(|group| group["status"] == "ACCEPTED"))
+        .cloned()
+        .unwrap_or_else(|| panic!("an ACCEPTED group: {status}"));
+    assert_eq!(group["waiting_on_human"], 1, "{group}");
+    assert_eq!(
+        group["intents"][0]["waiting_on_human"]["source"], "accepted",
+        "{group}"
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", accepted.as_str()]);
+    assert_eq!(shown["data"]["waiting_on_human"]["source"], "accepted");
+
+    // Recording the landing commit ends the wait, and the intent leaves
+    // every later comparison.
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset.as_str(),
+            "--git-ref",
+            "HEAD",
+        ],
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", accepted.as_str()]);
+    assert_eq!(shown["data"]["intent"]["status"], "COMMITTED", "{shown}");
+    assert!(shown["data"].get("waiting_on_human").is_none(), "{shown}");
+    let later = cli_success(
+        &repo.root,
+        None,
+        [
+            "conflicts",
+            "check",
+            "--intent",
+            "Extend the race target once more",
+            "--scope",
+            "symbol:RaceTarget=extend",
+        ],
+    );
+    assert!(
+        later["data"]["conflicts"]
+            .as_array()
+            .is_some_and(|conflicts| conflicts
+                .iter()
+                .all(|conflict| conflict["target_intent_id"] != accepted.as_str())),
+        "committed work is history: {later}"
+    );
+}
+
+/// A HIGH finding against accepted work gates the later intent's acceptance
+/// like one against any other work: it is refused until the finding is
+/// settled, then allowed. Accepted work used to be left out of comparison, so
+/// the later work could land over it with nothing recorded.
+#[test]
+fn a_high_finding_against_accepted_work_gates_the_later_acceptance() {
+    let repo = create_repo();
+    let (owner, accepted) = create_active_test_work(&repo.root, "first-owner", "first");
+    let first = publish_test_revision(&repo.root, &owner, &accepted, "First work");
+    cli_success(
+        &repo.root,
+        None,
+        ["changeset", "validate", first.as_str(), "--", "true"],
+    );
+    cli_success(&repo.root, None, ["changeset", "accept", first.as_str()]);
+
+    let newcomer = register_test_agent(&repo.root, "newcomer");
+    let published = cli_success(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            newcomer.as_str(),
+            "--task",
+            "replace-task",
+            "--summary",
+            "Replace the race target",
+            "--scope",
+            "symbol:RaceTarget=replace",
+        ],
+    );
+    let replacing = published["data"]["intent"]["id"]
+        .as_str()
+        .expect("published intent id")
+        .to_string();
+    let high = published["data"]["conflicts"]
+        .as_array()
+        .and_then(|conflicts| {
+            conflicts
+                .iter()
+                .find(|conflict| conflict["severity"] == "HIGH")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("a HIGH finding against accepted work: {published}"));
+    let conflict_id = high["id"].as_str().expect("conflict id").to_string();
+
+    claim_test_scope(&repo.root, &newcomer, &replacing, "symbol:RaceTarget");
+    start_test_work(&repo.root, &newcomer, &replacing);
+    let second = publish_test_revision(&repo.root, &newcomer, &replacing, "Replacement");
+    cli_success(
+        &repo.root,
+        None,
+        ["changeset", "validate", second.as_str(), "--", "true"],
+    );
+    let blocked = cli_failure(&repo.root, None, ["changeset", "accept", second.as_str()]);
+    assert_eq!(blocked["error"]["code"], "BLOCKING_CONFLICT", "{blocked}");
+    let unchanged = cli_success(&repo.root, None, ["changeset", "show", second.as_str()]);
+    assert_eq!(
+        unchanged["data"]["status"], "VALIDATED",
+        "a refused acceptance changes nothing: {unchanged}"
+    );
+
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "conflicts",
+            "resolve",
+            conflict_id.as_str(),
+            "--agent",
+            newcomer.as_str(),
+            "--resolution",
+            "sequenced: the accepted work lands first",
+            "--rationale",
+            "The replacement is rebased onto the accepted commit",
+        ],
+    );
+    let accepted_second = cli_success(&repo.root, None, ["changeset", "accept", second.as_str()]);
+    assert_eq!(accepted_second["data"]["status"], "ACCEPTED");
+}
+
+/// The waiting mark round trip on the CLI: marked work is listed as waiting,
+/// and resuming ends it. The MCP and HTTP surfaces call the same service.
+#[test]
+fn finished_work_can_be_marked_as_waiting_and_resumed_from_the_cli() {
+    let repo = create_repo();
+    let (owner, intent) = create_active_test_work(&repo.root, "reviewed-owner", "reviewed");
+    let changeset = publish_test_revision(&repo.root, &owner, &intent, "Work in review");
+    let marked = cli_success(
+        &repo.root,
+        None,
+        [
+            "work",
+            "wait",
+            intent.as_str(),
+            "--agent",
+            owner.as_str(),
+            "--reason",
+            "review of pull request 61",
+        ],
+    );
+    assert_eq!(marked["data"]["intent"]["status"], "PROVISIONAL");
+    assert_eq!(marked["data"]["waiting_on_human"]["source"], "marked");
+    assert_eq!(
+        marked["data"]["waiting_on_human"]["reason"],
+        "review of pull request 61"
+    );
+    assert_eq!(
+        marked["data"]["waiting_on_human"]["changeset_id"],
+        changeset.as_str()
+    );
+
+    let text = Command::new(foremerge_bin())
+        .arg("--cwd")
+        .arg(&repo.root)
+        .arg("status")
+        .output()
+        .expect("run status");
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("PROVISIONAL (1, 1 waiting on a human)"),
+        "{text}"
+    );
+    assert!(text.contains("[waiting on a human for 0m]"), "{text}");
+    assert!(text.contains("review of pull request 61"), "{text}");
+
+    let resumed = cli_success(
+        &repo.root,
+        None,
+        ["work", "resume", intent.as_str(), "--agent", owner.as_str()],
+    );
+    assert!(
+        resumed["data"].get("waiting_on_human").is_none(),
+        "{resumed}"
+    );
+    let again = cli_failure(
+        &repo.root,
+        None,
+        ["work", "resume", intent.as_str(), "--agent", owner.as_str()],
+    );
+    assert_eq!(again["error"]["code"], "INVALID_TRANSITION", "{again}");
 }
 
 #[cfg(unix)]

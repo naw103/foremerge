@@ -511,15 +511,53 @@ pub struct RelatedWork {
     /// True when at least one overlap is a declared operation pair, so
     /// Foremerge is stating a conflict rather than offering a candidate.
     pub asserted: bool,
-    /// Set when the owning agent has stopped: it has been silent for longer
-    /// than [`AGENT_STALE_AFTER_SECONDS`] and holds no live claim on this
-    /// intent, which is the test `work adopt` applies. The value is that
-    /// agent's last Foremerge call. Findings below HIGH against such an intent
-    /// are not recorded as conflicts, and unless a HIGH one was recorded it
-    /// needs no assessment; it is listed so that an agent continuing the same
-    /// work adopts it instead of duplicating it.
+    /// Set when nobody is doing this work any more: it is in INTENT, CLAIMED,
+    /// IN_PROGRESS or PROVISIONAL, holds no live claim, is not waiting on a
+    /// human, and nothing has happened on it for longer than
+    /// [`AGENT_STALE_AFTER_SECONDS`]. The value is when it was last active (see
+    /// [`Intent::updated_at`]). Findings below HIGH against such an intent are
+    /// not recorded as conflicts, and unless a HIGH one was recorded it needs
+    /// no assessment; it is listed so that an agent continuing the same work
+    /// adopts it instead of duplicating it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_stopped_since: Option<String>,
+    /// Set when this is finished work waiting on a person: a review, or a
+    /// commit that is not in Git yet. It is never stopped work, so findings
+    /// against it are recorded and it asks for an assessment like live work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_human: Option<WaitingOnHuman>,
+}
+
+/// Why a piece of finished work counts as waiting on a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingSource {
+    /// Its owner said so, with `mark_waiting` (CLI: `work wait`).
+    Marked,
+    /// Its ChangeSet was accepted and no landing commit has been recorded yet.
+    /// Derived from the lifecycle, with no call needed.
+    Accepted,
+}
+
+/// Finished work that waits on a person: a review, or a commit.
+///
+/// Work in this state is never treated as stopped, whatever its agent is
+/// doing, and adoption refuses it. It ends when the intent is committed or
+/// discarded, or when its owner resumes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingOnHuman {
+    pub source: WaitingSource,
+    /// When the wait began: when the owner marked the intent, or when its
+    /// ChangeSet was accepted.
+    pub since: String,
+    /// Whole seconds from `since` to when this view was read.
+    pub waited_seconds: i64,
+    /// What it waits for: the owner's reason, or for accepted work, the
+    /// landing commit.
+    pub reason: String,
+    /// The intent's current ChangeSet, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -649,6 +687,11 @@ pub struct Intent {
     pub metadata: Value,
     pub status: String,
     pub created_at: String,
+    /// When something last happened on this intent: a lifecycle change, a
+    /// claim or a lease renewal, a ChangeSet, a validation run (pass or fail,
+    /// whoever ran it), a waiting mark, or an adoption. Assessments are kept
+    /// in their own table and count too. Liveness is measured from this, per
+    /// intent, rather than from the owning agent's last call.
     pub updated_at: String,
     /// Open or coordinating conflicts touching this intent at the moment the
     /// response was produced. Populated on `start_work` responses; absent on
@@ -663,6 +706,13 @@ pub struct IntentDetail {
     pub intent: Intent,
     pub agent: Agent,
     pub open_conflicts: OpenConflicts,
+    /// Set when the intent is finished work waiting on a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_human: Option<WaitingOnHuman>,
+    /// Set when the intent is stopped work, as on a `related_work` entry: the
+    /// time it was last active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_stopped_since: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1353,15 +1403,16 @@ pub struct StatusReport {
     #[serde(default)]
     pub claims_omitted: usize,
     /// OPEN or COORDINATING conflicts that someone can act on: HIGH ones,
-    /// which gate acceptance, and any with an unfinished party whose agent is
-    /// still calling Foremerge or that holds a live claim. HIGH first, then
-    /// most recently detected first.
+    /// which gate acceptance, and any with an attended unfinished party: work
+    /// active within two hours, holding a live claim, or waiting on a human.
+    /// HIGH first, then most recently detected first.
     pub conflicts: Vec<StatusConflict>,
     /// OPEN or COORDINATING conflicts below HIGH where no party is attended:
-    /// each one's agent has gone silent with no live claim, or its work is
-    /// finished. Nobody is there to act on them, so they are counted, not
-    /// listed. They clear when that work is closed with `discard_work`, and
-    /// come back into the list when its agent returns or someone adopts it.
+    /// nothing has happened on each one's intent for two hours and it holds no
+    /// live claim and is not waiting on a human, or its work is finished.
+    /// Nobody is there to act on them, so they are counted, not listed. They
+    /// clear when that work is closed with `discard_work`, and come back into
+    /// the list when there is activity on it again or someone adopts it.
     #[serde(default)]
     pub conflicts_on_stopped_work: usize,
     /// Actionable conflicts left out of `conflicts` by the limit, HIGH ones
@@ -1409,9 +1460,13 @@ pub struct StatusIntentGroup {
     /// How many of them are stranded.
     #[serde(default)]
     pub stranded: usize,
+    /// How many of them are finished work waiting on a person.
+    #[serde(default)]
+    pub waiting_on_human: usize,
     /// At most [`STATUS_LIST_LIMIT`] across all groups together, chosen with
-    /// attended work first (its agent still calling Foremerge, or a live
-    /// claim), in lifecycle order and oldest first, then the rest newest first.
+    /// attended work first (active within two hours, a live claim, or waiting
+    /// on a human), in lifecycle order and oldest first, then the rest newest
+    /// first.
     /// Empty for COMMITTED and DISCARDED, which are history rather than work.
     pub intents: Vec<StatusIntent>,
     /// Intents left out of `intents` by the limit. Zero for COMMITTED and
@@ -1427,11 +1482,16 @@ pub struct StatusIntent {
     pub agent_name: String,
     pub summary: String,
     /// Set when this intent is open but nothing is holding it: it is in a
-    /// state `foremerge work adopt` accepts, every claim has lapsed and its
+    /// state `foremerge work adopt` accepts, every claim has lapsed, nothing
+    /// has happened on it for two hours, it is not waiting on a human, and its
     /// agent has gone silent. The work is not progressing and can be taken
     /// over. It is the same test adoption applies.
     #[serde(default)]
     pub stranded: bool,
+    /// Set when this intent is finished work waiting on a person, with how
+    /// long it has waited. Listed for as long as the wait lasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on_human: Option<WaitingOnHuman>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
