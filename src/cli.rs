@@ -2,7 +2,7 @@ use crate::api::{self, ApiState};
 use crate::db::DATABASE_SCHEMA_VERSION;
 use crate::git;
 use crate::model::*;
-use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, mcp};
+use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, mcp, update};
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -67,6 +67,30 @@ enum Commands {
     Doctor {
         #[arg(long, value_enum)]
         client: Option<ClientArg>,
+        /// Also ask GitHub whether a newer release exists. Off by default,
+        /// because it is a network request; the answer is cached for a day.
+        /// FOREMERGE_CHECK_UPDATES=1 does the same for scripts.
+        #[arg(
+            long,
+            env = "FOREMERGE_CHECK_UPDATES",
+            value_parser = clap::builder::FalseyValueParser::new()
+        )]
+        check_updates: bool,
+    },
+    /// Upgrade this installation to the latest release, or say how to.
+    ///
+    /// Asks GitHub for the latest release (or the mirror named by
+    /// FOREMERGE_RELEASES_URL). A binary from a release archive or install.sh
+    /// is replaced in place on macOS and Linux, and only after the archive's
+    /// SHA-256 matches the .sha256 file published beside it. A binary installed
+    /// by cargo or npm is left to that tool: update prints the command to run.
+    /// On Windows it prints the download link and the steps. It then names the
+    /// agent clients to restart and says whether `foremerge setup` needs to run
+    /// again. It never opens a ledger, and never replaces a development build.
+    Update {
+        /// Report what update would do without changing anything.
+        #[arg(long)]
+        check: bool,
     },
     /// Run the loopback JSON API daemon.
     Daemon {
@@ -1228,7 +1252,10 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 std::process::exit(1);
             }
         }
-        Commands::Doctor { client } => {
+        Commands::Doctor {
+            client,
+            check_updates,
+        } => {
             // Diagnostics are observational: do not create the runtime
             // directory/database or run migrations merely by inspecting it.
             // A read-only open skips migration, and with it the schema check
@@ -1375,7 +1402,18 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 installations,
                 warnings: warnings.clone(),
                 cloud: cloud_diagnostics,
+                // Only on request: the default local workflow makes no
+                // network call, and a diagnostic is no exception.
+                update_check: if check_updates {
+                    Some(update::check_for_update().await)
+                } else {
+                    None
+                },
             };
+            let update_summary = report
+                .update_check
+                .as_ref()
+                .map(update::VersionCheck::summary);
             emit(cli.json, serde_json::to_value(report)?)?;
             for warning in &warnings {
                 eprintln!("warning: {warning}");
@@ -1384,6 +1422,29 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 for warning in &diagnosis.warnings {
                     eprintln!("warning: {warning}");
                 }
+            }
+            if let Some(summary) = update_summary {
+                eprintln!("update check: {summary}");
+            }
+        }
+        Commands::Update { check } => {
+            // Resolved once, before anything can replace the file: on Linux
+            // the running executable's path reads as deleted afterwards.
+            let executable = std::env::current_exe().context("resolve Foremerge executable")?;
+            let executable = executable.canonicalize().unwrap_or(executable);
+            let root = git::discover(&cwd).map_or_else(|_| cwd.clone(), |repo| repo.root);
+            let report = update::update(update::UpdateRequest {
+                binary: executable,
+                root,
+                start: cwd.clone(),
+                clients: ClientArg::All.clients(),
+                dry_run: check,
+            })
+            .await?;
+            if cli.json {
+                emit(true, serde_json::to_value(&report)?)?;
+            } else {
+                write_stdout_line(&update::render(&report))?;
             }
         }
         Commands::Daemon { bind, no_auth } => {
