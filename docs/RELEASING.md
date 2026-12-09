@@ -59,19 +59,41 @@ anything you can run locally.
 
 ## 3. Write the changelog entry
 
-In `CHANGELOG.md`:
+The entries are already written: each feature pull request added a fragment
+under `changelog.d/`, as [`CONTRIBUTING.md`](../CONTRIBUTING.md#changelog-entries)
+describes. Read what they add up to, then fold them into `CHANGELOG.md`:
 
-- Rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh
-  empty `## [Unreleased]` above it.
-- Update the compare links at the bottom of the file:
+```console
+make changelog
+make changelog-release VERSION=<version>
+```
+
+`DATE=<YYYY-MM-DD>` dates the section other than today. The fold refuses, and
+changes nothing, when a fragment is malformed, when `CHANGELOG.md` has anything
+under `## [Unreleased]`, when there are no fragments, or when `<version>`
+already has a section. Otherwise it:
+
+- adds `## [<version>] - <date>` directly under an empty `## [Unreleased]`,
+  with a section for each kind of fragment in the order `Added`, `Changed`,
+  `Deprecated`, `Removed`, `Fixed`, `Security`, `Migration`, and within a
+  section the fragments' entries in file-name order;
+- moves the compare links at the bottom of the file forward:
 
   ```
   [Unreleased]: https://github.com/naw103/foremerge/compare/v<version>...HEAD
   [<version>]: https://github.com/naw103/foremerge/compare/v<previous>...v<version>
   ```
 
-Entries describe what changed for someone using Foremerge and why it matters.
-Keep the Keep a Changelog headings (`Added`, `Changed`, `Fixed`, `Removed`).
+- deletes every fragment it folded, keeping `changelog.d/README.md`.
+
+Then finish the section by hand. Write the summary paragraph under the version
+heading, as earlier releases have: what kind of release it is, whether it needs
+a migration, and its headline changes. Reorder entries within a section where
+file-name order does not read well, and tighten wording. Entries describe what
+changed for someone using Foremerge and why it matters.
+
+`git status` should now show `CHANGELOG.md` modified and every fragment
+deleted, and `cargo test --test changelog_fragments` should pass.
 
 ## 4. Bump every file that carries the version
 
@@ -126,10 +148,11 @@ was built against, stays where it is.
 
 ## 5. Commit the bump on its own
 
-The release commit must be mechanical. It contains the version bumps and the
-changelog dating, and no behavior change. A commit titled `Release <version>`
-that also carries source edits means no reader can trust the version bump at a
-glance, and a bisect that lands on it cannot tell which half broke.
+The release commit must be mechanical. It contains the version bumps, the folded
+changelog and the deleted fragments, and no behavior change. A commit titled
+`Release <version>` that also carries source edits means no reader can trust the
+version bump at a glance, and a bisect that lands on it cannot tell which half
+broke.
 
 If a fix is still needed, land it as its own commit first, then bump.
 
@@ -148,8 +171,9 @@ Merge with rebase so `main` stays linear; it has no merge commits and should kee
 it that way.
 
 Changelog entries themselves are not written here. They land in the feature pull
-requests under `Unreleased`, per
-[`CONTRIBUTING.md`](../CONTRIBUTING.md); step 3 only dates them.
+requests as fragments under `changelog.d/`, per
+[`CONTRIBUTING.md`](../CONTRIBUTING.md#changelog-entries); step 3 only folds
+and dates them.
 
 ## 7. Tag
 
