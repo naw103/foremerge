@@ -12,6 +12,7 @@ pub mod checks;
 pub mod cli;
 pub mod conflict;
 pub mod db;
+mod demo;
 pub mod exclusions;
 pub mod git;
 pub mod integrations;

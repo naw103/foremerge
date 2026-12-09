@@ -19,6 +19,95 @@ static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 const MAX_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Repository-locating and configuration variables that an isolated Git
+/// leaves out (`git rev-parse --local-env-vars`, plus the configuration ones).
+const ISOLATED_ENV_REMOVED: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_NAMESPACE",
+];
+
+/// Paths an isolated Git reads in place of the user's configuration and
+/// hooks. Neither needs to exist: Git reads a missing configuration file as
+/// empty and finds no hooks in a missing directory.
+#[derive(Debug, Clone)]
+struct Isolation {
+    no_config: PathBuf,
+    no_hooks: PathBuf,
+}
+
+static ISOLATION: std::sync::RwLock<Option<Isolation>> = std::sync::RwLock::new(None);
+
+/// Run every Git command this crate starts, until the guard is dropped,
+/// without the user's global or system configuration, hooks, or
+/// repository-locating environment.
+///
+/// `foremerge demo` uses it so that a global `core.fsmonitor` command, a
+/// global hooks directory or a signing requirement cannot run during its
+/// sandboxed scenario, in the commands the service runs as well as its own.
+/// It works through each command's own environment and arguments, never the
+/// process environment, but it applies to the whole process while held, so
+/// it is for a process doing nothing else, such as `foremerge demo`.
+pub fn isolate(no_config: PathBuf, no_hooks: PathBuf) -> IsolationGuard {
+    if let Ok(mut slot) = ISOLATION.write() {
+        *slot = Some(Isolation {
+            no_config,
+            no_hooks,
+        });
+    }
+    IsolationGuard { _private: () }
+}
+
+/// Ends [`isolate`] when dropped.
+#[must_use = "isolation ends when the guard is dropped"]
+pub struct IsolationGuard {
+    _private: (),
+}
+
+impl Drop for IsolationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ISOLATION.write() {
+            *slot = None;
+        }
+    }
+}
+
+/// A `git` command, isolated while [`isolate`] is in effect. Every Git
+/// command in this module starts here.
+fn command() -> Command {
+    let mut command = Command::new("git");
+    let isolation = ISOLATION.read().ok().and_then(|slot| slot.clone());
+    if let Some(isolation) = isolation {
+        command
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", isolation.no_hooks.display()))
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &isolation.no_config)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for name in ISOLATED_ENV_REMOVED {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoContext {
     pub root: PathBuf,
@@ -51,7 +140,7 @@ pub struct SymbolInference {
 }
 
 pub fn available() -> bool {
-    Command::new("git").arg("--version").output().is_ok()
+    command().arg("--version").output().is_ok()
 }
 
 /// Whether anything at or above `start` could make it a repository: a `.git`
@@ -271,7 +360,7 @@ pub fn first_parent(worktree: impl AsRef<Path>, commit: &str) -> Result<Option<S
 /// The empty tree object id in this repository's object format, used as the
 /// diff base for a root commit.
 pub fn empty_tree_id(worktree: impl AsRef<Path>) -> Result<String> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree.as_ref())
         .args(["hash-object", "-t", "tree", "--stdin"])
@@ -457,7 +546,7 @@ pub fn count_commits_since(
 }
 
 pub fn is_ancestor(worktree: impl AsRef<Path>, ancestor: &str, descendant: &str) -> Result<bool> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree.as_ref())
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -782,7 +871,7 @@ fn line_merge_contains(
     // `merge-file` exits with the number of conflicts, or a negative status
     // for an error such as a binary input. Only a clean merge can show
     // containment, so every other status is a refusal.
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree)
         .args(["merge-file", "-p", "-q"])
@@ -847,7 +936,7 @@ fn blob_bytes(worktree: &Path, blob: &str) -> Result<Option<Vec<u8>>> {
 
 /// Every merge base of two commits; empty when they share no history.
 fn merge_bases(worktree: &Path, first: &str, second: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree)
         .args(["merge-base", "--all", first, second])
@@ -945,7 +1034,7 @@ enum Bounded {
 /// A Git command's stdout, stopping at `max_bytes`. A failure carries Git's
 /// stderr.
 fn git_output_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<Bounded> {
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -992,7 +1081,7 @@ pub fn common_dir_is_shared(first: impl AsRef<Path>, second: impl AsRef<Path>) -
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1007,7 +1096,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
 
 fn git_output_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     const MAX_STATUS_BYTES: usize = 16 * 1024 * 1024;
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1053,7 +1142,7 @@ fn hash_git_output(
     digest: &mut Sha256,
     over_budget_hint: &str,
 ) -> Result<u64> {
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1100,7 +1189,7 @@ struct LimitedOutput {
 
 fn git_output_bytes_limited(cwd: &Path, args: &[&str]) -> Result<LimitedOutput> {
     const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1150,7 +1239,7 @@ pub fn tracked_content_contains(worktree: &Path, needle: &str) -> bool {
     if needle.trim().is_empty() {
         return true;
     }
-    Command::new("git")
+    command()
         .arg("-C")
         .arg(worktree)
         .args(["grep", "--ignore-case", "--fixed-strings", "--quiet", "-e"])

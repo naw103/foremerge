@@ -92,6 +92,8 @@ command uses the shown `jq` filter; output is abridged for readability._
 
 ## Quickstart: first conflict in under five minutes
 
+Once it is installed, `foremerge demo` plays the PaymentService example in a
+throwaway sandbox, so you can see a finding before setting anything up.
 
 ### Let your coding agent do it
 

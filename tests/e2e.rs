@@ -13604,3 +13604,409 @@ fn a_recorded_integration_counts_only_while_the_dependency_intent_is_committed()
         "{refused}"
     );
 }
+
+/// Every file below `directory` with its bytes, sorted by path, so a test can
+/// show that a command wrote nothing there.
+fn directory_snapshot(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).expect("read snapshot directory") {
+            let path = entry.expect("read snapshot entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = fs::read(&path).expect("read snapshot file");
+                files.push((path, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn event_count(cwd: &Path) -> usize {
+    cli_success(cwd, None, ["events", "list", "--limit", "10000"])["data"]
+        .as_array()
+        .expect("events list returns an array")
+        .len()
+}
+
+/// Removes a sandbox that `foremerge demo --keep` left, even when an assertion
+/// fails first.
+struct KeptSandbox(PathBuf);
+
+impl Drop for KeptSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The demo is safe to run from anywhere: from inside a repository with a
+/// ledger, and even pointed at that ledger with `--cwd` and `--database`, it
+/// plays the scenario in its own sandbox, removes the sandbox, and leaves the
+/// repository and every byte of its ledger as they were.
+#[test]
+fn demo_reports_the_finding_from_its_own_sandbox_and_leaves_the_current_repository_alone() {
+    let repo = create_repo();
+    let init = cli_success(&repo.root, None, ["init"]);
+    let database = PathBuf::from(data_string(&init, "database"));
+    // Resident work on the demo's own scope: if the demo read this ledger, the
+    // resident intent would appear in its related_work.
+    let resident = register_test_agent(&repo.root, "resident-agent");
+    publish_test_intent(
+        &repo.root,
+        &resident,
+        "resident-task",
+        "Tune PaymentService retries",
+        "symbol:PaymentService=modify",
+    );
+    let events_before = event_count(&repo.root);
+    let ledger_directory = database.parent().expect("ledger directory").to_path_buf();
+    let ledger_before = directory_snapshot(&ledger_directory);
+    let head_before = git(&repo.root, ["rev-parse", "HEAD"]);
+
+    let output = Command::new(foremerge_bin())
+        .current_dir(&repo.root)
+        .arg("--json")
+        .arg("--cwd")
+        .arg(&repo.root)
+        .arg("--database")
+        .arg(&database)
+        .arg("demo")
+        .output()
+        .expect("run foremerge demo");
+    assert!(
+        output.status.success(),
+        "demo failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = parse_cli_json(&output);
+    assert_eq!(value["ok"], true, "{value}");
+    let data = &value["data"];
+
+    // The JSON is a short summary, not the domain objects (Codex review).
+    let finding = &data["finding"];
+    assert_eq!(finding["kind"], "destructive_vs_additive", "{data}");
+    assert_eq!(finding["severity"], "HIGH");
+    assert_eq!(
+        finding["scope"],
+        json!({ "kind": "symbol", "key": "PaymentService" })
+    );
+    assert_eq!(finding["against_agent"], "stripe-agent");
+    assert_eq!(data["verification_policy"], "advisory");
+    for omitted in ["first_publish", "second_publish", "agents", "changeset"] {
+        assert!(
+            data.get(omitted).is_none(),
+            "{omitted} is not in the summary: {data}"
+        );
+    }
+    assert_eq!(data["assessment"]["verdict"], "conflicts");
+    assert_eq!(data["acceptance"]["accepted"], false);
+    assert_eq!(data["acceptance"]["code"], "BLOCKING_CONFLICT");
+    assert_eq!(data["ignored_options"], json!(["--cwd", "--database"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ignores --cwd and --database"),
+        "the ignored options are named on stderr: {stderr}"
+    );
+
+    let sandbox = PathBuf::from(data["sandbox"].as_str().expect("sandbox path"));
+    assert_eq!(data["sandbox_removed"], true);
+    assert!(
+        !sandbox.exists(),
+        "the sandbox is removed: {}",
+        sandbox.display()
+    );
+    assert!(
+        sandbox
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("foremerge-demo-")),
+        "{}",
+        sandbox.display()
+    );
+    assert!(
+        data["database"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).starts_with(&sandbox)),
+        "the demo's store lives in its sandbox: {data}"
+    );
+    let repo_root = repo.root.canonicalize().expect("resolve repository");
+    assert!(!sandbox.starts_with(&repo_root));
+
+    assert_eq!(
+        directory_snapshot(&ledger_directory),
+        ledger_before,
+        "the demo changed the current repository's ledger directory"
+    );
+    assert_eq!(event_count(&repo.root), events_before);
+    assert_eq!(git(&repo.root, ["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        git(
+            &repo.root,
+            ["status", "--porcelain", "--untracked-files=all"]
+        ),
+        ""
+    );
+}
+
+#[test]
+fn demo_keep_leaves_the_sandbox_and_says_where_it_is_and_how_to_explore_it() {
+    let outside = tempfile::tempdir().expect("create a directory outside any repository");
+    let output = Command::new(foremerge_bin())
+        .current_dir(outside.path())
+        .args(["demo", "--keep"])
+        .output()
+        .expect("run foremerge demo --keep");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "demo --keep failed\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sandbox = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Kept the sandbox at "))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("no kept sandbox path in:\n{stdout}"));
+    let _cleanup = KeptSandbox(sandbox.clone());
+
+    assert!(
+        sandbox
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("foremerge-demo-")),
+        "{}",
+        sandbox.display()
+    );
+    let ledger = sandbox
+        .join("repo")
+        .join(".git")
+        .join("foremerge")
+        .join("state.sqlite3");
+    assert!(ledger.is_file(), "the kept sandbox holds its store");
+    assert!(
+        stdout.contains(&format!("cd {}", sandbox.join("repo").display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  foremerge status"), "{stdout}");
+    assert!(stdout.contains("  foremerge intent show int_"), "{stdout}");
+    assert!(!stdout.contains("Removed the sandbox"), "{stdout}");
+
+    let high: i64 = Connection::open_with_flags(&ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open the kept store read-only")
+        .query_row(
+            "SELECT COUNT(*) FROM conflicts WHERE severity = 'HIGH' AND status = 'OPEN'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count open HIGH conflicts");
+    assert_eq!(high, 1, "the kept store still holds the finding");
+}
+
+#[test]
+fn demo_text_names_the_finding_with_its_severity_and_removes_the_sandbox() {
+    let outside = tempfile::tempdir().expect("create a directory outside any repository");
+    let output = Command::new(foremerge_bin())
+        .current_dir(outside.path())
+        .arg("demo")
+        .output()
+        .expect("run foremerge demo");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "demo failed\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("HIGH  destructive_vs_additive  symbol:PaymentService  FM-C001"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("PaymentProvider"), "{stdout}");
+    assert!(stdout.contains("BLOCKING_CONFLICT"), "{stdout}");
+    assert!(stdout.contains("Removed the sandbox."), "{stdout}");
+    assert!(!stdout.contains('\u{2014}'), "no em dashes: {stdout}");
+    let sandbox = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Sandbox: "))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("no sandbox path in:\n{stdout}"));
+    assert!(
+        !sandbox.exists(),
+        "the sandbox is removed: {}",
+        sandbox.display()
+    );
+}
+
+/// Codex review of I-030: the caller's global Git configuration never runs a
+/// command during the demo, in the Git the service runs as well as the
+/// demo's own: no `core.fsmonitor` command and no hook from a global hooks
+/// directory. Control: the same configuration does run for an ordinary
+/// `git status`, so the canary is live.
+#[cfg(unix)]
+#[test]
+fn demo_never_runs_the_callers_global_git_hooks_or_fsmonitor() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().expect("create a home for the canary");
+    let marker = home.path().join("ran");
+    let executable = |path: &Path, body: String| {
+        fs::write(path, body).expect("write a canary script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    };
+    let fsmonitor = home.path().join("fsmonitor.sh");
+    executable(
+        &fsmonitor,
+        format!("#!/bin/sh\necho fsmonitor >> '{}'\n", marker.display()),
+    );
+    let hooks = home.path().join("hooks");
+    fs::create_dir(&hooks).expect("create the hooks directory");
+    for hook in [
+        "reference-transaction",
+        "pre-commit",
+        "post-commit",
+        "post-checkout",
+        "post-index-change",
+    ] {
+        executable(
+            &hooks.join(hook),
+            format!("#!/bin/sh\necho {hook} >> '{}'\n", marker.display()),
+        );
+    }
+    let config = home.path().join("gitconfig");
+    fs::write(
+        &config,
+        format!(
+            "[core]\n\tfsmonitor = {}\n\thooksPath = {}\n",
+            fsmonitor.display(),
+            hooks.display()
+        ),
+    )
+    .expect("write the canary configuration");
+
+    let control = create_repo();
+    let status = Command::new("git")
+        .current_dir(&control.root)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("run git status");
+    assert!(status.status.success());
+    assert!(marker.exists(), "control: the canary runs for ordinary Git");
+    fs::remove_file(&marker).expect("reset the marker");
+
+    let outside = tempfile::tempdir().expect("create a directory outside any repository");
+    let output = Command::new(foremerge_bin())
+        .current_dir(outside.path())
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .args(["--json", "demo"])
+        .output()
+        .expect("run foremerge demo");
+    assert!(
+        output.status.success(),
+        "demo failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "global Git configuration ran during the demo: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// The demo refuses an environment that would point Git, or the sandbox
+/// itself, at a real repository, and a failure partway through still removes
+/// the sandbox.
+#[test]
+fn demo_refuses_an_environment_aimed_at_a_repository_and_cleans_up_when_it_fails() {
+    let repo = create_repo();
+    let init = cli_success(&repo.root, None, ["init"]);
+    let database = PathBuf::from(data_string(&init, "database"));
+    let ledger_directory = database.parent().expect("ledger directory").to_path_buf();
+    let ledger_before = directory_snapshot(&ledger_directory);
+    let outside = tempfile::tempdir().expect("create a directory outside any repository");
+    let demo = |envs: &[(&str, &Path)]| {
+        let mut command = Command::new(foremerge_bin());
+        command.current_dir(outside.path()).args(["--json", "demo"]);
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        let output = command.output().expect("run foremerge demo");
+        assert!(
+            !output.status.success(),
+            "demo unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let value = parse_cli_json(&output);
+        assert_eq!(value["ok"], false, "{value}");
+        value["error"].clone()
+    };
+
+    let git_dir = repo.root.join(".git");
+    let refused = demo(&[("GIT_DIR", git_dir.as_path())]);
+    assert_eq!(refused["code"], "INVALID_INPUT", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("GIT_DIR")),
+        "{refused}"
+    );
+
+    // A temporary directory inside a repository would put the sandbox in that
+    // repository's working tree.
+    let inside = repo.root.join("scratch");
+    fs::create_dir(&inside).expect("create a directory inside the repository");
+    let refused = demo(&[
+        ("TMPDIR", inside.as_path()),
+        ("TMP", inside.as_path()),
+        ("TEMP", inside.as_path()),
+    ]);
+    assert_eq!(refused["code"], "INVALID_INPUT", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("inside the Git repository")),
+        "{refused}"
+    );
+    assert_eq!(
+        fs::read_dir(&inside).expect("read scratch").count(),
+        0,
+        "nothing was written inside the repository"
+    );
+    fs::remove_dir(&inside).expect("remove scratch");
+
+    // With no Git on PATH the demo fails after creating its sandbox, and the
+    // sandbox goes with it.
+    let temp_root = tempfile::tempdir().expect("create a temporary root");
+    let no_tools = tempfile::tempdir().expect("create an empty PATH directory");
+    let failed = demo(&[
+        ("TMPDIR", temp_root.path()),
+        ("TMP", temp_root.path()),
+        ("TEMP", temp_root.path()),
+        ("PATH", no_tools.path()),
+    ]);
+    assert!(
+        failed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Git on PATH")),
+        "{failed}"
+    );
+    assert_eq!(
+        fs::read_dir(temp_root.path())
+            .expect("read temporary root")
+            .count(),
+        0,
+        "the failed demo removed its sandbox"
+    );
+
+    assert_eq!(directory_snapshot(&ledger_directory), ledger_before);
+    assert_eq!(
+        git(
+            &repo.root,
+            ["status", "--porcelain", "--untracked-files=all"]
+        ),
+        ""
+    );
+}
