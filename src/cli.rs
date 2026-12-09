@@ -869,6 +869,18 @@ enum ChangeSetCommand {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Run a registered check on Git's merge of two ChangeSets' candidate
+    /// commits, in a throwaway checkout, and record the result naming both.
+    /// Evidence only: it changes neither ChangeSet and does not gate
+    /// acceptance. A merge that conflicts is reported without running the
+    /// check.
+    ValidatePair {
+        changeset_id: String,
+        other_changeset_id: String,
+        /// Name of a check registered with `foremerge checks set`.
+        #[arg(long)]
+        check: String,
+    },
     /// Pin a validated, clean candidate as `refs/foremerge/accepted/<id>`.
     Accept {
         changeset_id: String,
@@ -3074,6 +3086,18 @@ async fn execute_service(
                         timeout_seconds,
                     },
                 )
+                .await?,
+        )?,
+        Commands::Changeset(ChangeSetCommand::ValidatePair {
+            changeset_id,
+            other_changeset_id,
+            check,
+        }) => serde_json::to_value(
+            service
+                .validate_pair(PairValidationRequest {
+                    changeset_ids: [changeset_id, other_changeset_id],
+                    check,
+                })
                 .await?,
         )?,
         Commands::Changeset(ChangeSetCommand::Accept {

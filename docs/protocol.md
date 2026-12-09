@@ -97,7 +97,7 @@ foremerge intent publish|show|active
 foremerge work claim|query|start|adopt|wait|resume|watch|discard
 foremerge updates [--agent <id>]... [PATH] [--after <cursor>] [--limit <n>]
 foremerge conflicts check|list|detections|resolve
-foremerge changeset publish|show|attempts|validate|accept|commit
+foremerge changeset publish|show|attempts|validate|validate-pair|accept|commit
 foremerge coordinate send|inbox
 foremerge events list|audit
 foremerge graph
@@ -713,6 +713,81 @@ repository without a ledger. See
 Publishing again after `PROVISIONAL` or `VALIDATED` creates a new ChangeSet with
 `supersedes_changeset_id`, marks the previous record `SUPERSEDED`, and returns
 the intent to `PROVISIONAL`.
+
+## Pair validation
+
+Two pieces of work can each pass their own check and still be wrong together:
+one renames something the other has just started to call. Each ChangeSet's own
+validation runs on its own tree, so neither sees it. Pair validation runs a
+trusted named check on Git's merge of the two candidates, before either lands:
+
+```console
+foremerge changeset validate-pair <CHANGESET_ID> <OTHER_CHANGESET_ID> --check <name>
+```
+
+1. Both ChangeSets must be `PROVISIONAL`, `VALIDATED` or `ACCEPTED`, belong to
+   different intents, and have been published from a commit. A ChangeSet
+   published with uncommitted changes is refused, because no commit holds
+   what it published. Each side's candidate is its accepted commit once it has
+   one, otherwise the commit it was published from.
+2. The two commits are merged with `git merge-tree --write-tree`, which needs
+   Git 2.38 or newer. That is Git's own merge, with the repository's merge
+   configuration and drivers; Git chooses the merge base as `git merge`
+   would. Nothing checked out anywhere changes.
+3. If the merge conflicts, that is the result, `MERGE_CONFLICT`, with the
+   conflicting paths. The check does not run.
+4. Otherwise the merged tree is recorded as a throwaway commit whose parents
+   are the two candidates, checked out with hooks disabled in a new private
+   directory under the system temporary directory, and the check runs at its
+   root.
+5. The checkout and its worktree registration are removed whatever happened,
+   including a failed or timed-out check and an error, and then the result is
+   recorded. No agent's worktree is read or written.
+
+The check runs under the rules `run_verification` applies. Only a name from
+the trusted registry of the repository the store is bound to is accepted; the
+command never comes from the caller, on the CLI included. It runs at the root
+of the tree it verifies, with the registered timeout, the same bounds on
+output, and its whole process group killed on timeout. It must start with no
+excluded generated files present and must leave the merged tree's fingerprint
+unchanged. A check that changes the tree produces a `STALE` result, kept but
+not authoritative, and the command fails with `STALE_CHANGESET`, as
+`run_verification` does. The checkout is new, so gitignored dependency
+directories and build caches in agents' worktrees are not in it; a check that
+needs them fails here, and every pair pays for a full, cold run.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `PASSED` | The merge is clean and the check passed on it: evidence that the two can coexist, for example behind a `compatible` assessment. |
+| `FAILED` | The merge is clean and the check failed on it: the two disagree, even if each passes alone. |
+| `MERGE_CONFLICT` | Git could not merge the two candidates. The check did not run. |
+| `STALE` | The check changed the merged tree while it ran, so its result says nothing about the merge. |
+
+The result carries its `pvl_` id; both `changesets`, each with its intent,
+agent, status and the `commit` that was merged; the `check` name and
+`command`; `overlap`, which lists every finding recorded between the two
+intents in any status and the `shared_paths` both candidates changed, each
+relative to its own diff base; `merge`, with the merge bases, whether it was
+`clean`, the merged `tree` the check ran on, the throwaway `commit`, and any
+`conflicted_paths`; and `passed`, `exit_code`, the last 16 KiB of `stdout` and
+`stderr`, `duration_ms`, `authoritative`, `stale_reason` and `run_at`.
+
+A pair with no finding and no shared path is still run, and its empty
+`overlap` says so: a check that fails on such a pair is a disagreement that
+conflict detection did not see.
+
+The result is recorded in two places. The event log gets a
+`pair_validation.completed` event whose entity is the `PairValidation` result,
+with no agent id, carrying the result with SHA-256 digests in place of
+`stdout` and `stderr`. The graph gets a `Result` node holding the full result,
+linked from both ChangeSet nodes by `PAIR_VALIDATION` edges.
+
+Pair validation is evidence and does not gate acceptance. It changes neither
+ChangeSet nor intent. A `PASSED` pair does not satisfy either side's
+acceptance gate, which reads only that ChangeSet's own validations, and a
+`FAILED` pair blocks neither. Act on a failure the way you act on a finding:
+assess it, message the other agent, and rescope or resolve. Pair validation is
+available on the CLI only; it has no MCP tool or HTTP route yet.
 
 ## Coordination messages
 

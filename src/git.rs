@@ -1541,6 +1541,422 @@ pub fn tracked_content_contains(worktree: &Path, needle: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether `value` is a full object id (SHA-1 or SHA-256) in Git's lowercase
+/// hexadecimal spelling, rather than a ref name or an abbreviation.
+pub fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A Git command aimed at the repository whose common directory is given,
+/// whatever directory Foremerge runs in.
+///
+/// Pair validation uses this: it reads two candidates and builds a throwaway
+/// checkout, and must not act on any worktree. The variables that could point
+/// Git at another repository, worktree or index are cleared. A Foremerge run
+/// from inside a Git hook inherits them, and a `GIT_INDEX_FILE` naming an
+/// agent's index would have the checkout write into it.
+fn repository_git(common_dir: &Path) -> Command {
+    let common_dir = path_for_git(common_dir);
+    let mut command = Command::new("git");
+    command
+        .arg("--git-dir")
+        .arg(&common_dir)
+        .current_dir(&common_dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null());
+    command
+}
+
+/// A canonical path in the spelling Git accepts. On Windows,
+/// `std::fs::canonicalize` returns a verbatim `\\?\C:\...` path, which is
+/// stripped back to `C:\...`; everywhere else the path is unchanged.
+fn path_for_git(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        if !rest.starts_with(r"UNC\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn repository_output(common_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    repository_git(common_dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("run git {}", args.join(" ")))
+}
+
+fn failure_text(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+/// Confirm that `commit` names a commit present in the repository.
+pub fn require_commit_in(common_dir: &Path, commit: &str) -> Result<()> {
+    if !is_object_id(commit) {
+        bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+    }
+    let output = repository_output(
+        common_dir,
+        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "INVALID_INPUT: commit {commit} is not in this repository; a candidate whose branch was deleted can be garbage collected"
+        );
+    }
+    Ok(())
+}
+
+/// Every merge base of two commits, read through the common directory.
+fn merge_bases_in(common_dir: &Path, first: &str, second: &str) -> Result<Vec<String>> {
+    let output = repository_output(common_dir, &["merge-base", "--all", first, second])?;
+    match output.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()),
+        Some(1) if output.stdout.is_empty() => Ok(Vec::new()),
+        _ => bail!("git merge-base --all failed: {}", failure_text(&output)),
+    }
+}
+
+/// The paths that differ between `from` and `to`, or every path in `to` when
+/// there is no `from`. Configuration that could change the list is pinned the
+/// same way [`content_containment`] pins it.
+pub fn changed_paths_in(common_dir: &Path, from: Option<&str>, to: &str) -> Result<Vec<String>> {
+    for commit in from.into_iter().chain([to]) {
+        if !is_object_id(commit) {
+            bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+        }
+    }
+    let empty_tree;
+    let from = match from {
+        Some(from) => from,
+        None => {
+            let output = repository_output(common_dir, &["hash-object", "-t", "tree", "--stdin"])?;
+            if !output.status.success() {
+                bail!("git hash-object failed: {}", failure_text(&output));
+            }
+            empty_tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            empty_tree.as_str()
+        }
+    };
+    let output = repository_output(
+        common_dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--ignore-submodules=none",
+            from,
+            to,
+            "--",
+        ],
+    )?;
+    if !output.status.success() {
+        bail!("git diff --name-only failed: {}", failure_text(&output));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(display_path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// What merging two commits produced.
+///
+/// Computed by `git merge-tree --write-tree`, Git's own merge with the
+/// repository's merge configuration and drivers, the same merge an integrator
+/// would make. It needs no worktree, so nothing checked out anywhere changes.
+/// Git chooses the merge base, as `git merge` would, including a virtual one
+/// when the history has several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMerge {
+    /// The merge bases of the two commits.
+    pub merge_bases: Vec<String>,
+    /// Whether every path merged without a conflict.
+    pub clean: bool,
+    /// The merged tree. After a conflict it holds conflict markers.
+    pub tree: String,
+    /// The paths that did not merge cleanly; empty for a clean merge.
+    pub conflicted_paths: Vec<String>,
+}
+
+/// Merge two commits without a worktree. Needs Git 2.38 or newer.
+pub fn merge_commits(common_dir: &Path, first: &str, second: &str) -> Result<CommitMerge> {
+    for commit in [first, second] {
+        require_commit_in(common_dir, commit)?;
+    }
+    let merge_bases = merge_bases_in(common_dir, first, second)?;
+    if merge_bases.is_empty() {
+        bail!(
+            "INVALID_INPUT: commits {first} and {second} share no history, so there is no merge to check"
+        );
+    }
+    let output = repository_output(
+        common_dir,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "--no-messages",
+            first,
+            second,
+        ],
+    )?;
+    let clean = match output.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        // 129 is Git's usage error, which is what a release without
+        // `--write-tree` answers.
+        Some(129) => bail!(
+            "git merge-tree --write-tree is not supported by this Git; pair validation needs Git 2.38 or newer: {}",
+            failure_text(&output)
+        ),
+        _ => bail!(
+            "git merge-tree --write-tree failed: {}",
+            failure_text(&output)
+        ),
+    };
+    let mut fields = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let tree = fields
+        .next()
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .filter(|tree| is_object_id(tree))
+        .ok_or_else(|| anyhow::anyhow!("git merge-tree --write-tree did not report a tree"))?;
+    let conflicted_paths = if clean {
+        Vec::new()
+    } else {
+        fields
+            .map(display_path)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    Ok(CommitMerge {
+        merge_bases,
+        clean,
+        tree,
+        conflicted_paths,
+    })
+}
+
+/// Record a merged tree as a commit with the given parents, so a checkout of it
+/// looks like the merge an integrator would make.
+///
+/// The identity and dates are fixed, so one tree and one set of parents always
+/// give the same commit id, and nothing from the user's configuration, such as
+/// an identity or commit signing, is needed or used. No ref points at the
+/// commit, so `git gc` prunes it like any other unreachable object.
+pub fn commit_merged_tree(
+    common_dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String> {
+    let mut command = repository_git(common_dir);
+    command.args(["commit-tree", "--no-gpg-sign"]);
+    let mut seen = BTreeSet::new();
+    for parent in parents {
+        if seen.insert(*parent) {
+            command.arg("-p").arg(parent);
+        }
+    }
+    let output = command
+        .arg("-m")
+        .arg(message)
+        .arg(tree)
+        .env("GIT_AUTHOR_NAME", "Foremerge")
+        .env("GIT_AUTHOR_EMAIL", "foremerge@localhost")
+        .env("GIT_AUTHOR_DATE", "1000000000 +0000")
+        .env("GIT_COMMITTER_NAME", "Foremerge")
+        .env("GIT_COMMITTER_EMAIL", "foremerge@localhost")
+        .env("GIT_COMMITTER_DATE", "1000000000 +0000")
+        .output()
+        .context("run git commit-tree")?;
+    if !output.status.success() {
+        bail!("git commit-tree failed: {}", failure_text(&output));
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !is_object_id(&commit) {
+        bail!("git commit-tree did not report a commit id");
+    }
+    Ok(commit)
+}
+
+/// A detached checkout of one commit in a private temporary directory,
+/// registered with the repository only while it exists.
+///
+/// Dropping it removes the checkout and its registration, on every way out of
+/// the code that holds it, errors and cancellation included;
+/// [`TemporaryWorktree::remove`] does the same and reports anything it could
+/// not remove. Hooks are disabled while it is made, so making it runs nothing
+/// but Git. It never touches another worktree or another registration.
+#[derive(Debug)]
+pub struct TemporaryWorktree {
+    common_dir: PathBuf,
+    /// The private directory holding the checkout, created and removed here.
+    root: PathBuf,
+    path: PathBuf,
+    /// `<common dir>/worktrees/<name>`, Git's registration of the checkout.
+    admin_dir: Option<PathBuf>,
+    removed: bool,
+}
+
+impl TemporaryWorktree {
+    pub fn create(common_dir: &Path, commit: &str) -> Result<Self> {
+        if !is_object_id(commit) {
+            bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+        }
+        let name = format!("foremerge-pair-{}", uuid::Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&name);
+        // The checkout is repository source, so the directory is private to
+        // the owner on a shared machine.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&root)
+            .with_context(|| format!("create temporary directory {}", root.display()))?;
+        // Git records the canonical path, and `/tmp` is a symbolic link on
+        // some systems, so name the checkout the way Git will.
+        let root = path_for_git(&std::fs::canonicalize(&root).unwrap_or(root));
+        let mut worktree = Self {
+            common_dir: path_for_git(
+                &std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf()),
+            ),
+            path: root.join(&name),
+            root,
+            admin_dir: None,
+            removed: false,
+        };
+        let hooks = worktree.root.join("no-hooks");
+        std::fs::create_dir(&hooks)
+            .with_context(|| format!("create empty hooks directory {}", hooks.display()))?;
+        let mut hooks_path = std::ffi::OsString::from("core.hooksPath=");
+        hooks_path.push(&hooks);
+        let output = repository_git(&worktree.common_dir)
+            .arg("-c")
+            .arg(hooks_path)
+            .args(["worktree", "add", "--detach", "--quiet"])
+            .arg(&worktree.path)
+            .arg(commit)
+            .output()
+            .context("run git worktree add")?;
+        worktree.admin_dir = worktree.read_admin_dir();
+        if !output.status.success() {
+            bail!(
+                "git worktree add failed for the temporary checkout: {}",
+                failure_text(&output)
+            );
+        }
+        if worktree.admin_dir.is_none() {
+            bail!(
+                "git worktree add did not register the temporary checkout under {}",
+                worktree.common_dir.join("worktrees").display()
+            );
+        }
+        Ok(worktree)
+    }
+
+    /// The root of the checkout.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the checkout and its registration, saying what is left if
+    /// anything could not be removed.
+    pub fn remove(mut self) -> Result<()> {
+        self.cleanup()
+    }
+
+    /// Where the checkout's `.git` file says its registration is, accepted
+    /// only when that is an entry directly under this repository's
+    /// `worktrees` directory.
+    fn read_admin_dir(&self) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.path.join(".git")).ok()?;
+        let location = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        // `worktree.useRelativePaths` writes the location relative to the
+        // checkout.
+        let location = if location.is_absolute() {
+            location
+        } else {
+            self.path.join(location)
+        };
+        let location = std::fs::canonicalize(&location).ok()?;
+        let worktrees = std::fs::canonicalize(self.common_dir.join("worktrees")).ok()?;
+        (location.parent() == Some(worktrees.as_path())).then_some(location)
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        self.removed = true;
+        let mut git_error = None;
+        if self.path.exists() {
+            match repository_git(&self.common_dir)
+                .args(["worktree", "remove", "--force", "--force"])
+                .arg(&self.path)
+                .output()
+            {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => git_error = Some(failure_text(&output)),
+                Err(error) => git_error = Some(error.to_string()),
+            }
+        }
+        // If Git could not remove the registration, remove that one entry,
+        // which is what `git worktree prune` would do for it, without pruning
+        // anything else: another worktree whose directory is merely missing,
+        // on an unmounted disk say, must keep its registration.
+        let mut left = Vec::new();
+        if let Some(admin_dir) = self.admin_dir.as_deref() {
+            if admin_dir.exists() && std::fs::remove_dir_all(admin_dir).is_err() {
+                left.push(admin_dir.display().to_string());
+            }
+        }
+        if self.root.exists() && std::fs::remove_dir_all(&self.root).is_err() {
+            left.push(self.root.display().to_string());
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "CLEANUP_FAILED: the temporary checkout could not be fully removed; remove {} by hand{}",
+            left.join(" and "),
+            git_error
+                .map(|error| format!(" (git worktree remove said: {error})"))
+                .unwrap_or_default()
+        )
+    }
+}
+
+impl Drop for TemporaryWorktree {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2260,5 +2676,208 @@ mod added_line_tests {
                 ..Default::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod pair_merge_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A repository whose `trunk` holds `shared.txt`, plus a branch per entry
+    /// in `branches` that rewrites it, returning each branch's commit.
+    fn pair_repo(branches: &[(&str, &str)]) -> (TempDir, PathBuf, Vec<String>) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "trunk"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&root, &["add", "shared.txt"]);
+        git(&root, &["commit", "-qm", "base"]);
+        let mut commits = Vec::new();
+        for (branch, content) in branches {
+            git(&root, &["checkout", "-q", "-b", branch, "trunk"]);
+            fs::write(root.join("shared.txt"), content).unwrap();
+            git(&root, &["commit", "-qam", branch]);
+            commits.push(git(&root, &["rev-parse", "HEAD"]));
+        }
+        git(&root, &["checkout", "-q", "trunk"]);
+        let common = PathBuf::from(git(
+            &root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        (temp, common, commits)
+    }
+
+    fn registered_worktrees(common: &Path) -> Vec<String> {
+        let output = repository_output(common, &["worktree", "list", "--porcelain"]).unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn two_commits_merge_cleanly_or_name_the_paths_that_conflict() {
+        let (_temp, common, commits) = pair_repo(&[
+            ("first", "ONE\ntwo\nthree\n"),
+            ("second", "one\ntwo\nTHREE\n"),
+            ("third", "uno\ntwo\nthree\n"),
+        ]);
+        let clean = merge_commits(&common, &commits[0], &commits[1]).unwrap();
+        assert!(clean.clean);
+        assert!(clean.conflicted_paths.is_empty());
+        assert_eq!(clean.merge_bases.len(), 1);
+        let merged = git(
+            &common,
+            &["cat-file", "-p", &format!("{}:shared.txt", clean.tree)],
+        );
+        assert_eq!(merged, "ONE\ntwo\nTHREE");
+
+        let conflicted = merge_commits(&common, &commits[0], &commits[2]).unwrap();
+        assert!(!conflicted.clean);
+        assert_eq!(conflicted.conflicted_paths, vec!["shared.txt".to_string()]);
+
+        // Both candidates changed the file, each relative to its own base.
+        assert_eq!(
+            changed_paths_in(&common, Some(&clean.merge_bases[0]), &commits[0]).unwrap(),
+            vec!["shared.txt".to_string()]
+        );
+        assert_eq!(
+            changed_paths_in(&common, None, &commits[0]).unwrap(),
+            vec!["shared.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn commits_with_no_shared_history_or_that_are_not_ids_are_refused() {
+        let (_temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        let empty_tree = String::from_utf8_lossy(
+            &repository_output(&common, &["hash-object", "-t", "tree", "--stdin"])
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let orphan = commit_merged_tree(&common, &empty_tree, &[], "orphan").unwrap();
+        let error = merge_commits(&common, &commits[0], &orphan)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("share no history"), "{error}");
+        for bad in ["HEAD", "--output=/tmp/x", "abc123"] {
+            let error = merge_commits(&common, &commits[0], bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("INVALID_INPUT:"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_throwaway_merge_commit_is_reproducible_and_needs_no_identity() {
+        let (_temp, common, commits) = pair_repo(&[
+            ("first", "ONE\ntwo\nthree\n"),
+            ("second", "one\ntwo\nTHREE\n"),
+        ]);
+        // No identity anywhere: the repository's own is removed, and the test
+        // process may have none either.
+        git(&common, &["config", "--unset", "user.name"]);
+        git(&common, &["config", "--unset", "user.email"]);
+        git(&common, &["config", "commit.gpgsign", "true"]);
+        let merge = merge_commits(&common, &commits[0], &commits[1]).unwrap();
+        let parents = [commits[0].as_str(), commits[1].as_str()];
+        let first = commit_merged_tree(&common, &merge.tree, &parents, "pair").unwrap();
+        let second = commit_merged_tree(&common, &merge.tree, &parents, "pair").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            git(
+                &common,
+                &["rev-parse", &format!("{first}^1"), &format!("{first}^2")]
+            ),
+            format!("{}\n{}", commits[0], commits[1])
+        );
+    }
+
+    #[test]
+    fn a_temporary_worktree_runs_no_hooks_and_leaves_nothing_registered() {
+        let (temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        let marker = temp.path().join("hook-ran");
+        let hook = common.join("hooks").join("post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let before = registered_worktrees(&common);
+
+        let worktree = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let path = worktree.path().to_path_buf();
+        let root = path.parent().unwrap().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(path.join("shared.txt")).unwrap(),
+            "ONE\ntwo\nthree\n"
+        );
+        assert!(registered_worktrees(&common).len() == before.len() + 1);
+        assert!(!marker.exists(), "the post-checkout hook ran");
+        worktree.remove().unwrap();
+        assert!(!root.exists(), "{} was left behind", root.display());
+        assert_eq!(registered_worktrees(&common), before);
+
+        // Dropping it without `remove` cleans up the same way.
+        let dropped = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let root = dropped.path().parent().unwrap().to_path_buf();
+        drop(dropped);
+        assert!(!root.exists());
+        assert_eq!(registered_worktrees(&common), before);
+    }
+
+    #[test]
+    fn cleanup_removes_only_its_own_registration_when_git_cannot() {
+        let (temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        // Another worktree whose directory has gone missing, as on an
+        // unmounted disk: its registration must survive our cleanup.
+        let missing = temp.path().join("elsewhere");
+        git(
+            &common,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                missing.to_str().unwrap(),
+                &commits[0],
+            ],
+        );
+        fs::remove_dir_all(&missing).unwrap();
+        let before = registered_worktrees(&common);
+
+        let worktree = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let root = worktree.path().parent().unwrap().to_path_buf();
+        // Break the checkout so `git worktree remove` refuses it.
+        fs::remove_file(worktree.path().join(".git")).unwrap();
+        worktree.remove().unwrap();
+        assert!(!root.exists());
+        assert_eq!(registered_worktrees(&common), before);
     }
 }
