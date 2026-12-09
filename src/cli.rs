@@ -250,6 +250,12 @@ enum ClientArg {
     Codex,
     Claude,
     Cursor,
+    Gemini,
+    Copilot,
+    #[value(name = "opencode")]
+    OpenCode,
+    Goose,
+    /// Codex, Claude Code and Cursor. Name the other clients one at a time.
     All,
 }
 
@@ -351,10 +357,8 @@ enum CloudCommand {
 impl ClientArg {
     fn name(self) -> &'static str {
         match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Cursor => "cursor",
             Self::All => "all",
+            other => other.clients()[0].name(),
         }
     }
 
@@ -363,6 +367,10 @@ impl ClientArg {
             Self::Codex => vec![integrations::Client::Codex],
             Self::Claude => vec![integrations::Client::Claude],
             Self::Cursor => vec![integrations::Client::Cursor],
+            Self::Gemini => vec![integrations::Client::Gemini],
+            Self::Copilot => vec![integrations::Client::Copilot],
+            Self::OpenCode => vec![integrations::Client::OpenCode],
+            Self::Goose => vec![integrations::Client::Goose],
             Self::All => vec![
                 integrations::Client::Codex,
                 integrations::Client::Claude,

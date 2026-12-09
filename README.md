@@ -186,14 +186,17 @@ whether the registered checks can actually run here, which matters in agent
 worktrees, because dependency directories are usually gitignored and
 `git worktree add` will not create them.
 
-Use `setup codex`, `setup claude`, or `setup cursor` for one client. Setup
-preserves unrelated configuration (including key order in project MCP JSON).
+Use `setup codex`, `setup claude`, or `setup cursor` for one client, and
+`setup gemini`, `setup copilot`, `setup opencode`, or `setup goose` for Gemini
+CLI, GitHub Copilot CLI, OpenCode, or Goose; `setup all` covers the first
+three. Setup preserves unrelated configuration (including key order in project
+MCP JSON).
 Upgrading Foremerge refreshes its own unedited skill file in place, but a skill
 file you edited, or a differing Foremerge MCP entry, is never replaced unless
 you explicitly pass `--force`. `setup all` attempts every client and reports each
-result, exiting nonzero if any failed. The Codex MCP registration is user-level
-and serves every repository, resolved from the directory Codex is started in;
-see [agent client setup](docs/agent-clients.md).
+result, exiting nonzero if any failed. The Codex MCP registration and the Goose
+extension entry are user-level and serve every repository, resolved from the
+directory the client is started in; see [agent client setup](docs/agent-clients.md).
 
 `init` creates local coordination state under the repository's Git common
 directory. It does not change tracked files. The following no-worktree sessions
@@ -583,7 +586,7 @@ repository is linked nothing is sent anywhere. See the
 | [State model](docs/state-model.md) | Which transitions and invariants gate work? |
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
-| [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, and Cursor discover the skill and MCP server? |
+| [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, Cursor, Gemini CLI, Copilot CLI, OpenCode, and Goose discover the skill and MCP server? |
 | [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 23 lifecycle/read tools? |
 | [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |

@@ -1,8 +1,9 @@
 # Agent client setup
 
 Foremerge ships one workflow skill and one stdio MCP server for Codex, Claude
-Code, and Cursor. The skill teaches the coordination lifecycle; MCP gives the
-client typed operations against the repository's shared Foremerge state.
+Code, Cursor, Gemini CLI, GitHub Copilot CLI, OpenCode and Goose. The skill
+teaches the coordination lifecycle; MCP gives the client typed operations
+against the repository's shared Foremerge state.
 
 ## Install one client
 
@@ -12,14 +13,21 @@ Run setup from the Git repository the agents will coordinate:
 foremerge setup codex
 foremerge setup claude
 foremerge setup cursor
+foremerge setup gemini
+foremerge setup copilot
+foremerge setup opencode
+foremerge setup goose
 ```
 
-Or configure all three:
+Or configure Codex, Claude Code and Cursor at once:
 
 ```bash
 foremerge setup all
 foremerge doctor --client all
 ```
+
+`all` still means those three. Name Gemini CLI, Copilot CLI, OpenCode and
+Goose one at a time, so setup writes nothing for a client you do not use.
 
 Setup initializes Foremerge state if needed and reports every file or client
 registration it changed. New MCP entries use an absolute binary and repository
@@ -66,6 +74,10 @@ command exits nonzero if any client failed.
 | Codex | `.codex/skills/foremerge/SKILL.md` | Registered as `foremerge` through `codex mcp add` |
 | Claude Code | `.claude/skills/foremerge/SKILL.md` | Project `.mcp.json` |
 | Cursor | `.cursor/skills/foremerge/SKILL.md` | Project `.cursor/mcp.json` |
+| Gemini CLI | `.gemini/skills/foremerge/SKILL.md` | Project `.gemini/settings.json`, `mcpServers.foremerge` |
+| GitHub Copilot CLI | `.github/skills/foremerge/SKILL.md` | Project `.github/mcp.json`, `mcpServers.foremerge` |
+| OpenCode | `.opencode/skills/foremerge/SKILL.md` | Project `opencode.json`, `mcp.foremerge` |
+| Goose | `.agents/skills/foremerge/SKILL.md` | User-level `config.yaml`, `extensions.foremerge` |
 
 Codex's CLI stores MCP registrations in user-global configuration, not in the
 repository, so Foremerge uses the supported `codex mcp` command rather than
@@ -96,6 +108,74 @@ The source repository also includes portable project templates. Entries created
 in other repositories use an absolute binary and `--cwd` path to avoid
 worktree-dependent launch behavior.
 
+Gemini CLI, Copilot CLI and OpenCode also use project files, and setup follows
+the same rules there: it writes only the `foremerge` entry, in that client's
+own format, with an absolute binary and `--cwd` path, and keeps every other
+key, server and setting in place. All three clients accept comments and
+trailing commas in their JSON. Setup reads such a file, so an entry you added by
+hand counts as configured, but it never rewrites one, because that would drop
+your comments. When the entry is missing or differs, setup stops and prints
+the entry to add by hand, even with `--force`, and doctor says the same rather
+than suggesting a setup that would refuse. A file setup cannot parse at all is
+never rewritten either.
+
+### Gemini CLI
+
+Setup writes `mcpServers.foremerge` with `command` and `args` to
+`.gemini/settings.json`, the project settings file, which takes precedence
+over `~/.gemini/settings.json`, and installs the skill in `.gemini/skills/`,
+Gemini CLI's workspace skill directory. If you have turned on Gemini CLI's
+folder trust, which is off by default, it reads project settings and connects
+to MCP servers only in a folder you have trusted. The entry sets no `trust`, so
+Gemini CLI still asks before each Foremerge tool call unless you allow it.
+
+### GitHub Copilot CLI
+
+Setup writes `.github/mcp.json` with a `local` server and `"tools": ["*"]`,
+and installs the skill in `.github/skills/`. A file that already uses Copilot
+CLI's bare form, where every top-level key is a server, keeps that form: setup
+adds `foremerge` at the top level rather than an `mcpServers` object, which
+would hide the other servers. Copilot CLI loads project servers only after you
+trust the folder.
+
+Copilot CLI also reads the project `.mcp.json` that Claude Code uses, and when
+both files define `foremerge`, the one in `.mcp.json` wins. If that entry is not
+current for this repository, setup and doctor say so and report the client as
+not configured, because Copilot would launch the stale one; `foremerge setup
+claude --force` repairs it. If it is current but has no `type`, they warn:
+every server in Copilot CLI's documentation has one, and adding
+`"type": "stdio"` to that entry works for both clients.
+
+### OpenCode
+
+Setup writes `mcp.foremerge` to `opencode.json` (or to `opencode.jsonc` when
+that is the file the project has) as a `local` server whose `command` array
+holds the binary and its arguments, and installs the skill in
+`.opencode/skills/`. That is OpenCode's V1 layout, which V2 still reads, so
+the entry works with either. A project that already keeps the entry in V2's
+`mcp.servers` keeps it there. A `foremerge` entry in `.opencode/opencode.json`
+overrides the project file, so doctor reports one that is not current.
+
+### Goose
+
+Goose keeps extensions only in its user configuration, `config.yaml` in
+Goose's configuration directory: `~/.config/goose/` (or
+`$XDG_CONFIG_HOME/goose/`) on macOS and Linux, `%APPDATA%\Block\goose\config\`
+on Windows, or `$GOOSE_PATH_ROOT/config/` when that is set. As with Codex, one
+entry serves every repository. It carries no `--cwd`: Goose starts each
+extension in the session's working directory, and the server resolves its
+repository from there. Start Goose inside the repository you want it to
+coordinate. The skill goes in `.agents/skills/`, the project skill directory
+Goose recommends.
+
+Setup never creates `config.yaml`: Goose runs its first-time setup only while
+that file is missing. Run `goose configure` once first; until then setup
+installs the skill and names that step. Setup edits the file in place, adding
+or replacing only the `foremerge` entry under `extensions`, and reads the
+result back before writing it. It reads the layout Goose itself writes and
+refuses anything else with the entry to add by hand, because Goose discards a
+configuration it cannot parse the next time it saves.
+
 ## Verify discovery
 
 Run a targeted diagnostic:
@@ -104,6 +184,10 @@ Run a targeted diagnostic:
 foremerge --json doctor --client claude
 foremerge --json doctor --client cursor
 foremerge --json doctor --client codex
+foremerge --json doctor --client gemini
+foremerge --json doctor --client copilot
+foremerge --json doctor --client opencode
+foremerge --json doctor --client goose
 ```
 
 Each client report separates:
@@ -119,9 +203,10 @@ Foremerge cannot verify the executable.
 
 Restart or reload the client after changing project MCP configuration. Then ask
 it to use Foremerge for parallel work. Codex can explicitly invoke
-`$foremerge`; Claude Code exposes the project skill as `/foremerge`; Cursor
-discovers the project skill from its skills directory and selects it from the
-description when the task matches.
+`$foremerge`; Claude Code exposes the project skill as `/foremerge`; Cursor,
+Gemini CLI, Copilot CLI, OpenCode and Goose discover the project skill from
+their skills directory and select it from the description when the task
+matches.
 
 ## Worktrees and clones
 
@@ -258,7 +343,9 @@ diff before forcing in that case.
 To remove an integration:
 
 - remove only the client's `skills/foremerge` directory;
-- remove only `mcpServers.foremerge` from Claude or Cursor JSON; and
+- remove only `mcpServers.foremerge` from Claude, Cursor, Gemini CLI or
+  Copilot CLI JSON, or `mcp.foremerge` from OpenCode's;
+- remove only `extensions.foremerge` from Goose's `config.yaml`; and
 - run `codex mcp remove foremerge` for Codex.
 
 Do not delete the complete shared client configuration file. Removing client

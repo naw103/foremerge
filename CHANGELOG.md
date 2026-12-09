@@ -336,6 +336,22 @@ changes when they are called out here with a migration note.
   because it is not executable, and `foremerge hooks uninstall` complete it; `setup` never installs it. `record_commit` keeps the recorded commit's
   trailers in `provenance.integration.intent_trailers` and warns with
   `intent_trailer_mismatch` when they name only other intents.
+- `foremerge setup` and `foremerge doctor --client` now cover Gemini CLI
+  (`gemini`), GitHub Copilot CLI (`copilot`), OpenCode (`opencode`) and Goose
+  (`goose`), each with its own MCP format and skill directory:
+  `.gemini/settings.json` and `.gemini/skills/`, `.github/mcp.json` and
+  `.github/skills/`, `opencode.json` and `.opencode/skills/`, and Goose's
+  user-level `config.yaml` with `.agents/skills/`. Setup writes only the
+  `foremerge` entry and keeps everything else, leaves a current entry alone,
+  replaces a differing one only with `--force`, and never rewrites a file it
+  cannot parse. These clients read JSON with comments; setup reads such a file
+  but will not rewrite it, and prints the entry to add by hand instead. The
+  Goose entry is user level and portable, like the Codex registration, and
+  setup never creates Goose's configuration file, so Goose's own first-run
+  setup still runs. Copilot CLI prefers a `foremerge` entry in `.mcp.json` to
+  the one in `.github/mcp.json`, so setup and doctor report one there that is
+  not current. `setup all` still means Codex, Claude Code and Cursor. See
+  [Agent client setup](docs/agent-clients.md).
 
 ### Changed
 
@@ -518,6 +534,8 @@ changes when they are called out here with a migration note.
   An attempt to adopt it back names the adoption too.
 - The `next` hint in `publish_intent` and the duplicate-registration warning
   now point at `adopt_work` as well as `foremerge work adopt`.
+- Setup keeps the permissions of a configuration file it replaces, instead of
+  giving the new file the default ones.
 
 ### Fixed
 
@@ -553,6 +571,7 @@ changes when they are called out here with a migration note.
   (RUSTSEC-2026-0486). The Cloud connector verifies snapshot signatures with
   ed25519-dalek 3 and curve25519-dalek 5.1.0, which carries the fix for
   RUSTSEC-2026-0620.
+
 
 ## [0.7.0] - 2026-11-12
 

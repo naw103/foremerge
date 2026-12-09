@@ -62,6 +62,10 @@ Foremerge writes the client's own native configuration for you:
 foremerge --json setup claude
 foremerge --json setup codex
 foremerge --json setup cursor
+foremerge --json setup gemini
+foremerge --json setup copilot
+foremerge --json setup opencode
+foremerge --json setup goose
 ```
 
 Setup refuses to replace a differing existing entry unless the user explicitly
@@ -173,8 +177,9 @@ foremerge --json status
 A healthy install reports `git_repository: true`, `database_ok: true`, the
 client's MCP entry present, and at least one named check.
 
-`doctor --client all` inspects the clients Foremerge installs natively, which
-today are Claude Code, Codex and Cursor. It cannot see a hand-written entry for
+`doctor --client all` inspects Claude Code, Codex and Cursor; `doctor --client`
+with `gemini`, `copilot`, `opencode` or `goose` inspects the other clients
+Foremerge installs natively. It cannot see a hand-written entry for
 a client it does not know about, so a clean `doctor` is not evidence that a
 Cline entry works. Verify that one through the client itself: ask it to list
 its MCP tools and confirm the Foremerge tools are present. If the client
