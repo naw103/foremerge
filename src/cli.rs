@@ -423,6 +423,19 @@ enum IntentCommand {
     /// Show one intent: summary, task, owning agent, scopes, status, and open
     /// conflict ids.
     Show { intent_id: String },
+    /// Say whether an agent registered to a worktree has an active intent.
+    ///
+    /// Active means any status but ACCEPTED, COMMITTED or DISCARDED, on an
+    /// intent owned by an agent registered with this worktree. A linked
+    /// worktree and the main checkout are different worktrees. Read-only: it
+    /// never creates, initializes or migrates a ledger. It always prints JSON
+    /// and exits 0. When it cannot answer, `active` is null and `unavailable`
+    /// says why, so a hook can stay silent.
+    Active {
+        /// A file or directory in the worktree, which need not exist yet.
+        /// Defaults to --cwd; a relative path resolves against --cwd.
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -922,6 +935,14 @@ async fn execute(cli: Cli) -> Result<Completion> {
         return Ok(Completion::Normal);
     }
     let cwd = cli.cwd.canonicalize().unwrap_or(cli.cwd.clone());
+    // Answered before the database path below is resolved: it finds the
+    // ledger from the worktree it is asked about rather than from --cwd, and
+    // an edit hook runs it before every write, so it skips that lookup.
+    if let Commands::Intent(IntentCommand::Active { path }) = &cli.command {
+        let report = active_intent_report(&cwd, path.as_deref(), cli.database.as_deref());
+        emit(cli.json, serde_json::to_value(report)?)?;
+        return Ok(Completion::Normal);
+    }
     let database = git::resolve_database_path(&cwd, cli.database.as_deref());
     let mut completion = Completion::Normal;
     match cli.command {
@@ -1549,6 +1570,166 @@ fn open_mcp_service(
         mcp::StoreUnavailable::new(error_code(&error), format!("{error:#}"), &database)
             .with_defect_report(&error)
     })
+}
+
+/// Intent statuses that end the work, as `TERMINAL_INTENT_STATES` in
+/// `service.rs` lists them. Every other status is work still under way.
+const ENDED_INTENT_STATUSES: [&str; 3] = ["ACCEPTED", "COMMITTED", "DISCARDED"];
+
+/// The answer to `intent active`.
+#[derive(Debug, Default, serde::Serialize)]
+struct ActiveIntentReport {
+    /// Whether an agent registered to `worktree` has an intent that has not
+    /// ended. Null when Foremerge could not answer; `unavailable` says why.
+    active: Option<bool>,
+    /// The worktree's root, canonicalized, once it is known.
+    worktree: Option<PathBuf>,
+    /// The ledger that was read, once it is known.
+    database: Option<PathBuf>,
+    /// Agents registered with this worktree, in registration order.
+    agent_ids: Vec<String>,
+    /// Their intents that have not ended, oldest first.
+    intent_ids: Vec<String>,
+    unavailable: Option<DoctorError>,
+}
+
+/// Answer `intent active` for the worktree holding `path`, or `cwd`.
+///
+/// It never fails. An edit hook asks this before every write and has to stay
+/// silent whenever Foremerge cannot answer, so every failure becomes
+/// `unavailable` with `active` null rather than an error and a nonzero exit.
+fn active_intent_report(
+    cwd: &Path,
+    path: Option<&Path>,
+    database: Option<&Path>,
+) -> ActiveIntentReport {
+    let mut report = ActiveIntentReport::default();
+    if let Err(error) = find_active_intents(&mut report, cwd, path, database) {
+        report.active = None;
+        report.unavailable = Some(DoctorError {
+            code: error_code(&error),
+            message: format!("{error:#}"),
+        });
+    }
+    report
+}
+
+fn find_active_intents(
+    report: &mut ActiveIntentReport,
+    cwd: &Path,
+    path: Option<&Path>,
+    database: Option<&Path>,
+) -> Result<()> {
+    let target = match path {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => cwd.join(path),
+        None => cwd.to_path_buf(),
+    };
+    // The file an agent is about to write, and even its directory, may not
+    // exist yet. The worktree is the one its nearest existing ancestor is in.
+    let directory = target
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .with_context(|| {
+            format!(
+                "INVALID_INPUT: no existing directory holds {}",
+                target.display()
+            )
+        })?;
+    let (root, common_dir) = worktree_and_common_dir(directory).map_err(|error| {
+        let code = if !git::available() {
+            mcp::GIT_UNAVAILABLE
+        } else if !git::repository_marker_exists(directory) {
+            mcp::NOT_A_REPOSITORY
+        } else {
+            mcp::REPOSITORY_UNREADABLE
+        };
+        anyhow::anyhow!(
+            "{code}: no Git worktree at {}: {error:#}",
+            directory.display()
+        )
+    })?;
+    let root = root.canonicalize().unwrap_or(root);
+    report.worktree = Some(root.clone());
+    let database = match database {
+        Some(database) if database.is_absolute() => database.to_path_buf(),
+        Some(database) => cwd.join(database),
+        None => common_dir.join("foremerge").join("state.sqlite3"),
+    };
+    report.database = Some(database.clone());
+
+    // Opened as `doctor` opens it: read-only, refusing a ledger at any other
+    // schema, and never creating one where there is none.
+    let store = Store::open_existing_read_only(&database)?;
+    store.ensure_current_schema()?;
+    crate::service::ensure_ledger_repository(&database, &common_dir)?;
+    let conn = store.lock()?;
+
+    // Registration stores the canonical worktree root, so the comparison is
+    // canonical too: a symlinked spelling of the same worktree still matches.
+    let mut agents = conn.prepare(
+        "SELECT id, worktree FROM agents WHERE worktree IS NOT NULL
+         ORDER BY registered_at, id",
+    )?;
+    let registered = agents.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for agent in registered {
+        let (id, worktree) = agent?;
+        let worktree = PathBuf::from(worktree);
+        if worktree.canonicalize().unwrap_or(worktree) == root {
+            report.agent_ids.push(id);
+        }
+    }
+    if !report.agent_ids.is_empty() {
+        let mut intents = conn.prepare(
+            "SELECT id, agent_id FROM intents WHERE status NOT IN (?1, ?2, ?3)
+             ORDER BY created_at, id",
+        )?;
+        let open = intents.query_map(ENDED_INTENT_STATUSES, |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for intent in open {
+            let (id, agent_id) = intent?;
+            if report.agent_ids.contains(&agent_id) {
+                report.intent_ids.push(id);
+            }
+        }
+    }
+    report.active = Some(!report.intent_ids.is_empty());
+    Ok(())
+}
+
+/// The root of the worktree holding `directory`, and its Git common
+/// directory, from one `git rev-parse`. `git::discover` also reads the branch
+/// and HEAD, which this query has no use for, at three more Git processes on
+/// every edit the hook sees.
+fn worktree_and_common_dir(directory: &Path) -> Result<(PathBuf, PathBuf)> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ])
+        .output()
+        .context("run git rev-parse")?;
+    if !output.status.success() {
+        bail!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    match (lines.next(), lines.next()) {
+        (Some(root), Some(common_dir)) if !root.is_empty() && !common_dir.is_empty() => {
+            Ok((PathBuf::from(root), PathBuf::from(common_dir)))
+        }
+        _ => bail!("git rev-parse named no worktree root and common directory"),
+    }
 }
 
 async fn execute_service(

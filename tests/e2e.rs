@@ -1593,6 +1593,390 @@ fn a_different_name_in_the_same_worktree_is_not_a_duplicate() {
     );
 }
 
+/// `intent active [PATH]`, run from `cwd`, returning its `data`.
+fn intent_active(cwd: &Path, path: Option<&Path>) -> Value {
+    let mut args: Vec<std::ffi::OsString> = vec!["intent".into(), "active".into()];
+    if let Some(path) = path {
+        args.push(path.into());
+    }
+    cli_success(cwd, None, args)["data"].clone()
+}
+
+fn discard_test_work(cwd: &Path, agent_id: &str, intent_id: &str) {
+    let discarded = cli_success(
+        cwd,
+        None,
+        [
+            "work",
+            "discard",
+            intent_id,
+            "--agent",
+            agent_id,
+            "--reason",
+            "fixture work ends here",
+        ],
+    );
+    assert_eq!(discarded["data"]["status"], "DISCARDED", "{discarded}");
+}
+
+/// The edit-reminder hook asks this before every write, so it has to name the
+/// worktree being edited, count only that worktree's agents, and treat ended
+/// work as no work.
+#[test]
+fn intent_active_answers_for_the_worktree_it_is_asked_about() {
+    let repo = create_repo();
+    cli_success(&repo.root, None, ["init"]);
+    let root = repo.root.canonicalize().expect("canonical repository root");
+    // A file that does not exist yet, in a directory that does not either, is
+    // in the worktree that its nearest existing ancestor is in.
+    let new_file = repo.root.join("src").join("new").join("module.rs");
+
+    let empty = intent_active(&repo.root, Some(&new_file));
+    assert_eq!(empty["active"], false, "{empty}");
+    assert_eq!(empty["worktree"], json!(root));
+    assert_eq!(empty["agent_ids"], json!([]));
+    assert_eq!(empty["intent_ids"], json!([]));
+    assert!(empty["unavailable"].is_null(), "{empty}");
+
+    let alpha = register_test_agent(&repo.root, "alpha");
+    let registered = intent_active(&repo.root, None);
+    assert_eq!(
+        registered["active"], false,
+        "a registered agent with no intent has no work under way: {registered}"
+    );
+    assert_eq!(registered["agent_ids"], json!([alpha]));
+
+    let alpha_intent = publish_test_intent(
+        &repo.root,
+        &alpha,
+        "alpha-task",
+        "Extend the new module",
+        "file:src/new/module.rs=extend",
+    );
+    let active = intent_active(&repo.root, Some(&new_file));
+    assert_eq!(active["active"], true, "{active}");
+    assert_eq!(active["intent_ids"], json!([alpha_intent]));
+
+    // A linked worktree shares the ledger, not the agents registered to the
+    // main checkout.
+    let linked = repo.temp.path().join("linked-worktree");
+    git(
+        &repo.root,
+        vec![
+            "worktree".into(),
+            "add".into(),
+            "--quiet".into(),
+            "-b".into(),
+            "linked-branch".into(),
+            linked.as_os_str().to_owned(),
+            "HEAD".into(),
+        ],
+    );
+    let elsewhere = intent_active(&linked, None);
+    assert_eq!(elsewhere["active"], false, "{elsewhere}");
+    assert_eq!(
+        elsewhere["worktree"],
+        json!(linked.canonicalize().expect("canonical linked worktree"))
+    );
+    assert_eq!(elsewhere["database"], active["database"]);
+    assert_eq!(elsewhere["agent_ids"], json!([]));
+
+    // Several agents in one worktree: an active intent of any one counts.
+    let beta = register_test_agent(&repo.root, "beta");
+    let beta_intent = publish_test_intent(
+        &repo.root,
+        &beta,
+        "beta-task",
+        "Document the beta flow",
+        "file:docs/beta.md=add",
+    );
+    let both = intent_active(&repo.root, None);
+    assert_eq!(both["intent_ids"], json!([alpha_intent, beta_intent]));
+
+    discard_test_work(&repo.root, &alpha, &alpha_intent);
+    let one = intent_active(&repo.root, None);
+    assert_eq!(one["active"], true, "{one}");
+    assert_eq!(one["intent_ids"], json!([beta_intent]));
+
+    discard_test_work(&repo.root, &beta, &beta_intent);
+    let none = intent_active(&repo.root, None);
+    assert_eq!(none["active"], false, "{none}");
+    assert_eq!(none["intent_ids"], json!([]));
+    assert_eq!(none["agent_ids"], json!([alpha, beta]));
+}
+
+/// A hook cannot tell a failed query from an answer unless the answer says
+/// so, and a query that created or migrated a ledger would opt a repository
+/// into coordination, or lock older clients out of it, on every edit.
+#[test]
+fn intent_active_without_a_usable_ledger_says_why_exits_zero_and_changes_nothing() {
+    let repo = create_repo();
+    let runtime = repo.root.join(".git").join("foremerge");
+
+    let output = cli_output(&repo.root, None, ["intent", "active"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer = parse_cli_json(&output);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["active"], Value::Null, "{answer}");
+    assert_eq!(answer["data"]["unavailable"]["code"], "NOT_INITIALIZED");
+    assert!(!runtime.exists(), "the query must not create a ledger");
+
+    // Without --json the answer is still JSON, and still exits 0.
+    let plain = Command::new(foremerge_bin())
+        .arg("--cwd")
+        .arg(&repo.root)
+        .args(["intent", "active"])
+        .output()
+        .expect("run foremerge");
+    assert!(plain.status.success());
+    let plain: Value = serde_json::from_slice(&plain.stdout).expect("plain output is JSON");
+    assert_eq!(plain["unavailable"]["code"], "NOT_INITIALIZED", "{plain}");
+    assert!(!runtime.exists(), "the query must not create a ledger");
+
+    let outside = tempfile::tempdir().expect("create a directory outside any repository");
+    let answer = cli_success(outside.path(), None, ["intent", "active"]);
+    assert_eq!(answer["data"]["active"], Value::Null, "{answer}");
+    assert_eq!(answer["data"]["unavailable"]["code"], "NOT_A_REPOSITORY");
+    assert!(!outside.path().join(".foremerge").exists());
+
+    // A ledger this build would refuse is reported, and left as it was.
+    let database = database_from_doctor(&repo.root);
+    let (_, newer) = stamp_newer_schema(&database);
+    let answer = cli_success(&repo.root, None, ["intent", "active"]);
+    assert_eq!(answer["data"]["active"], Value::Null, "{answer}");
+    assert_eq!(answer["data"]["unavailable"]["code"], "UNSUPPORTED_SCHEMA");
+    assert_eq!(schema_stamp(&database), newer.to_string());
+}
+
+/// The Claude Code plugin loads `hooks/hooks.json` on its own. Naming it in
+/// the manifest as well would load it twice, and remind twice.
+#[test]
+fn the_plugin_registers_the_edit_reminder_for_every_editing_tool() {
+    let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/foremerge");
+    let hooks: Value = serde_json::from_str(
+        &fs::read_to_string(plugin.join("hooks/hooks.json")).expect("read hooks.json"),
+    )
+    .expect("hooks.json is valid JSON");
+    let entry = hooks["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("hooks.json lists PreToolUse hooks")
+        .iter()
+        .find(|entry| entry["hooks"][0]["command"].as_str().is_some())
+        .expect("a PreToolUse command hook");
+    let tools: HashSet<&str> = entry["matcher"]
+        .as_str()
+        .expect("a tool matcher")
+        .split('|')
+        .collect();
+    for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+        assert!(tools.contains(tool), "the matcher must name {tool}");
+    }
+    let command = entry["hooks"][0]["command"].as_str().unwrap_or_default();
+    assert!(
+        command.contains("\"${CLAUDE_PLUGIN_ROOT}/hooks/edit-reminder.sh\""),
+        "the command runs the script shipped in the plugin, quoted: {command}"
+    );
+    assert!(plugin.join("hooks/edit-reminder.sh").is_file());
+
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).expect("read plugin.json"),
+    )
+    .expect("plugin.json is valid JSON");
+    assert!(manifest.get("hooks").is_none(), "{manifest}");
+}
+
+/// PATH without any directory that holds a `foremerge`, so the hook runs the
+/// build under test or finds none, never an installed release.
+#[cfg(unix)]
+fn path_without_foremerge() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|directory| !directory.join("foremerge").exists())
+        .collect()
+}
+
+#[cfg(unix)]
+fn run_edit_reminder(input: &Value, path: &[PathBuf], markers: &Path, off: bool) -> Output {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/foremerge/hooks/edit-reminder.sh");
+    let mut command = Command::new("sh");
+    command
+        .arg(script)
+        .env("PATH", std::env::join_paths(path).expect("join PATH"))
+        .env("TMPDIR", markers)
+        .env_remove("FOREMERGE_DB")
+        .env_remove("FOREMERGE_EDIT_REMINDER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if off {
+        command.env("FOREMERGE_EDIT_REMINDER", "off");
+    }
+    let mut child = command.spawn().expect("run the edit reminder hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(input.to_string().as_bytes())
+        .expect("write hook input");
+    let output = child.wait_with_output().expect("wait for the hook");
+    assert!(
+        output.status.success(),
+        "the hook must never fail the tool call\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+/// Hook input as Claude Code sends it for a Write in `root`. The content holds
+/// a quoted `file_path` of its own, which the script must not read as the
+/// path being written.
+#[cfg(unix)]
+fn write_hook_input(session: &str, root: &Path) -> Value {
+    json!({
+        "session_id": session,
+        "transcript_path": "/dev/null",
+        "cwd": root,
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {
+            "content": "{\"file_path\":\"/somewhere/else\"}\n",
+            "file_path": root.join("src").join("new.rs"),
+        },
+        "tool_use_id": "toolu_fixture",
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn the_edit_reminder_hook_reminds_once_per_session_and_never_blocks() {
+    let repo = create_repo();
+    cli_success(&repo.root, None, ["init"]);
+    let markers = tempfile::tempdir().expect("create a marker directory");
+    let build = foremerge_bin()
+        .parent()
+        .expect("the build directory")
+        .to_path_buf();
+    let with_build: Vec<PathBuf> = std::iter::once(build)
+        .chain(path_without_foremerge())
+        .collect();
+    let root = repo.root.canonicalize().expect("canonical repository root");
+
+    let first = run_edit_reminder(
+        &write_hook_input("session-one", &repo.root),
+        &with_build,
+        markers.path(),
+        false,
+    );
+    let reminder: Value = serde_json::from_slice(&first.stdout).unwrap_or_else(|error| {
+        panic!(
+            "the reminder is one JSON value: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        )
+    });
+    let output = &reminder["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "PreToolUse", "{reminder}");
+    assert!(
+        output.get("permissionDecision").is_none(),
+        "a reminder makes no permission decision: {reminder}"
+    );
+    let context = output["additionalContext"].as_str().expect("a reminder");
+    for expected in [
+        "register_agent",
+        "publish_intent",
+        "foremerge skill",
+        root.to_str().expect("UTF-8 path"),
+    ] {
+        assert!(context.contains(expected), "missing {expected}: {context}");
+    }
+
+    let again = run_edit_reminder(
+        &write_hook_input("session-one", &repo.root),
+        &with_build,
+        markers.path(),
+        false,
+    );
+    assert!(again.stdout.is_empty(), "one reminder per session");
+
+    // A subagent in the same session is reminded once too, here through a
+    // notebook edit, which names its file as notebook_path.
+    let subagent = json!({
+        "session_id": "session-one",
+        "agent_id": "subagent-1",
+        "cwd": repo.root,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "NotebookEdit",
+        "tool_input": { "notebook_path": repo.root.join("analysis.ipynb"), "new_source": "1" },
+    });
+    let sub = run_edit_reminder(&subagent, &with_build, markers.path(), false);
+    assert!(!sub.stdout.is_empty(), "a subagent gets its own reminder");
+    let sub_again = run_edit_reminder(&subagent, &with_build, markers.path(), false);
+    assert!(sub_again.stdout.is_empty());
+
+    let off = run_edit_reminder(
+        &write_hook_input("session-off", &repo.root),
+        &with_build,
+        markers.path(),
+        true,
+    );
+    assert!(
+        off.stdout.is_empty(),
+        "FOREMERGE_EDIT_REMINDER=off silences it"
+    );
+
+    let missing = run_edit_reminder(
+        &write_hook_input("session-missing", &repo.root),
+        &path_without_foremerge(),
+        markers.path(),
+        false,
+    );
+    assert!(missing.stdout.is_empty(), "no foremerge on PATH, no output");
+
+    let mut read = write_hook_input("session-read", &repo.root);
+    read["tool_name"] = json!("Read");
+    let read = run_edit_reminder(&read, &with_build, markers.path(), false);
+    assert!(read.stdout.is_empty(), "only editing tools are reminded");
+
+    let bare = create_repo();
+    let without_ledger = run_edit_reminder(
+        &write_hook_input("session-bare", &bare.root),
+        &with_build,
+        markers.path(),
+        false,
+    );
+    assert!(
+        without_ledger.stdout.is_empty(),
+        "a repository without Foremerge gets no reminder"
+    );
+    assert!(!bare.root.join(".git").join("foremerge").exists());
+
+    let agent = register_test_agent(&repo.root, "declared");
+    publish_test_intent(
+        &repo.root,
+        &agent,
+        "declared-task",
+        "Add the new module",
+        "file:src/new.rs=add",
+    );
+    let declared = run_edit_reminder(
+        &write_hook_input("session-declared", &repo.root),
+        &with_build,
+        markers.path(),
+        false,
+    );
+    assert!(
+        declared.stdout.is_empty(),
+        "declared work needs no reminder: {}",
+        String::from_utf8_lossy(&declared.stdout)
+    );
+}
+
 #[test]
 fn status_renders_one_screen_in_text_and_a_typed_json_envelope() {
     let repo = create_repo();

@@ -180,6 +180,45 @@ Named checks are an interface boundary, not a sandbox. They execute with the
 Foremerge process's local permissions. Review them like any other repository
 automation.
 
+## Remind agents that edit without declaring
+
+Foremerge only sees work that an agent declares, and one agent that skips it
+hides its work from everyone else's conflict check. The Claude Code plugin in
+`plugins/foremerge` ships a `PreToolUse` hook on `Edit`, `Write`, `MultiEdit`
+and `NotebookEdit` that catches this. Hooks run for subagents too. Before an
+edit, the hook asks:
+
+```bash
+foremerge --json intent active <file being edited>
+```
+
+`intent active` reads the ledger read-only and never creates or migrates one.
+It answers whether an agent registered with that file's worktree has an intent
+that is not ACCEPTED, COMMITTED or DISCARDED. A linked worktree and the main
+checkout are different worktrees, and an agent registered without a worktree
+counts for none. When no agent has, the hook adds a short reminder to the
+agent's context naming `register_agent`, `publish_intent` and the skill's
+coordination steps. It reminds once per session and once per subagent, then
+stays silent.
+
+The hook never blocks an edit. It makes no permission decision and exits 0 on
+every path. It prints nothing when `foremerge` is not on `PATH`, when the
+installed release has no `intent active`, when the repository has no Foremerge
+ledger, or when the query cannot answer for any other reason: `intent active`
+then reports `active: null` and the reason in `unavailable`, and still exits 0.
+
+Where work is declared the hook never reminds, so every edit costs one
+`foremerge` process, which runs one `git` process and reads the ledger. After a
+reminder, the session's later edits only check a marker directory under
+`$TMPDIR/foremerge-edit-reminder-<uid>/`.
+
+To turn it off, set `FOREMERGE_EDIT_REMINDER=off` in the environment Claude Code
+runs hooks with, for example under `env` in `.claude/settings.json`. Disabling
+the plugin removes the hook along with its MCP server and skill, and
+`"disableAllHooks": true` turns off every hook. `foremerge setup` installs no
+hooks, so Codex, Cursor and a Claude Code configured by `foremerge setup claude`
+get no reminder.
+
 ## Source clone versus installed binary
 
 A source clone contains native skill and MCP template files so its own agents
