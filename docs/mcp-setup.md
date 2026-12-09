@@ -126,6 +126,7 @@ The complete MVP MCP tool surface is:
 | `run_verification` | Execute a trusted repository check by name |
 | `accept_changeset` | Apply the final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual post-integration Git commit |
+| `adopt_work` | Take over an intent whose agent has stopped, under the same gates as `foremerge work adopt` |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and linked blockers |
 | `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
@@ -168,8 +169,7 @@ At the start of a coding session:
    restarted agent is a new participant and cannot claim its previous intents.
    If an ACTIVE agent with the same name already exists for that worktree, the
    response carries a `warnings` entry naming it; treat that as a signal to
-   adopt the earlier work with `foremerge work adopt` rather than starting
-   again.
+   adopt the earlier work with `adopt_work` rather than starting again.
 2. Call `query_work` for the task or scopes you expect to touch.
 3. Call `publish_intent` before editing files. Read any `warnings`: an intent
    with no scopes can be matched only by its summary. Write a method as
@@ -474,6 +474,39 @@ changes, or before the repository's first commit, is refused with
 `STALE_CHANGESET`: commit the work and publish a revision first. The intent
 ends `DISCARDED` in both forms. `landed_ref` records where the work went. It does not say the work was
 verified, and it never moves a ChangeSet to `ACCEPTED` or `COMMITTED`.
+
+### `adopt_work`
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "reason": "The owning session ended mid-task; continuing its work"
+}
+```
+
+Adoption hands a stopped agent's intent to you, so its work continues
+instead of being duplicated. It calls the same service as
+`foremerge work adopt` and applies the same three gates, none of which can be
+waived: the intent is `INTENT`, `CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`, it
+holds no live claim, and its owner has made no Foremerge call for two hours.
+A failed gate returns `FORBIDDEN` and changes nothing. `reason` is required
+and recorded on the `intent.adopted` event.
+
+An intent with a published ChangeSet is refused with `PUBLISHED_CHANGESET`
+even when all three gates pass. Publishing moves an intent to `PROVISIONAL`,
+where its owner can no longer renew a claim, so finished work waiting on a
+person to review or commit it looks exactly like abandoned work. The refusal
+names the ChangeSet. If you know its owner really stopped, adopt again with
+`"allow_published_changeset": true`; that waives this refusal alone, and the
+event records the ChangeSet you took over.
+
+On success the intent is yours in the status it had, its expired claims are
+released, so call `claim_work` before you edit, and findings that were not
+recorded while it was stopped are recorded now. The previous owner's later
+writes on it, such as `claim_work`, `start_work`, `publish_changeset`,
+`record_assessment` and `discard_work`, are refused with `FORBIDDEN`, and the
+refusal says who adopted it, when, and the reason you gave.
 
 ## Transport smoke test
 

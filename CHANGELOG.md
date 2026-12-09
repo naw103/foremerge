@@ -124,6 +124,12 @@ changes when they are called out here with a migration note.
   a store while retrying it through a function the caller supplies, and
   `StoreUnavailable` has `code()` and `message()`. `run_stdio_unavailable` is
   unchanged: it never retries.
+- `adopt_work` over MCP and `POST /v1/work/{id}/adopt` over the JSON API take
+  over an intent whose agent has stopped. Adoption was reachable only from the
+  CLI, although the MCP setup guide told MCP agents to adopt stopped work
+  rather than duplicate it. Both call the same service as
+  `foremerge work adopt`, with the same three gates (an adoptable state, no
+  live claim, an owner silent for two hours) and the same required reason.
 
 ### Changed
 
@@ -273,6 +279,23 @@ changes when they are called out here with a migration note.
   another binary, `--cwd` or `PATH`. A server that has opened its ledger still
   stops with `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA` when the ledger changes
   under it, and never opens another one.
+- Adoption now refuses an intent that has a published ChangeSet, with
+  `PUBLISHED_CHANGESET` (HTTP `422`) naming the ChangeSet. Such an intent
+  passes the three gates once its lease lapses and its agent goes quiet, which
+  is also what finished work waiting on review looks like, because publishing
+  ends the owner's ability to renew a claim. Pass `--allow-published-changeset`
+  on the CLI, or `allow_published_changeset` over MCP and HTTP, to adopt it
+  anyway. The flag waives this refusal alone, and the `intent.adopted` event
+  then records the ChangeSet as `published_changeset_id`. A script that adopts
+  PROVISIONAL work with `foremerge work adopt` needs the flag now.
+- When an intent has been adopted, its previous owner's writes on it (claim,
+  start, assess, publish a ChangeSet, discard, and resolving its conflicts over
+  MCP) are still refused with `FORBIDDEN`, but the refusal now names the agent
+  that adopted it, when, and the reason it gave. The claim refusal used to tell
+  the previous owner to adopt the intent, which meant taking its own work back.
+  An attempt to adopt it back names the adoption too.
+- The `next` hint in `publish_intent` and the duplicate-registration warning
+  now point at `adopt_work` as well as `foremerge work adopt`.
 
 ### Fixed
 

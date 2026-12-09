@@ -363,6 +363,12 @@ enum WorkCommand {
         /// Recorded on the handover.
         #[arg(long)]
         reason: String,
+        /// Adopt an intent that has a published ChangeSet. Without it such an
+        /// intent is refused, because it may be finished work waiting on
+        /// review. It waives that check alone: the intent still needs no live
+        /// claim and an owner that has fallen silent.
+        #[arg(long)]
+        allow_published_changeset: bool,
     },
     /// Mark your own finished work as waiting on a person, such as a review
     /// or a human commit. It is then never treated as stopped work: findings
@@ -1359,7 +1365,13 @@ async fn execute_service(
             intent_id,
             agent_id,
             reason,
-        }) => serde_json::to_value(service.adopt_intent(&agent_id, &intent_id, &reason)?)?,
+            allow_published_changeset,
+        }) => serde_json::to_value(service.adopt_intent(
+            &agent_id,
+            &intent_id,
+            &reason,
+            allow_published_changeset,
+        )?)?,
         Commands::Work(WorkCommand::Wait {
             intent_id,
             agent_id,

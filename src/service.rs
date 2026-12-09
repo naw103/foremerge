@@ -278,7 +278,7 @@ impl Foremerge {
                     "an agent named '{}' is already registered ACTIVE for this worktree ({}). \
                      This registration is a separate participant and cannot claim that agent's \
                      intents. If this is the same agent restarting, adopt the earlier work with \
-                     `foremerge work adopt` instead of duplicating it.",
+                     adopt_work (CLI: `foremerge work adopt`) instead of duplicating it.",
                     agent.name,
                     existing.join(", ")
                 ));
@@ -512,7 +512,7 @@ impl Foremerge {
         }
         if stopped > 0 {
             steps.push(
-                "Entries with owner_stopped_since are work nobody has touched for two hours. Unless a conflict against one is listed in conflicts, it needs no assessment. If you are continuing that work, take it over with the CLI command `foremerge work adopt` once its agent has stopped calling Foremerge, or ask that agent with coordinate_with_agent, instead of duplicating it.",
+                "Entries with owner_stopped_since are work nobody has touched for two hours. Unless a conflict against one is listed in conflicts, it needs no assessment. If you are continuing that work, take it over with adopt_work (CLI: `foremerge work adopt`) once its agent has stopped calling Foremerge, or ask that agent with coordinate_with_agent, instead of duplicating it.",
             );
         }
         let next = (!steps.is_empty()).then(|| steps.join(" "));
@@ -551,7 +551,21 @@ impl Foremerge {
     /// stopped — a freshly published intent has never held one — so it cannot
     /// be the only gate. Checking the owner's own silence is what stops a
     /// handover from racing an agent between publishing and claiming.
-    pub fn adopt_intent(&self, agent_id: &str, intent_id: &str, reason: &str) -> Result<Intent> {
+    ///
+    /// An intent with a published ChangeSet passes all three gates once its
+    /// lease lapses and its agent goes quiet, which is also exactly what
+    /// finished work waiting on a person looks like: publishing moves the
+    /// intent to PROVISIONAL, where its owner can no longer renew a claim. So
+    /// adoption refuses such an intent with `PUBLISHED_CHANGESET` unless the
+    /// adopter passes `allow_published_changeset`. That check runs last, so the
+    /// flag waives it alone and never one of the three gates.
+    pub fn adopt_intent(
+        &self,
+        agent_id: &str,
+        intent_id: &str,
+        reason: &str,
+        allow_published_changeset: bool,
+    ) -> Result<Intent> {
         let reason = reason.trim();
         if reason.is_empty() {
             bail!("INVALID_INPUT: adopting an intent requires a reason, which is recorded");
@@ -563,6 +577,11 @@ impl Foremerge {
         if intent.agent_id == agent.id {
             bail!("INVALID_INPUT: intent {intent_id} already belongs to this agent");
         }
+        // A previous owner trying to take its work back meets the gates below,
+        // because the adopter is live. Say why the intent is not its own.
+        let lost = adoption_from(&tx, intent_id, &agent.id)?
+            .map(|adoption| format!(" {}", adoption.sentence()))
+            .unwrap_or_default();
         // `INTENT` is adoptable even though `status` never calls it stranded.
         // The two answer different questions: `stranded` flags work that reads
         // as in progress while nothing holds it, which an unclaimed intent
@@ -578,7 +597,7 @@ impl Foremerge {
         // agent is: taking it over would take it from under its reviewer.
         if let Some(waiting) = waiting_on_human(&tx, intent_id)? {
             bail!(
-                "FORBIDDEN: intent {intent_id} is finished work waiting on a person since {}: {}. It has not stopped, so it cannot be adopted. Ask whoever reviews {}'s work whether it still waits; only its owner can end the wait, with `foremerge work resume` (MCP: mark_waiting with waiting false).",
+                "FORBIDDEN: intent {intent_id} is finished work waiting on a person since {}: {}. It has not stopped, so it cannot be adopted. Ask whoever reviews {}'s work whether it still waits; only its owner can end the wait, with `foremerge work resume` (MCP: mark_waiting with waiting false).{lost}",
                 waiting.since,
                 waiting.reason,
                 intent.agent_id
@@ -589,7 +608,7 @@ impl Foremerge {
         // it, whoever ran the check and whatever its agent's last call was.
         if !is_stale(&intent.updated_at) {
             bail!(
-                "FORBIDDEN: intent {intent_id} was last active at {}, within two hours, so its work has not stopped. Wait until it falls quiet, or ask {} to discard the work.",
+                "FORBIDDEN: intent {intent_id} was last active at {}, within two hours, so its work has not stopped. Wait until it falls quiet, or ask {} to discard the work.{lost}",
                 intent.updated_at,
                 intent.agent_id
             );
@@ -603,7 +622,7 @@ impl Foremerge {
         )?;
         if live > 0 {
             bail!(
-                "FORBIDDEN: intent {intent_id} still holds {live} live claim(s); its owner has not stopped. Wait for the leases to expire, or ask that agent to discard the work."
+                "FORBIDDEN: intent {intent_id} still holds {live} live claim(s); its owner has not stopped. Wait for the leases to expire, or ask that agent to discard the work.{lost}"
             );
         }
         let (owner_status, owner_last_seen): (String, String) = tx.query_row(
@@ -613,9 +632,28 @@ impl Foremerge {
         )?;
         if owner_status == "ACTIVE" && !is_stale(&owner_last_seen) {
             bail!(
-                "FORBIDDEN: intent {intent_id} belongs to {}, which last called Foremerge at {owner_last_seen} and is still active; its owner has not stopped. Wait until it falls silent, or ask that agent to discard the work.",
+                "FORBIDDEN: intent {intent_id} belongs to {}, which last called Foremerge at {owner_last_seen} and is still active; its owner has not stopped. Wait until it falls silent, or ask that agent to discard the work.{lost}",
                 intent.agent_id
             );
+        }
+        // Last, so that the flag can only ever waive this check. A ChangeSet
+        // that has not been superseded is the work as its owner left it.
+        let published: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, status, created_at FROM changesets
+                 WHERE intent_id = ?1 AND status <> 'SUPERSEDED'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [intent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((changeset_id, changeset_status, published_at)) = published.as_ref() {
+            if !allow_published_changeset {
+                bail!(
+                    "PUBLISHED_CHANGESET: intent {intent_id} has published ChangeSet {changeset_id} ({changeset_status}, at {published_at}), so it may be finished work waiting on a person to review or commit it, not abandoned work: an intent in review cannot renew its claims, so a lapsed lease and a quiet agent look the same either way. Nothing was transferred. Ask whoever reviews {owner}'s work whether {changeset_id} is still pending. If {owner} really stopped and you are taking the work over, adopt again with allow_published_changeset (CLI: --allow-published-changeset); the other checks still apply.",
+                    owner = intent.agent_id
+                );
+            }
         }
         // Adopting is the adopter acting, so it is evidence the adopter is
         // alive. Without this the handover can complete and leave the work
@@ -644,17 +682,23 @@ impl Foremerge {
         // While its owner was gone, advisory findings against this intent went
         // unrecorded. The adopter is taking on live work and needs them.
         record_missed_findings(&tx, intent_id, &agent.id)?;
+        let mut payload = json!({
+            "previous_agent_id": previous_owner,
+            "adopted_by_agent_id": agent.id,
+            "reason": reason
+        });
+        // Only reachable with the flag: the record says the adopter was told
+        // the work might be waiting on review and took it anyway.
+        if let Some((changeset_id, _, _)) = published {
+            payload["published_changeset_id"] = json!(changeset_id);
+        }
         Store::append_event(
             &tx,
             "intent.adopted",
             "Intent",
             intent_id,
             Some(&agent.id),
-            &json!({
-                "previous_agent_id": previous_owner,
-                "adopted_by_agent_id": agent.id,
-                "reason": reason
-            }),
+            &payload,
         )?;
         let adopted = intent_by_id(&tx, intent_id)?;
         tx.commit()?;
@@ -688,7 +732,13 @@ impl Foremerge {
         let intent = intent_by_id(&tx, &request.intent_id)?;
         let related = intent_by_id(&tx, &request.related_intent_id)?;
         if intent.agent_id != agent.id {
-            bail!("FORBIDDEN: an agent may only assess related work for its own intent");
+            return Err(ownership_refusal(
+                &tx,
+                &intent,
+                &agent.id,
+                "an agent may only assess related work for its own intent",
+                None,
+            )?);
         }
         // Deciding how this intent relates to other work is work on it.
         note_intent_activity(&tx, &intent.id, &agent.id)?;
@@ -825,10 +875,19 @@ impl Foremerge {
         touch_agent(&tx, &agent.id)?;
         let intent = intent_by_id(&tx, &request.intent_id)?;
         if intent.agent_id != agent.id {
-            bail!(
-                "FORBIDDEN: an agent may only claim work for its own intent. If {owner} has stopped, adopt the intent first with `foremerge work adopt`, which is refused while any of its claims are still live.",
-                owner = intent.agent_id
-            );
+            // The advice to adopt is for a third agent. The previous owner of
+            // adopted work gets the adoption named instead, never a suggestion
+            // to take its own work back.
+            return Err(ownership_refusal(
+                &tx,
+                &intent,
+                &agent.id,
+                "an agent may only claim work for its own intent",
+                Some(format!(
+                    "an agent may only claim work for its own intent. If {owner} has stopped, adopt the intent first with adopt_work (CLI: `foremerge work adopt`), which is refused while any of its claims are still live.",
+                    owner = intent.agent_id
+                )),
+            )?);
         }
         for scope in &request.scopes {
             if let Some((key, operation)) = restated_operation(scope) {
@@ -1026,7 +1085,13 @@ impl Foremerge {
         let tx = Store::immediate_tx(&mut conn)?;
         let intent = intent_by_id(&tx, intent_id)?;
         if intent.agent_id != agent_id {
-            bail!("FORBIDDEN: an agent may only start its own intent");
+            return Err(ownership_refusal(
+                &tx,
+                &intent,
+                agent_id,
+                "an agent may only start its own intent",
+                None,
+            )?);
         }
         require_state(&intent.status, &["CLAIMED"], "start work")?;
         touch_agent(&tx, agent_id)?;
@@ -1414,9 +1479,15 @@ impl Foremerge {
             let conn = self.store.lock()?;
             agent = agent_by_id(&conn, &request.agent_id)?;
             intent = intent_by_id(&conn, &request.intent_id)?;
-        }
-        if intent.agent_id != agent.id {
-            bail!("FORBIDDEN: an agent may only publish a ChangeSet for its own intent");
+            if intent.agent_id != agent.id {
+                return Err(ownership_refusal(
+                    &conn,
+                    &intent,
+                    &agent.id,
+                    "an agent may only publish a ChangeSet for its own intent",
+                    None,
+                )?);
+            }
         }
         require_state(
             &intent.status,
@@ -1617,8 +1688,11 @@ impl Foremerge {
         touch_agent(&tx, &agent.id)?;
         let fresh_intent = intent_by_id(&tx, &intent.id)?;
         if fresh_intent.agent_id != agent.id {
+            let reason = adoption_from(&tx, &intent.id, &agent.id)?
+                .map(|adoption| format!(" The adopter's reason: \"{}\".", adoption.reason))
+                .unwrap_or_default();
             bail!(
-                "STATE_RACE: intent {} was adopted by {} while this ChangeSet was being prepared, so {} no longer owns it and nothing was published. Retrying will not help: coordinate with the new owner, or publish a new intent for this work.",
+                "STATE_RACE: intent {} was adopted by {} while this ChangeSet was being prepared, so {} no longer owns it and nothing was published.{reason} Retrying will not help: coordinate with the new owner, or publish a new intent for this work.",
                 intent.id,
                 fresh_intent.agent_id,
                 agent.id
@@ -2735,7 +2809,13 @@ impl Foremerge {
             let conn = self.store.lock()?;
             let intent = intent_by_id(&conn, intent_id)?;
             if intent.agent_id != agent_id {
-                bail!("FORBIDDEN: an agent may only discard its own work");
+                return Err(ownership_refusal(
+                    &conn,
+                    &intent,
+                    agent_id,
+                    "an agent may only discard its own work",
+                    None,
+                )?);
             }
             if TERMINAL_INTENT_STATES.contains(&intent.status.as_str()) {
                 bail!(
@@ -2838,7 +2918,13 @@ impl Foremerge {
         let intent = intent_by_id(&tx, intent_id)?;
         if let Some(agent_id) = actor {
             if intent.agent_id != agent_id {
-                bail!("FORBIDDEN: an agent may only discard its own work");
+                return Err(ownership_refusal(
+                    &tx,
+                    &intent,
+                    agent_id,
+                    "an agent may only discard its own work",
+                    None,
+                )?);
             }
         }
         let rejected_after_acceptance = intent.status == "ACCEPTED";
@@ -3040,6 +3126,23 @@ impl Foremerge {
         let tx = Store::immediate_tx(&mut conn)?;
         let mut conflict = conflict_by_id(&tx, conflict_id)?;
         if parties_only && !conflict_party_agents(&tx, &conflict)?.contains(&request.agent_id) {
+            // An agent whose side of the conflict was adopted was a party
+            // until then, so it is told why it no longer is.
+            for party in [
+                conflict.source_intent_id.as_deref(),
+                Some(conflict.target_intent_id.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(adoption) = adoption_from(&tx, party, &request.agent_id)? {
+                    bail!(
+                        "FORBIDDEN: over MCP a conflict may be resolved only by an agent whose intent is a party to it, and you no longer are. {} Coordinate with {} (coordinate_with_agent), which owns that side of {conflict_id} now, or ask a human operator to resolve it from the CLI",
+                        adoption.sentence(),
+                        intent_by_id(&tx, party)?.agent_id
+                    );
+                }
+            }
             bail!(
                 "FORBIDDEN: over MCP a conflict may be resolved only by an agent whose intent is a party to it, after real agreement; coordinate with the parties via coordinate_with_agent or ask a human operator to resolve it from the CLI"
             );
@@ -5317,6 +5420,97 @@ fn is_stale(last_seen_at: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The handover that took an intent away from one agent, read from its
+/// `intent.adopted` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Adoption {
+    intent_id: String,
+    adopted_by: String,
+    at: String,
+    reason: String,
+}
+
+impl Adoption {
+    /// One sentence addressed to the previous owner: who took the work, when,
+    /// and the reason the adopter recorded.
+    fn sentence(&self) -> String {
+        format!(
+            "Intent {} was adopted from you by {} at {}, with the reason \"{}\".",
+            self.intent_id, self.adopted_by, self.at, self.reason
+        )
+    }
+}
+
+/// The most recent adoption that took `intent_id` from `agent_id`, if one did.
+///
+/// The event log is the only record of a handover: the intent row names only
+/// the current owner. A payload that does not parse is skipped rather than
+/// failing the refusal it would have explained.
+fn adoption_from(conn: &Connection, intent_id: &str, agent_id: &str) -> Result<Option<Adoption>> {
+    let mut statement = conn.prepare(
+        "SELECT payload_json, created_at FROM events
+         WHERE entity_type = 'Intent' AND entity_id = ?1 AND event_type = 'intent.adopted'
+         ORDER BY seq DESC",
+    )?;
+    let rows = statement
+        .query_map([intent_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (payload, at) in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload) else {
+            continue;
+        };
+        if payload["previous_agent_id"].as_str() != Some(agent_id) {
+            continue;
+        }
+        return Ok(Some(Adoption {
+            intent_id: intent_id.to_string(),
+            adopted_by: payload["adopted_by_agent_id"]
+                .as_str()
+                .unwrap_or("another agent")
+                .to_string(),
+            at,
+            reason: payload["reason"].as_str().unwrap_or_default().to_string(),
+        }));
+    }
+    Ok(None)
+}
+
+/// The refusal for a write on an intent the caller does not own.
+///
+/// After an adoption, the previous owner's next write lands here. A bare
+/// ownership error reads to it as a fault, and the claim refusal used to
+/// suggest adopting the intent, which to the previous owner says "adopt your
+/// own work back". When the caller lost this intent to an adoption, the
+/// refusal names the adoption and the agent that owns the work now; otherwise
+/// it is `FORBIDDEN: {otherwise}`, or `FORBIDDEN: {rule}` when no other text is
+/// given.
+fn ownership_refusal(
+    conn: &Connection,
+    intent: &Intent,
+    caller: &str,
+    rule: &str,
+    otherwise: Option<String>,
+) -> Result<anyhow::Error> {
+    let Some(adoption) = adoption_from(conn, &intent.id, caller)? else {
+        return Ok(anyhow::anyhow!(
+            "FORBIDDEN: {}",
+            otherwise.as_deref().unwrap_or(rule)
+        ));
+    };
+    let since = if adoption.adopted_by == intent.agent_id {
+        String::new()
+    } else {
+        format!(" It has since passed to {}.", intent.agent_id)
+    };
+    Ok(anyhow::anyhow!(
+        "FORBIDDEN: {rule}, and this one is no longer yours. {}{since} If you were still working on it, coordinate with {} (coordinate_with_agent) before doing more; for other work, publish a new intent.",
+        adoption.sentence(),
+        intent.agent_id
+    ))
+}
+
 fn agent_by_id(conn: &Connection, id: &str) -> Result<Agent> {
     conn.query_row(
         "SELECT id, name, model, capabilities_json, worktree, git_branch, git_head, status,
@@ -5652,7 +5846,7 @@ mod tests {
         }
 
         let adopted = service
-            .adopt_intent(&rescuer.id, &intent.id, "owner died mid-task")
+            .adopt_intent(&rescuer.id, &intent.id, "owner died mid-task", false)
             .expect("a stranded intent must be adoptable");
         assert_eq!(adopted.agent_id, rescuer.id);
 
@@ -6062,7 +6256,7 @@ mod tests {
         // intent is handed over.
         strand_everything(&service);
         service
-            .adopt_intent(&rescuer.id, &intent.id, "owner stalled mid-publish")
+            .adopt_intent(&rescuer.id, &intent.id, "owner stalled mid-publish", false)
             .expect("a stranded intent must be adoptable");
 
         let error = service
@@ -6072,6 +6266,10 @@ mod tests {
         assert!(message.starts_with("STATE_RACE:"), "{message}");
         assert!(message.contains(&rescuer.id), "{message}");
         assert!(message.contains("adopted"), "{message}");
+        assert!(
+            message.contains("owner stalled mid-publish"),
+            "the refusal carries the adopter's reason: {message}"
+        );
 
         let changesets: i64 = {
             let conn = service.store.lock().unwrap();
@@ -6150,7 +6348,7 @@ mod tests {
 
         strand_everything(&service);
         service
-            .adopt_intent(&rescuer.id, &second_intent.id, "second stalled")
+            .adopt_intent(&rescuer.id, &second_intent.id, "second stalled", false)
             .unwrap();
 
         let resolution = |agent: &Agent| ResolveConflictRequest {
@@ -6161,7 +6359,21 @@ mod tests {
         let error = service
             .resolve_conflict_as_party(&conflict.id, resolution(&second))
             .expect_err("an agent whose intent was adopted is no longer a party");
-        assert!(format!("{error:#}").starts_with("FORBIDDEN:"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.starts_with("FORBIDDEN:"), "{message}");
+        assert!(message.contains("you no longer are"), "{message}");
+        assert!(message.contains(&rescuer.id), "{message}");
+        assert!(message.contains("second stalled"), "{message}");
+        // An agent that was never a party gets the plain refusal.
+        let outsider = register(&service, "outsider");
+        let message = format!(
+            "{:#}",
+            service
+                .resolve_conflict_as_party(&conflict.id, resolution(&outsider))
+                .expect_err("an outsider is not a party")
+        );
+        assert!(message.starts_with("FORBIDDEN:"), "{message}");
+        assert!(!message.contains("adopted from you"), "{message}");
         let still_open = service
             .list_conflicts(None)
             .unwrap()
@@ -6174,6 +6386,159 @@ mod tests {
             .resolve_conflict_as_party(&conflict.id, resolution(&rescuer))
             .expect("the adopter is a party now");
         assert_eq!(resolved.status, "RESOLVED");
+    }
+
+    /// After an adoption every write the previous owner attempts on that
+    /// intent is refused, and the refusal must say it was adopted, by whom,
+    /// when and why. The claim refusal used to tell the previous owner to
+    /// adopt the intent, that is, to take its own work back. An agent that
+    /// never owned the intent still gets the plain refusal and that advice.
+    #[test]
+    fn a_previous_owners_refused_writes_name_the_adoption() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let owner = register(&service, "owner");
+        let rescuer = register(&service, "rescuer");
+        let bystander = register(&service, "bystander");
+        let publish = |agent: &Agent, symbol: &str| {
+            service
+                .publish_intent(PublishIntentRequest {
+                    agent_id: agent.id.clone(),
+                    task: symbol.into(),
+                    summary: format!("Change {symbol}"),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", symbol),
+                        Operation::Modify,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+                .intent
+        };
+        let claim = |agent: &Agent, intent: &Intent| {
+            service.claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: vec![Scope::new("symbol", "greet")],
+                reason: None,
+                lease_seconds: 60,
+            })
+        };
+        let intent = publish(&owner, "greet");
+        let elsewhere = publish(&bystander, "farewell");
+        claim(&owner, &intent).unwrap();
+        strand_everything(&service);
+        service
+            .adopt_intent(&rescuer.id, &intent.id, "owner went quiet mid-task", false)
+            .expect("a stranded intent must be adoptable");
+
+        let names_the_adoption = |what: &str, error: anyhow::Error| {
+            let message = format!("{error:#}");
+            assert!(message.starts_with("FORBIDDEN:"), "{what}: {message}");
+            assert!(
+                message.contains(&format!("adopted from you by {}", rescuer.id)),
+                "{what}: {message}"
+            );
+            assert!(
+                message.contains("owner went quiet mid-task"),
+                "{what}: {message}"
+            );
+            assert!(
+                !message.contains("adopt the intent first"),
+                "{what} must not tell the previous owner to take its work back: {message}"
+            );
+        };
+        names_the_adoption("claim", claim(&owner, &intent).unwrap_err());
+        names_the_adoption(
+            "start",
+            service.start_work(&owner.id, &intent.id).unwrap_err(),
+        );
+        names_the_adoption(
+            "assess",
+            service
+                .record_assessment(RecordAssessmentRequest {
+                    agent_id: owner.id.clone(),
+                    intent_id: intent.id.clone(),
+                    related_intent_id: elsewhere.id.clone(),
+                    verdict: AssessmentVerdict::Compatible,
+                    rationale: "different symbols".into(),
+                    action: AssessmentAction::Proceeding,
+                })
+                .unwrap_err(),
+        );
+        names_the_adoption(
+            "publish",
+            service
+                .publish_changeset(changeset_request(
+                    &owner,
+                    &intent,
+                    std::path::Path::new("/nonexistent"),
+                ))
+                .unwrap_err(),
+        );
+        names_the_adoption(
+            "discard",
+            service
+                .discard_work(&owner.id, &intent.id, "giving up")
+                .unwrap_err(),
+        );
+        names_the_adoption(
+            "discard as landed",
+            service
+                .close_landed_work(&owner.id, &intent.id, "landed", "HEAD")
+                .unwrap_err(),
+        );
+        // Taking it back is refused by the gates, because the adopter is live,
+        // and that refusal names the adoption too.
+        let back = format!(
+            "{:#}",
+            service
+                .adopt_intent(&owner.id, &intent.id, "it was mine", false)
+                .unwrap_err()
+        );
+        assert!(back.contains("has not stopped"), "{back}");
+        assert!(back.contains("adopted from you by"), "{back}");
+
+        // The negative control: an agent that never owned the intent.
+        let plain = format!("{:#}", claim(&bystander, &intent).unwrap_err());
+        assert!(plain.starts_with("FORBIDDEN:"), "{plain}");
+        assert!(plain.contains("adopt the intent first"), "{plain}");
+        assert!(!plain.contains("adopted from you"), "{plain}");
+        assert_eq!(
+            service.get_intent(&intent.id).unwrap().agent_id,
+            rescuer.id,
+            "refused writes change nothing"
+        );
+
+        // A second handover: the first owner hears who took it from it and
+        // who holds it now, and the first adopter hears about the second.
+        let heir = register(&service, "heir");
+        strand_everything(&service);
+        service
+            .adopt_intent(&heir.id, &intent.id, "rescuer stopped too", false)
+            .unwrap();
+        let first = format!(
+            "{:#}",
+            service.start_work(&owner.id, &intent.id).unwrap_err()
+        );
+        assert!(
+            first.contains(&format!("adopted from you by {}", rescuer.id)),
+            "{first}"
+        );
+        assert!(
+            first.contains(&format!("since passed to {}", heir.id)),
+            "{first}"
+        );
+        let second = format!(
+            "{:#}",
+            service.start_work(&rescuer.id, &intent.id).unwrap_err()
+        );
+        assert!(
+            second.contains(&format!("adopted from you by {}", heir.id)),
+            "{second}"
+        );
+        assert!(second.contains("rescuer stopped too"), "{second}");
     }
     use super::*;
 
@@ -7789,7 +8154,12 @@ mod tests {
         );
 
         service
-            .adopt_intent(&rescuer.id, &abandoned.id, "owner finished without closing")
+            .adopt_intent(
+                &rescuer.id,
+                &abandoned.id,
+                "owner finished without closing",
+                false,
+            )
             .unwrap();
         assert!(
             stopped_work_conflicts_between(&service, &mine.id, &abandoned.id) > 0,
@@ -7947,7 +8317,7 @@ mod tests {
         // Nobody can take it from under its reviewer.
         let refused = error_text(
             service
-                .adopt_intent(&rescuer.id, &waiting.id, "looks abandoned")
+                .adopt_intent(&rescuer.id, &waiting.id, "looks abandoned", false)
                 .unwrap_err(),
         );
         assert!(refused.starts_with("FORBIDDEN:"), "{refused}");
@@ -7995,7 +8365,12 @@ mod tests {
         assert!(shown.waiting_on_human.is_none());
         assert!(shown.owner_stopped_since.is_some());
         service
-            .adopt_intent(&rescuer.id, &waiting.id, "owner finished without closing")
+            .adopt_intent(
+                &rescuer.id,
+                &waiting.id,
+                "owner finished without closing",
+                false,
+            )
             .expect("resumed work that stopped again is adoptable");
     }
 

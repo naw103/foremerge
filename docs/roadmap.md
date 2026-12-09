@@ -15,8 +15,9 @@ The current local release establishes the core thesis on one developer machine:
   Result → Decision → Provenance graph;
 - advisory semantic claims rather than hard locks, whose leases renew when the
   scope is claimed again; an intent stranded by an agent that stopped can be
-  taken over with `work adopt` once that agent has gone silent and its claims
-  have lapsed;
+  taken over with `work adopt` or `adopt_work` once that agent has gone silent
+  and its claims have lapsed, and one with a published ChangeSet only when the
+  adopter says so explicitly;
 - declared scope operations (`add`, `extend`, `modify`, `replace`, `remove`,
   `rename`, `migrate`), so a finding compares two stated operations on one
   stated scope instead of reading a summary for verbs;
@@ -28,7 +29,7 @@ The current local release establishes the core thesis on one developer machine:
 - deterministic intent-conflict and duplicate-work warnings, `related_work` on
   publish, and `record_assessment` for the agent's own verdict, rationale, and
   action;
-- MCP, CLI, and versioned JSON API access to the same service, across 18 MCP
+- MCP, CLI, and versioned JSON API access to the same service, across 19 MCP
   tools whose descriptions and parameters are documented and size-budgeted;
 - verification-gated ChangeSet acceptance, where MCP and the HTTP validate
   endpoint run only a check registered by name, at the root of the ChangeSet's
@@ -62,7 +63,7 @@ validation must leave the target Git ref unchanged.
 
 ## Next: protocol fidelity and integrations
 
-- Publish versioned JSON Schemas for events, entities, and all 18 MCP
+- Publish versioned JSON Schemas for events, entities, and all 19 MCP
   tools.
 - Add export/import and migration tooling for local provenance.
 - Add language adapters for symbols and references while retaining manual scopes

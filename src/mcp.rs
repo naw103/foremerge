@@ -1035,6 +1035,15 @@ struct AcceptChangeSetToolRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdoptWorkToolRequest {
+    agent_id: String,
+    intent_id: String,
+    reason: String,
+    #[serde(default)]
+    allow_published_changeset: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct DiscardWorkToolRequest {
     agent_id: String,
     intent_id: String,
@@ -1216,6 +1225,22 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
                                 allow_unverified: false,
                                 override_reason: None,
                             },
+                        )
+                    })
+                    .and_then(to_value)
+            })
+            .await
+        }
+        "adopt_work" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<AdoptWorkToolRequest>("adopt_work", arguments)
+                    .and_then(|request| {
+                        service.adopt_intent(
+                            &request.agent_id,
+                            &request.intent_id,
+                            &request.reason,
+                            request.allow_published_changeset,
                         )
                     })
                     .and_then(to_value)
@@ -1729,6 +1754,20 @@ pub fn tool_catalog() -> Vec<Value> {
             false,
             false,
         ),
+        with_destructive_hint(tool(
+            "adopt_work",
+            "Adopt stopped work",
+            "Take over an intent whose agent has stopped, so the work continues under your agent id instead of being duplicated. Use it for related_work marked owner_stopped_since that you are continuing, or for your own earlier session's work after a register_agent warning. Three gates protect a live agent and none can be waived: the intent is INTENT, CLAIMED, IN_PROGRESS or PROVISIONAL; it holds no live claim; and its owner has been silent for two hours. A failed gate returns FORBIDDEN naming it. An intent with a published ChangeSet is also refused, with PUBLISHED_CHANGESET, because it may be finished work waiting on review; set allow_published_changeset only once you know its owner really stopped. On success the intent is yours in the same status, its expired claims are released (claim_work again before more edits), findings skipped while it was stopped are recorded, and an intent.adopted event keeps both agents and your reason. Returns the updated intent.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...), which becomes the intent's owner." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "The stopped agent's intent (int_...) to take over." },
+                "reason": { "type": "string", "minLength": 1, "description": "Why you are taking it over, for example the owner's session ended mid-task. Required and recorded; the previous owner is shown it if it returns." },
+                "allow_published_changeset": { "type": "boolean", "default": false, "description": "Adopt even though the intent has a published ChangeSet. Waives that refusal only, never the three gates." }
+            }),
+            &["agent_id", "intent_id", "reason"],
+            false,
+            false,
+        )),
         tool(
             "check_conflicts",
             "Check intent conflicts",
@@ -2291,6 +2330,7 @@ mod tests {
             names,
             vec![
                 "accept_changeset",
+                "adopt_work",
                 "check_conflicts",
                 "claim_work",
                 "coordinate_with_agent",
@@ -2349,6 +2389,9 @@ mod tests {
             named("discard_work")["annotations"]["destructiveHint"],
             true
         );
+        // Adoption takes another agent's work and releases its claims, so a
+        // client that confirms destructive calls should confirm this one.
+        assert_eq!(named("adopt_work")["annotations"]["destructiveHint"], true);
         for name in [
             "get_changeset",
             "get_intent",

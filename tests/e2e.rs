@@ -1951,6 +1951,7 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
         names,
         vec![
             "accept_changeset",
+            "adopt_work",
             "check_conflicts",
             "claim_work",
             "coordinate_with_agent",
@@ -10134,6 +10135,390 @@ fn adoption_is_refused_while_the_owning_agent_is_still_active() {
         owner,
         "a refused adoption must not transfer ownership"
     );
+}
+
+/// Backdate an agent's last Foremerge call past the stale window, so it
+/// reads as stopped. A test cannot wait out the two hours.
+fn silence_agent(database: &Path, agent_id: &str) {
+    Connection::open(database)
+        .expect("open ledger")
+        .execute(
+            "UPDATE agents SET last_seen_at = ?1 WHERE id = ?2",
+            params!["2020-01-01T00:00:00+00:00", agent_id],
+        )
+        .expect("silence the agent");
+}
+
+/// Expire every claim an intent holds, as a lapsed lease would.
+/// Lapse an intent's claims and age its own activity, which is what makes
+/// work stopped now that liveness is measured per intent.
+fn lapse_claims(database: &Path, intent_id: &str) {
+    let conn = Connection::open(database).expect("open ledger");
+    conn.execute(
+        "UPDATE claims SET lease_expires_at = ?1 WHERE intent_id = ?2",
+        params!["2020-01-01T00:00:00+00:00", intent_id],
+    )
+    .expect("lapse the claims");
+    conn.execute(
+        "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+        params!["2020-01-01T00:00:00+00:00", intent_id],
+    )
+    .expect("age the intent's activity");
+}
+
+fn intent_owner(cwd: &Path, intent_id: &str) -> String {
+    cli_success(cwd, None, ["intent", "show", intent_id])["data"]["intent"]["agent_id"]
+        .as_str()
+        .expect("intent owner")
+        .to_string()
+}
+
+fn adopt_args(intent_id: &str, agent_id: &str, allow_published_changeset: bool) -> Vec<String> {
+    let mut args = vec![
+        "work".to_string(),
+        "adopt".to_string(),
+        intent_id.to_string(),
+        "--agent".to_string(),
+        agent_id.to_string(),
+        "--reason".to_string(),
+        "owner went quiet mid-review".to_string(),
+    ];
+    if allow_published_changeset {
+        args.push("--allow-published-changeset".to_string());
+    }
+    args
+}
+
+/// The error text of an MCP tool call that is expected to fail.
+async fn mcp_tool_error(service: &Foremerge, id: u64, name: &str, arguments: Value) -> String {
+    let response = mcp::handle_message(
+        service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await
+    .expect("MCP tool response");
+    assert_eq!(
+        response["result"]["isError"], true,
+        "MCP tool {name} unexpectedly succeeded: {response}"
+    );
+    response["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("MCP tool {name} error text: {response}"))
+        .to_string()
+}
+
+/// I-100: adoption was reachable only from the CLI, although the MCP setup
+/// guide told MCP agents to adopt stopped work rather than duplicate it. Over
+/// MCP it must apply the same gates the CLI does: refused while the owner
+/// holds a live claim, refused while the owner is still calling Foremerge,
+/// and only then handed over. I-102: the previous owner's next write is
+/// refused with the adoption named, never with advice to adopt its own work
+/// back.
+#[tokio::test]
+async fn mcp_adopts_stopped_work_through_the_same_gates_as_the_cli() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let service = Foremerge::new(Store::open(&database).unwrap());
+    let owner = mcp_tool_call(
+        &service,
+        1,
+        "register_agent",
+        json!({ "name": "mcp-owner" }),
+    )
+    .await;
+    let owner_id = owner["id"].as_str().unwrap().to_string();
+    let rescuer = mcp_tool_call(
+        &service,
+        2,
+        "register_agent",
+        json!({ "name": "mcp-rescuer" }),
+    )
+    .await;
+    let rescuer_id = rescuer["id"].as_str().unwrap().to_string();
+    let published = mcp_tool_call(
+        &service,
+        3,
+        "publish_intent",
+        json!({
+            "agent_id": owner_id,
+            "task": "mcp-adoption",
+            "summary": "Extend the greeter",
+            "scopes": [{ "kind": "symbol", "key": "Greeter", "operation": "extend" }]
+        }),
+    )
+    .await;
+    let intent_id = published["intent"]["id"].as_str().unwrap().to_string();
+    let claim = json!({
+        "agent_id": owner_id,
+        "intent_id": intent_id,
+        "scopes": [{ "kind": "symbol", "key": "Greeter" }]
+    });
+    mcp_tool_call(&service, 4, "claim_work", claim.clone()).await;
+    let adopt = json!({
+        "agent_id": rescuer_id,
+        "intent_id": intent_id,
+        "reason": "owner went quiet mid-task"
+    });
+
+    let held = mcp_tool_error(&service, 5, "adopt_work", adopt.clone()).await;
+    assert!(held.starts_with("FORBIDDEN:"), "{held}");
+    assert!(held.contains("has not stopped"), "{held}");
+
+    lapse_claims(&database, &intent_id);
+    let active = mcp_tool_error(&service, 6, "adopt_work", adopt.clone()).await;
+    assert!(active.starts_with("FORBIDDEN:"), "{active}");
+    assert!(active.contains("has not stopped"), "{active}");
+
+    silence_agent(&database, &owner_id);
+    let unexplained = mcp_tool_error(
+        &service,
+        7,
+        "adopt_work",
+        json!({ "agent_id": rescuer_id, "intent_id": intent_id, "reason": "  " }),
+    )
+    .await;
+    assert!(unexplained.starts_with("INVALID_INPUT:"), "{unexplained}");
+    assert_eq!(intent_owner(&repo.root, &intent_id), owner_id);
+
+    let adopted = mcp_tool_call(&service, 8, "adopt_work", adopt).await;
+    assert_eq!(adopted["agent_id"], rescuer_id, "{adopted}");
+    assert_eq!(adopted["status"], "CLAIMED", "{adopted}");
+
+    let refused = mcp_tool_error(&service, 9, "claim_work", claim).await;
+    assert!(refused.starts_with("FORBIDDEN:"), "{refused}");
+    assert!(
+        refused.contains(&format!("adopted from you by {rescuer_id}")),
+        "{refused}"
+    );
+    assert!(refused.contains("owner went quiet mid-task"), "{refused}");
+    assert!(!refused.contains("adopt the intent first"), "{refused}");
+
+    // The adopter carries the work on.
+    mcp_tool_call(
+        &service,
+        10,
+        "claim_work",
+        json!({
+            "agent_id": rescuer_id,
+            "intent_id": intent_id,
+            "scopes": [{ "kind": "symbol", "key": "Greeter" }]
+        }),
+    )
+    .await;
+    let started = mcp_tool_call(
+        &service,
+        11,
+        "start_work",
+        json!({ "agent_id": rescuer_id, "intent_id": intent_id }),
+    )
+    .await;
+    assert_eq!(started["status"], "IN_PROGRESS");
+}
+
+/// I-101: published work that has not passed a check reads as stopped once
+/// its lease lapses and its agent goes quiet, which is also what finished
+/// work waiting on review looks like. Adoption refuses it unless the adopter
+/// asks explicitly, and asking waives that refusal alone: a live claim and an
+/// owner still calling Foremerge refuse it with the flag too. This drives the
+/// CLI, which keeps working with the new flag.
+#[test]
+fn adopting_work_with_a_published_changeset_needs_the_flag_and_the_gates() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, intent) = create_active_test_work(&repo.root, "reviewed-owner", "in-review");
+    let changeset = publish_test_revision(&repo.root, &owner, &intent, "Finished, awaiting review");
+    let rescuer = register_test_agent(&repo.root, "rescuer");
+    assert_eq!(
+        cli_success(&repo.root, None, ["intent", "show", intent.as_str()])["data"]["intent"]["status"],
+        "PROVISIONAL"
+    );
+
+    // The claim taken before publishing is still live: the flag does not
+    // waive that gate, even once the intent itself has been quiet for hours.
+    Connection::open(&database)
+        .expect("open ledger")
+        .execute(
+            "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+            params!["2020-01-01T00:00:00+00:00", intent],
+        )
+        .expect("age the intent's activity");
+    let held = cli_failure(&repo.root, None, adopt_args(&intent, &rescuer, true));
+    assert_eq!(held["error"]["code"], "FORBIDDEN", "{held}");
+    assert!(
+        held["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("live claim"),
+        "{held}"
+    );
+
+    // Nor the owner's silence.
+    lapse_claims(&database, &intent);
+    let active = cli_failure(&repo.root, None, adopt_args(&intent, &rescuer, true));
+    assert_eq!(active["error"]["code"], "FORBIDDEN", "{active}");
+    assert!(
+        active["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("has not stopped"),
+        "{active}"
+    );
+
+    // With every gate passed, the published ChangeSet alone refuses it, and
+    // the refusal names the ChangeSet and says why.
+    silence_agent(&database, &owner);
+    let in_review = cli_failure(&repo.root, None, adopt_args(&intent, &rescuer, false));
+    assert_eq!(
+        in_review["error"]["code"], "PUBLISHED_CHANGESET",
+        "{in_review}"
+    );
+    let message = in_review["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&changeset), "{message}");
+    assert!(message.contains("waiting on a person"), "{message}");
+    assert!(message.contains("--allow-published-changeset"), "{message}");
+    assert_eq!(
+        intent_owner(&repo.root, &intent),
+        owner,
+        "a refused adoption must not transfer ownership"
+    );
+
+    let adopted = cli_success(&repo.root, None, adopt_args(&intent, &rescuer, true));
+    assert_eq!(adopted["data"]["agent_id"], rescuer, "{adopted}");
+    assert_eq!(adopted["data"]["status"], "PROVISIONAL", "{adopted}");
+    let events = cli_success(&repo.root, None, ["events", "list", "--limit", "500"]);
+    let payload = events["data"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["event_type"] == "intent.adopted")
+        .expect("adoption event")["payload"]
+        .clone();
+    assert_eq!(payload["previous_agent_id"], owner, "{payload}");
+    assert_eq!(payload["adopted_by_agent_id"], rescuer, "{payload}");
+    assert_eq!(payload["published_changeset_id"], changeset, "{payload}");
+
+    // The previous owner's next write names the adoption.
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        [
+            "work",
+            "discard",
+            intent.as_str(),
+            "--agent",
+            owner.as_str(),
+            "--reason",
+            "done",
+        ],
+    );
+    assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("adopted from you by {rescuer}")),
+        "{message}"
+    );
+    assert!(message.contains("owner went quiet mid-review"), "{message}");
+}
+
+/// I-100 over HTTP: `POST /v1/work/{id}/adopt` applies the same gates and
+/// the same published-ChangeSet refusal, mapped to HTTP statuses, and the
+/// previous owner's refused write names the adoption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_adopts_stopped_work_through_the_same_gates() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, stopped) = create_active_test_work(&repo.root, "http-owner", "http-stopped");
+    let rescuer = register_test_agent(&repo.root, "http-rescuer");
+    let reviewed_owner = register_test_agent(&repo.root, "http-reviewed-owner");
+    let reviewed = publish_test_intent(
+        &repo.root,
+        &reviewed_owner,
+        "http-reviewed",
+        "Finish the farewell helper",
+        "symbol:Farewell=extend",
+    );
+    claim_test_scope(&repo.root, &reviewed_owner, &reviewed, "symbol:Farewell");
+    start_test_work(&repo.root, &reviewed_owner, &reviewed);
+    let changeset =
+        publish_test_revision(&repo.root, &reviewed_owner, &reviewed, "Ready for review");
+    let token =
+        fs::read_to_string(repo.root.join(".git/foremerge/token")).expect("read initialized token");
+    let address = unused_loopback_address();
+    let base_url = format!("http://{address}");
+    let daemon = spawn_daemon(&repo.root, &database, address);
+    let client = reqwest::Client::new();
+    wait_for_health(&client, &base_url).await;
+    let post = |path: String, body: Value| {
+        let request = client
+            .post(format!("{base_url}{path}"))
+            .bearer_auth(token.trim())
+            .json(&body);
+        async move {
+            let response = request.send().await.expect("send request");
+            let status = response.status();
+            let body: Value = response.json().await.expect("JSON body");
+            (status, body)
+        }
+    };
+    let adopt_body = |allow: bool| {
+        json!({
+            "agent_id": rescuer,
+            "reason": "owner's session ended",
+            "allow_published_changeset": allow
+        })
+    };
+
+    let (status, held) = post(format!("/v1/work/{stopped}/adopt"), adopt_body(false)).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{held}");
+    assert_eq!(held["error"]["code"], "FORBIDDEN", "{held}");
+
+    lapse_claims(&database, &stopped);
+    silence_agent(&database, &owner);
+    let (status, adopted) = post(format!("/v1/work/{stopped}/adopt"), adopt_body(false)).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{adopted}");
+    assert_eq!(adopted["data"]["agent_id"], rescuer, "{adopted}");
+
+    let (status, refused) = post(
+        format!("/v1/work/{stopped}/start"),
+        json!({ "agent_id": owner }),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("adopted from you by {rescuer}")),
+        "{message}"
+    );
+    assert!(message.contains("owner's session ended"), "{message}");
+
+    lapse_claims(&database, &reviewed);
+    silence_agent(&database, &reviewed_owner);
+    let (status, in_review) = post(format!("/v1/work/{reviewed}/adopt"), adopt_body(false)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "{in_review}"
+    );
+    assert_eq!(
+        in_review["error"]["code"], "PUBLISHED_CHANGESET",
+        "{in_review}"
+    );
+    assert!(
+        in_review["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&changeset),
+        "{in_review}"
+    );
+    let (status, taken) = post(format!("/v1/work/{reviewed}/adopt"), adopt_body(true)).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{taken}");
+    assert_eq!(taken["data"]["agent_id"], rescuer, "{taken}");
+    daemon.stop();
 }
 
 /// `last_seen_at` is documented as the agent's last Foremerge call, and both

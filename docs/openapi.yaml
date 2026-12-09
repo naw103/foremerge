@@ -212,6 +212,34 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/work/{id}/adopt:
+    post:
+      operationId: adoptWork
+      summary: Take over an intent whose agent has stopped
+      description: >-
+        Refused with 422 INVALID_TRANSITION unless the intent is INTENT,
+        CLAIMED, IN_PROGRESS or PROVISIONAL, and with 403 FORBIDDEN unless it
+        holds no live claim, nothing has happened on it for two hours, its
+        owner has been silent for two hours and it is not marked as waiting
+        on a human. An intent with a published ChangeSet is
+        then refused with 422 PUBLISHED_CHANGESET unless
+        allow_published_changeset is true. The response data is the updated
+        intent, owned by the caller; its expired claims are released.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdoptAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/work/{id}/discard:
     post:
       operationId: discardWork
@@ -1091,6 +1119,27 @@ components:
           description: >-
             What the work waits for, shown to other agents. An empty or
             whitespace-only reason is rejected with INVALID_INPUT.
+    AdoptAction:
+      type: object
+      required: [agent_id, reason]
+      properties:
+        agent_id:
+          type: string
+          description: The adopting agent, which becomes the intent's owner.
+        reason:
+          type: string
+          minLength: 1
+          description: >-
+            Why the work is being taken over. Recorded on the intent.adopted
+            event and shown to the previous owner if it returns; an empty or
+            whitespace-only reason is rejected with INVALID_INPUT.
+        allow_published_changeset:
+          type: boolean
+          default: false
+          description: >-
+            Adopt even though the intent has a published ChangeSet, which may
+            be finished work waiting on review. Waives the
+            PUBLISHED_CHANGESET refusal only, never the other gates.
     DiscardAction:
       type: object
       required: [agent_id, reason]

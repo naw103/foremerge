@@ -475,6 +475,7 @@ adapters over the same database.
 | `run_verification` | Run a trusted repository check by name, never raw MCP argv |
 | `accept_changeset` | Apply final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual Git integration commit |
+| `adopt_work` | Take over an intent whose agent has stopped, under the same gates as `foremerge work adopt` |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and blockers |
 | `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
@@ -570,7 +571,7 @@ using Foremerge as an integration gate.
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
 | [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, and Cursor discover the skill and MCP server? |
-| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 18 lifecycle/read tools? |
+| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 19 lifecycle/read tools? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |
