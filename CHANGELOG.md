@@ -285,6 +285,19 @@ changes when they are called out here with a migration note.
   JSON: when it cannot answer, `active` is null and `unavailable` gives the
   code and reason, such as `NOT_INITIALIZED`, `NOT_A_REPOSITORY` or
   `UNSUPPORTED_SCHEMA`.
+- Work that goes ahead past a finding it never assessed is now on record.
+  When `start_work` or `accept_changeset` proceeds while an OPEN or
+  COORDINATING conflict on the intent names another intent it has recorded no
+  assessment of, Foremerge appends an `intent.proceeded_past_findings` event
+  naming each finding, says so in a new `warnings` field on the response, and
+  lists the work in `status` under `proceeded_past_findings` until the other
+  intent is assessed or the conflict is settled. Until now only HIGH
+  conflicts gated acceptance, so an agent that saw a MEDIUM overlap, skipped
+  the assessment and accepted its work left no trace of that. Nothing is
+  refused: every gate decides exactly as before, and a refused call records
+  nothing.
+- If that record cannot be written, the transition still goes ahead and
+  the response's `warnings` says what was not recorded.
 
 ### Changed
 

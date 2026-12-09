@@ -1158,8 +1158,16 @@ impl Foremerge {
         touch_agent(&tx, agent_id)?;
         note_intent_activity(&tx, intent_id, agent_id)?;
         transition_intent(&tx, intent_id, agent_id, "CLAIMED", "IN_PROGRESS")?;
+        let warnings = record_proceeded_past_findings(
+            &tx,
+            &intent,
+            "start_work",
+            None,
+            unassessed_findings(&tx, intent_id),
+        )?;
         let mut started = intent_by_id(&tx, intent_id)?;
         started.open_conflicts = Some(open_conflicts_for_intent(&tx, intent_id)?);
+        started.warnings = warnings;
         tx.commit()?;
         Ok(started)
     }
@@ -1727,6 +1735,7 @@ impl Foremerge {
             created_at: now.clone(),
             updated_at: now.clone(),
             open_conflicts: None,
+            warnings: Vec::new(),
         };
         Ok(PreparedChangeSet {
             agent,
@@ -2598,6 +2607,10 @@ impl Foremerge {
                 "commit": found_commit,
             }));
         }
+        // Every gate has passed. Read the unassessed findings before an
+        // override below changes any conflict, so the record names what was
+        // open when acceptance went ahead. Nothing below reads this to decide.
+        let unassessed = unassessed_findings(&tx, &fresh.intent_id);
         let now = Utc::now().to_rfc3339();
         if high > 0 && request.allow_high_conflicts {
             if let Some(reason) = request.override_reason.as_deref() {
@@ -2717,9 +2730,18 @@ impl Foremerge {
                 "dependencies": satisfied_dependencies,
             }),
         )?;
+        let warnings = record_proceeded_past_findings(
+            &tx,
+            &fresh_intent,
+            "accept_changeset",
+            Some(changeset_id),
+            unassessed,
+        )?;
         tx.commit()?;
         drop(conn);
-        self.get_changeset(changeset_id)
+        let mut accepted = self.get_changeset(changeset_id)?;
+        accepted.warnings = warnings;
+        Ok(accepted)
     }
 
     pub fn record_commit(&self, changeset_id: &str, git_ref: &str) -> Result<ChangeSet> {
@@ -4277,6 +4299,75 @@ impl Foremerge {
                 omitted,
             });
         }
+
+        // Work that went ahead past findings its owner had not assessed, while
+        // any of those findings is still open and unassessed. Intents drive
+        // the join, so each one's events are found through the entity index
+        // instead of by scanning the whole log for one event type.
+        let mut statement = tx.prepare(
+            "SELECT e.seq, e.entity_id, i.agent_id, e.payload_json, e.created_at
+             FROM intents i CROSS JOIN events e
+               ON e.entity_type = 'Intent' AND e.entity_id = i.id
+             WHERE i.status NOT IN ('COMMITTED', 'DISCARDED') AND e.event_type = ?1
+             ORDER BY e.seq DESC",
+        )?;
+        let proceeded_rows = statement
+            .query_map([PROCEEDED_PAST_FINDINGS_EVENT], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut still_unassessed = tx.prepare(
+            "SELECT severity, status FROM conflicts
+             WHERE id = ?1 AND status IN ('OPEN', 'COORDINATING')
+             AND NOT EXISTS (
+                 SELECT 1 FROM assessments WHERE intent_id = ?2 AND related_intent_id = ?3
+             )",
+        )?;
+        let mut proceeded = Vec::new();
+        for (event_seq, intent_id, agent_id, payload, recorded_at) in proceeded_rows {
+            let Ok(payload) = serde_json::from_str::<Value>(&payload) else {
+                continue;
+            };
+            let recorded: Vec<UnassessedFinding> =
+                serde_json::from_value(payload["findings"].clone()).unwrap_or_default();
+            let mut findings = Vec::new();
+            for mut finding in recorded {
+                let current = still_unassessed
+                    .query_row(
+                        params![finding.conflict_id, intent_id, finding.related_intent_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                if let Some((severity, status)) = current {
+                    finding.severity = severity;
+                    finding.status = status;
+                    findings.push(finding);
+                }
+            }
+            if findings.is_empty() {
+                continue;
+            }
+            proceeded.push(StatusProceededPastFindings {
+                intent_id,
+                agent_name: agent_name(&agent_id),
+                agent_id,
+                action: payload["action"].as_str().unwrap_or_default().to_string(),
+                changeset_id: payload["changeset_id"].as_str().map(str::to_string),
+                findings,
+                event_seq,
+                recorded_at,
+            });
+        }
+        drop(still_unassessed);
+        let (proceeded_past_findings, proceeded_past_findings_omitted) = cap(proceeded);
+
         let as_of_event = latest_event_seq(&tx)?;
         tx.commit()?;
 
@@ -4293,6 +4384,8 @@ impl Foremerge {
             wait_cycles,
             wait_cycles_omitted,
             changesets,
+            proceeded_past_findings,
+            proceeded_past_findings_omitted,
             as_of_event,
         })
     }
@@ -4815,6 +4908,152 @@ fn open_conflicts_for_intent(conn: &Connection, intent_id: &str) -> Result<OpenC
     })
 }
 
+/// The event `start_work` and `accept_changeset` append when they go ahead
+/// past findings the intent has not assessed.
+const PROCEEDED_PAST_FINDINGS_EVENT: &str = "intent.proceeded_past_findings";
+
+/// The OPEN or COORDINATING conflicts on an intent whose other intent it has
+/// recorded no assessment of, oldest first.
+///
+/// An assessment is of a pair of intents, not of one conflict, which is how
+/// `publish_intent` asks for it: one assessment of the other intent covers
+/// every finding between the two, including any detected after it. Any
+/// verdict counts, because the point is that a decision was recorded, not
+/// what it was. A conflict with no other intent on record names nothing an
+/// assessment could name, so it is left out.
+fn unassessed_findings(conn: &Connection, intent_id: &str) -> Result<Vec<UnassessedFinding>> {
+    let mut statement = conn.prepare(
+        "SELECT id, related, kind, severity, status FROM (
+             SELECT id, kind, severity, status, detected_at,
+                    CASE WHEN source_intent_id = ?1 THEN target_intent_id
+                         ELSE source_intent_id END AS related
+             FROM conflicts
+             WHERE status IN ('OPEN', 'COORDINATING')
+             AND (source_intent_id = ?1 OR target_intent_id = ?1)
+         )
+         WHERE related IS NOT NULL AND related <> ?1
+         AND NOT EXISTS (
+             SELECT 1 FROM assessments
+             WHERE assessments.intent_id = ?1 AND assessments.related_intent_id = related
+         )
+         ORDER BY detected_at, id",
+    )?;
+    Ok(statement
+        .query_map([intent_id], |row| {
+            Ok(UnassessedFinding {
+                conflict_id: row.get(0)?,
+                related_intent_id: row.get(1)?,
+                kind: row.get(2)?,
+                severity: row.get(3)?,
+                status: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Run advisory bookkeeping inside the caller's write transaction without
+/// letting it change the call's outcome.
+///
+/// The work runs under a savepoint. If it fails, everything it wrote is rolled
+/// back to that savepoint, the transaction goes on as if it had never run, and
+/// the error comes back for the caller to report as a warning. Only a failure
+/// to manage the savepoint itself is returned as an error, because the
+/// transaction's state is then unknown and the call must not commit.
+fn advisory<T>(
+    tx: &Transaction<'_>,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<std::result::Result<T, anyhow::Error>> {
+    tx.execute_batch("SAVEPOINT foremerge_advisory")?;
+    match work(tx) {
+        Ok(value) => {
+            tx.execute_batch("RELEASE foremerge_advisory")?;
+            Ok(Ok(value))
+        }
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO foremerge_advisory; RELEASE foremerge_advisory")?;
+            Ok(Err(error))
+        }
+    }
+}
+
+fn advisory_failure(what: &str, error: &anyhow::Error) -> String {
+    format!("{what} could not be recorded; the call itself went ahead unaffected: {error:#}")
+}
+
+/// Record that `action` went ahead past findings the intent has not assessed
+/// (I-015), and return what to tell the caller.
+///
+/// This decides nothing. It runs after every gate has passed, inside the
+/// caller's transaction so the record commits or rolls back with the
+/// transition, and through [`advisory`] so that failing to write it cannot
+/// fail the call. `findings` is passed in rather than read here so a caller
+/// that changes conflicts on the way, as an operator override does, can name
+/// the findings that were open when it went ahead.
+fn record_proceeded_past_findings(
+    tx: &Transaction<'_>,
+    intent: &Intent,
+    action: &str,
+    changeset_id: Option<&str>,
+    findings: Result<Vec<UnassessedFinding>>,
+) -> Result<Vec<String>> {
+    let findings = match findings {
+        Ok(findings) if findings.is_empty() => return Ok(Vec::new()),
+        Ok(findings) => findings,
+        Err(error) => return Ok(vec![advisory_failure("Unassessed findings", &error)]),
+    };
+    let recorded = advisory(tx, |tx| {
+        let mut payload = json!({ "action": action, "findings": findings });
+        if let Some(changeset_id) = changeset_id {
+            payload["changeset_id"] = json!(changeset_id);
+        }
+        Store::append_event(
+            tx,
+            PROCEEDED_PAST_FINDINGS_EVENT,
+            "Intent",
+            &intent.id,
+            Some(&intent.agent_id),
+            &payload,
+        )?;
+        Ok(())
+    })?;
+    let mut warnings = vec![proceeded_warning(action, &findings)];
+    if let Err(error) = recorded {
+        warnings.push(advisory_failure(
+            &format!("The {PROCEEDED_PAST_FINDINGS_EVENT} event"),
+            &error,
+        ));
+    }
+    Ok(warnings)
+}
+
+fn proceeded_warning(action: &str, findings: &[UnassessedFinding]) -> String {
+    let went_ahead = if action == "start_work" {
+        "Work started"
+    } else {
+        "This ChangeSet was accepted"
+    };
+    let count = findings.len();
+    let noun = if count == 1 { "finding" } else { "findings" };
+    let listed = findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "{} ({} {} with {})",
+                finding.conflict_id, finding.severity, finding.kind, finding.related_intent_id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let gate = if action == "start_work" && findings.iter().any(|f| f.severity == "HIGH") {
+        " HIGH findings still block accept_changeset until they are resolved."
+    } else {
+        ""
+    };
+    format!(
+        "{went_ahead} past {count} open {noun} this intent has not assessed: {listed}. This is recorded as an {PROCEEDED_PAST_FINDINGS_EVENT} event and listed in status until each related intent is assessed: call record_assessment for each to record what you decided.{gate}"
+    )
+}
+
 /// Every intent new work is compared against: all but COMMITTED and DISCARDED.
 ///
 /// ACCEPTED is included. Accepted work waits for a person to land it and record
@@ -5258,6 +5497,7 @@ fn insert_intent(
         created_at: now.to_string(),
         updated_at: now.to_string(),
         open_conflicts: None,
+        warnings: Vec::new(),
     };
     tx.execute(
         "INSERT INTO intents(id, agent_id, task_id, summary, rationale, scopes_json,
@@ -6201,6 +6441,7 @@ fn intent_by_id(conn: &Connection, id: &str) -> Result<Intent> {
                 created_at: row.get(10)?,
                 updated_at: row.get(11)?,
                 open_conflicts: None,
+                warnings: Vec::new(),
             })
         },
     )
@@ -6290,6 +6531,7 @@ fn changeset_by_id(conn: &Connection, id: &str) -> Result<ChangeSet> {
                 created_at: row.get(21)?,
                 updated_at: row.get(22)?,
                 open_conflicts: None,
+                warnings: Vec::new(),
             })
         },
     )
@@ -7881,6 +8123,7 @@ mod tests {
             created_at: "2026-08-28T00:00:00Z".into(),
             updated_at: "2026-08-28T00:00:00Z".into(),
             open_conflicts: None,
+            warnings: Vec::new(),
         };
         let publish = serde_json::to_value(cloud_publish_intent_request(&intent)).unwrap();
         assert_eq!(
@@ -10821,6 +11064,432 @@ mod tests {
             stopped(&service).is_none(),
             "a renewal is activity even after its own lease has lapsed"
         );
+    }
+
+    fn notices_publish(
+        service: &Foremerge,
+        agent: &Agent,
+        summary: &str,
+        scopes: Vec<ScopeClaim>,
+    ) -> Intent {
+        service
+            .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
+                agent_id: agent.id.clone(),
+                task: format!("{}-task", agent.name),
+                summary: summary.into(),
+                rationale: None,
+                scopes,
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent
+    }
+
+    fn notices_claim_and_start(service: &Foremerge, agent: &Agent, intent: &Intent) -> Intent {
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: intent
+                    .scopes
+                    .iter()
+                    .map(|claim| claim.scope.clone())
+                    .collect(),
+                reason: None,
+                lease_seconds: 600,
+            })
+            .unwrap();
+        service.start_work(&agent.id, &intent.id).unwrap()
+    }
+
+    fn events_of_type(service: &Foremerge, event_type: &str) -> Vec<Event> {
+        service
+            .events(0, 100_000)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == event_type)
+            .collect()
+    }
+
+    /// An operator acceptance of work that has no check to run, the path a
+    /// repository without registered checks takes.
+    fn operator_accept(service: &Foremerge, changeset_id: &str) -> Result<ChangeSet> {
+        service.accept_changeset(
+            changeset_id,
+            AcceptRequest {
+                git_ref: None,
+                allow_high_conflicts: false,
+                allow_unverified: true,
+                override_reason: Some("this test repository has no checks".into()),
+            },
+        )
+    }
+
+    fn payments_scope(operation: Operation) -> ScopeClaim {
+        ScopeClaim::new(Scope::new("symbol", "PaymentService"), operation)
+    }
+
+    /// Before I-015, work that started and was accepted past an open finding
+    /// its owner never assessed left no trace. This failed on the 0.7.0 code:
+    /// no `intent.proceeded_past_findings` event.
+    #[test]
+    fn proceeding_past_a_finding_is_on_record() {
+        let temp = tempfile::tempdir().unwrap();
+        committed_repository(temp.path());
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let lander = register(&service, "lander");
+        let neighbour = register(&service, "neighbour");
+        let theirs = notices_publish(
+            &service,
+            &neighbour,
+            "Log payment retries",
+            vec![payments_scope(Operation::Modify)],
+        );
+        notices_claim_and_start(&service, &neighbour, &theirs);
+        let mine = notices_publish(
+            &service,
+            &lander,
+            "Tidy payment errors",
+            vec![payments_scope(Operation::Modify)],
+        );
+        // The lander saw related_work and went ahead without an assessment.
+        notices_claim_and_start(&service, &lander, &mine);
+        let changeset = service
+            .publish_changeset(changeset_request(&lander, &mine, temp.path()))
+            .unwrap();
+        operator_accept(&service, &changeset.id).unwrap();
+
+        let proceeded = events_of_type(&service, "intent.proceeded_past_findings");
+        assert_eq!(
+            proceeded.len(),
+            2,
+            "start_work and accept_changeset each proceeded past the finding: {proceeded:?}"
+        );
+        assert!(
+            service.inbox(&neighbour.id).unwrap().is_empty(),
+            "landing writes no coordination message"
+        );
+    }
+
+    fn assess(service: &Foremerge, agent: &Agent, intent: &Intent, related: &Intent) {
+        service
+            .record_assessment(RecordAssessmentRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                related_intent_id: related.id.clone(),
+                verdict: AssessmentVerdict::Compatible,
+                rationale: "different methods of the same class".into(),
+                action: AssessmentAction::Proceeding,
+            })
+            .unwrap();
+    }
+
+    fn proceeded_events_for(service: &Foremerge, intent_id: &str) -> Vec<Event> {
+        events_of_type(service, PROCEEDED_PAST_FINDINGS_EVENT)
+            .into_iter()
+            .filter(|event| event.entity_id == intent_id)
+            .collect()
+    }
+
+    fn related_ids(findings: &Value) -> BTreeSet<String> {
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["related_intent_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// An assessment covers a pair of intents, as `publish_intent` asks for it,
+    /// so only findings against an unassessed intent count. Assessing that
+    /// intent later takes the entry off `status`, and the event stays.
+    #[test]
+    fn start_work_records_only_unassessed_findings_and_status_lists_them_until_assessed() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let first = register(&service, "first");
+        let second = register(&service, "second");
+        let third = register(&service, "third");
+        let a = notices_publish(
+            &service,
+            &first,
+            "Add refund method",
+            vec![payments_scope(Operation::Modify)],
+        );
+        let b = notices_publish(
+            &service,
+            &second,
+            "Add capture method",
+            vec![payments_scope(Operation::Modify)],
+        );
+        let c = notices_publish(
+            &service,
+            &third,
+            "Add void method",
+            vec![payments_scope(Operation::Modify)],
+        );
+        // First assessed everything it overlaps; second only the first.
+        assess(&service, &first, &a, &b);
+        assess(&service, &first, &a, &c);
+        assess(&service, &second, &b, &a);
+
+        let started_a = notices_claim_and_start(&service, &first, &a);
+        assert_eq!(started_a.status, "IN_PROGRESS");
+        assert!(started_a.warnings.is_empty(), "{:?}", started_a.warnings);
+        assert!(proceeded_events_for(&service, &a.id).is_empty());
+
+        let started_b = notices_claim_and_start(&service, &second, &b);
+        assert_eq!(
+            started_b.status, "IN_PROGRESS",
+            "the notice must not change the transition"
+        );
+        assert_eq!(started_b.warnings.len(), 1, "{:?}", started_b.warnings);
+        assert!(
+            started_b.warnings[0].contains(&c.id) && !started_b.warnings[0].contains(&a.id),
+            "{}",
+            started_b.warnings[0]
+        );
+        let events = proceeded_events_for(&service, &b.id);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["action"], "start_work");
+        assert_eq!(events[0].agent_id.as_deref(), Some(second.id.as_str()));
+        assert_eq!(
+            related_ids(&events[0].payload["findings"]),
+            BTreeSet::from([c.id.clone()]),
+            "the finding against the assessed intent is not named"
+        );
+
+        let status = service.status().unwrap();
+        assert_eq!(status.proceeded_past_findings.len(), 1);
+        let entry = &status.proceeded_past_findings[0];
+        assert_eq!(entry.intent_id, b.id);
+        assert_eq!(entry.agent_name, "second");
+        assert_eq!(entry.action, "start_work");
+        assert!(
+            entry
+                .findings
+                .iter()
+                .all(|finding| finding.related_intent_id == c.id)
+        );
+
+        assess(&service, &second, &b, &c);
+        let status = service.status().unwrap();
+        assert!(
+            status.proceeded_past_findings.is_empty(),
+            "assessing the other intent clears the entry: {:?}",
+            status.proceeded_past_findings
+        );
+        assert_eq!(
+            proceeded_events_for(&service, &b.id).len(),
+            1,
+            "the event log keeps the record"
+        );
+    }
+
+    /// The acceptance gates decide exactly as they did before the notices:
+    /// a refused acceptance records nothing and sends nothing, and an
+    /// accepted one is accepted with the same state, plus the record.
+    #[test]
+    fn accept_records_the_findings_it_went_past_and_every_gate_decides_as_before() {
+        let temp = tempfile::tempdir().unwrap();
+        committed_repository(temp.path());
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let remover = register(&service, "remover");
+        let lander = register(&service, "lander");
+        let theirs = notices_publish(
+            &service,
+            &remover,
+            "Replace PaymentService with a provider trait",
+            vec![payments_scope(Operation::Replace)],
+        );
+        let mine = notices_publish(
+            &service,
+            &lander,
+            "Extend PaymentService with refunds",
+            vec![payments_scope(Operation::Extend)],
+        );
+        let high = service
+            .list_conflicts(None)
+            .unwrap()
+            .into_iter()
+            .find(|conflict| conflict.severity == "HIGH")
+            .expect("replace against extend is a HIGH finding");
+        assert!(
+            high.target_intent_id == theirs.id
+                || high.source_intent_id.as_deref() == Some(theirs.id.as_str())
+        );
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: lander.id.clone(),
+                intent_id: mine.id.clone(),
+                scopes: vec![Scope::new("symbol", "PaymentService")],
+                reason: None,
+                lease_seconds: 600,
+            })
+            .unwrap();
+        let changeset = service
+            .publish_changeset(changeset_request(&lander, &mine, temp.path()))
+            .unwrap();
+        let messages_before = |service: &Foremerge| service.inbox(&remover.id).unwrap().len();
+
+        // Refused: nothing verified and no override.
+        let error = service
+            .accept_changeset(
+                &changeset.id,
+                AcceptRequest {
+                    git_ref: None,
+                    allow_high_conflicts: false,
+                    allow_unverified: false,
+                    override_reason: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("CHECK_FAILED:"),
+            "{error:#}"
+        );
+        // Refused: the unresolved HIGH conflict.
+        let error = operator_accept(&service, &changeset.id).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("BLOCKING_CONFLICT:"),
+            "{error:#}"
+        );
+        assert_eq!(
+            service.get_changeset(&changeset.id).unwrap().status,
+            "PROVISIONAL"
+        );
+        assert_eq!(service.get_intent(&mine.id).unwrap().status, "PROVISIONAL");
+        assert!(
+            proceeded_events_for(&service, &mine.id).is_empty(),
+            "a refused acceptance proceeded past nothing"
+        );
+        assert_eq!(messages_before(&service), 0, "and landed nothing");
+
+        // Allowed: an operator overrides the HIGH conflict with a reason.
+        let accepted = service
+            .accept_changeset(
+                &changeset.id,
+                AcceptRequest {
+                    git_ref: None,
+                    allow_high_conflicts: true,
+                    allow_unverified: true,
+                    override_reason: Some("the operator sequenced the two by hand".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(accepted.status, "ACCEPTED");
+        assert_eq!(
+            accepted.acceptance_verification.as_deref(),
+            Some("UNVERIFIED")
+        );
+        assert_eq!(service.get_intent(&mine.id).unwrap().status, "ACCEPTED");
+        assert_eq!(accepted.warnings.len(), 1, "{:?}", accepted.warnings);
+        assert!(
+            accepted.warnings[0].contains(&high.id),
+            "{}",
+            accepted.warnings[0]
+        );
+        let events = proceeded_events_for(&service, &mine.id);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["action"], "accept_changeset");
+        assert_eq!(events[0].payload["changeset_id"], changeset.id.as_str());
+        let named = events[0].payload["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["conflict_id"] == high.id.as_str())
+            .expect("the overridden HIGH finding is named");
+        assert_eq!(
+            named["status"], "OPEN",
+            "the record names the finding as it was when acceptance went ahead"
+        );
+        let after = service
+            .list_conflicts(None)
+            .unwrap()
+            .into_iter()
+            .find(|conflict| conflict.id == high.id)
+            .unwrap();
+        assert_eq!(after.status, "OVERRIDDEN");
+        assert_eq!(
+            messages_before(&service),
+            0,
+            "acceptance writes no coordination message"
+        );
+        // A stored read carries no warnings: they belong to the call.
+        assert!(
+            service
+                .get_changeset(&changeset.id)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        assert!(service.store().verify_event_chain().unwrap());
+    }
+
+    /// The record runs after every gate and under a savepoint, so a record
+    /// that cannot be written is reported and rolled back while the transition
+    /// it belongs to goes ahead exactly as it would have.
+    #[test]
+    fn notices_that_cannot_be_written_never_change_the_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        committed_repository(temp.path());
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let lander = register(&service, "lander");
+        let neighbour = register(&service, "neighbour");
+        notices_publish(
+            &service,
+            &neighbour,
+            "Log payment retries",
+            vec![payments_scope(Operation::Modify)],
+        );
+        let mine = notices_publish(
+            &service,
+            &lander,
+            "Tidy payment errors",
+            vec![payments_scope(Operation::Modify)],
+        );
+        {
+            let conn = service.store.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_proceeded BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'intent.proceeded_past_findings'
+                 BEGIN SELECT RAISE(ABORT, 'proceeded events refused for this test'); END;",
+            )
+            .unwrap();
+        }
+
+        let started = notices_claim_and_start(&service, &lander, &mine);
+        assert_eq!(started.status, "IN_PROGRESS");
+        assert_eq!(started.warnings.len(), 2, "{:?}", started.warnings);
+        assert!(started.warnings[1].contains("could not be recorded"));
+        assert!(started.warnings[1].contains("proceeded events refused for this test"));
+
+        let changeset = service
+            .publish_changeset(changeset_request(&lander, &mine, temp.path()))
+            .unwrap();
+        let accepted = operator_accept(&service, &changeset.id).unwrap();
+        assert_eq!(accepted.status, "ACCEPTED");
+        assert_eq!(service.get_intent(&mine.id).unwrap().status, "ACCEPTED");
+        assert!(
+            accepted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("proceeded events refused for this test")),
+            "{:?}",
+            accepted.warnings
+        );
+        assert_eq!(events_of_type(&service, "changeset.accepted").len(), 1);
+
+        let committed = service.record_commit(&changeset.id, "HEAD").unwrap();
+        assert_eq!(committed.status, "COMMITTED");
+        assert!(committed.warnings.is_empty(), "{:?}", committed.warnings);
+
+        assert!(service.inbox(&neighbour.id).unwrap().is_empty());
+        assert!(proceeded_events_for(&service, &mine.id).is_empty());
+        assert!(events_of_type(&service, "coordination.sent").is_empty());
+        assert!(service.store().verify_event_chain().unwrap());
     }
 }
 

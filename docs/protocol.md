@@ -167,6 +167,12 @@ the plain-text screen shows that section only when there is a cycle. Use `query_
 `foremerge conflicts list --status OPEN` and `--status COORDINATING` for the
 entries a list left out.
 
+`status` also lists, in `proceeded_past_findings`, open work that started or
+was accepted past findings its owner had not assessed, within the same limit
+and with `proceeded_past_findings_omitted` for the rest. See
+[Notices](#notices). The text screen shows that section only when it has
+entries.
+
 ## Agent registration
 
 Registration input contains:
@@ -699,6 +705,60 @@ error. `FOREMERGE_EDIT_REMINDER=off` and `FOREMERGE_UPDATES=off` turn the two
 parts off. Context added before an edit reaches the agent with that edit's
 result, so it changes what the agent does next, not the edit already sent.
 Edits made through a shell command are outside the hook's matcher.
+
+## Notices
+
+A notice records what an agent did around other work. It is not a gate:
+every acceptance decides exactly as it would without it. It is written in the
+same transaction as the transition it reports, so it exists only if the
+transition does, and under a savepoint, so if it cannot be written the call
+still goes ahead and says so in `warnings`.
+
+### Going ahead past an unassessed finding
+
+`publish_intent` asks an agent to assess each related intent before it changes
+files. Only HIGH conflicts gate acceptance, so an agent that skips that step
+can still start and accept its work. Foremerge keeps a record of it instead.
+
+When `start_work` or `accept_changeset` goes ahead while an OPEN or
+COORDINATING conflict on the intent names another intent that this intent has
+recorded no assessment of, it:
+
+- appends an `intent.proceeded_past_findings` event on the intent, after the
+  transition's own event, with this payload:
+
+  ```json
+  {
+    "action": "accept_changeset",
+    "changeset_id": "chg_...",
+    "findings": [
+      {
+        "conflict_id": "cfl_...",
+        "related_intent_id": "int_...",
+        "kind": "shared_contract",
+        "severity": "MEDIUM",
+        "status": "OPEN"
+      }
+    ]
+  }
+  ```
+
+  `changeset_id` is present only for `accept_changeset`. Each finding is as
+  it was when the call went ahead, so a HIGH conflict that an operator
+  override then moves to `OVERRIDDEN` is named as `OPEN`;
+- adds a sentence to the response's `warnings` (on the intent `start_work`
+  returns, or the ChangeSet `accept_changeset` returns) naming each finding
+  and the intent it is against;
+- lists the work in `status` under `proceeded_past_findings`, newest first,
+  while the intent is neither COMMITTED nor DISCARDED and at least one of
+  those findings is still OPEN or COORDINATING with no assessment.
+
+An assessment covers a pair of intents, not one conflict: one
+`record_assessment` of the other intent, whatever its verdict, covers every
+finding between the two, including any found later. Recording it, or settling
+the conflict, takes the entry off `status`; the event stays in the log. A
+refused call records nothing. A conflict with no other intent on record is
+not counted, because there is nothing to assess.
 
 ## Conflict resolution
 
