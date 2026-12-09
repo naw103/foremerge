@@ -479,6 +479,10 @@ impl Foremerge {
         // nothing of the caller. Stopped work with a HIGH finding is not in
         // here, because that conflict is real until someone settles it.
         let mut set_aside = HashSet::new();
+        // Several overlapping scopes can reach one stored conflict, for
+        // example one file named directly and through its directory. The row
+        // is one finding, so the response lists it once.
+        let mut listed = HashSet::new();
         for candidate in candidates {
             let detected = conflict::detect_pair(&source, &candidate);
             let overlap = conflict::overlap_views(&source.scopes, &candidate.scopes);
@@ -500,7 +504,10 @@ impl Foremerge {
                     continue;
                 }
                 detected.source_intent_id = Some(intent.id.clone());
-                conflicts.push(persist_conflict(&tx, &detected, Some(&agent.id))?);
+                let stored = persist_conflict(&tx, &detected, Some(&agent.id))?;
+                if listed.insert(stored.id.clone()) {
+                    conflicts.push(stored);
+                }
                 recorded = true;
             }
             if owner_stopped && !recorded {
