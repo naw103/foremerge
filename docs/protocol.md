@@ -105,6 +105,7 @@ foremerge graph
 foremerge status
 foremerge demo [--keep]
 foremerge worktree create
+foremerge hooks install|uninstall|status
 foremerge request get|post <path>
 ```
 
@@ -595,6 +596,25 @@ must have `accepted_commit` in its history or, after a squash or rebase merge,
 hold every change the candidate made; the ChangeSet's `provenance.integration`
 and the `changeset.committed` event say which in `method` (`ancestor` or
 `content`). See [Git integration](git-integration.md#recording-the-landing-commit).
+
+Two advisory checks follow a recorded landing and never refuse it or change
+its state. `provenance.integration.added_lines` says whether every line the
+ChangeSet added since its recorded base is still in the landing commit,
+compared per file as a multiset, ignoring whitespace-only differences and
+blank lines. `provenance.integration.intent_trailers` lists the landing
+commit's `Foremerge-Intent` trailers. The `record_commit` response carries a
+`warnings` array when either finds something: `dropped_lines`, naming each
+file and how many of its added lines are missing, and
+`intent_trailer_mismatch`, when the trailers name only other intents. Lines
+can change for good reasons after acceptance and anyone can write a trailer,
+so both ask for a look rather than proving a fault. See
+[Git integration](git-integration.md#after-the-record-dropped-lines-and-intent-trailers).
+
+`foremerge hooks install` adds an opt-in `prepare-commit-msg` hook that writes
+those trailers: one per intent under way in the committing worktree. It is
+provenance, not attestation, never blocks a commit, and does nothing in a
+repository without a ledger. See
+[Git integration](git-integration.md#the-commit-hook-opt-in).
 
 Publishing again after `PROVISIONAL` or `VALIDATED` creates a new ChangeSet with
 `supersedes_changeset_id`, marks the previous record `SUPERSEDED`, and returns

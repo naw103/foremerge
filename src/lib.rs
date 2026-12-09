@@ -18,6 +18,7 @@ pub mod db;
 mod demo;
 pub mod exclusions;
 pub mod git;
+pub mod hooks;
 pub mod integrations;
 pub mod ledger;
 pub mod mcp;

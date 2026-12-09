@@ -167,8 +167,40 @@ enum Commands {
     /// Recover the coordination ledger: set it aside, start fresh, or restore a backup.
     #[command(subcommand)]
     Ledger(LedgerCommand),
+    /// Install, remove or inspect the opt-in Git hook that adds a
+    /// Foremerge-Intent trailer to commits.
+    #[command(subcommand)]
+    Hooks(HooksCommand),
     /// Raw JSON API escape hatch using configured local auth.
     Request(RequestArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksCommand {
+    /// Install a prepare-commit-msg hook that adds a `Foremerge-Intent: <id>`
+    /// trailer for each intent under way in the committing worktree.
+    ///
+    /// The trailer is provenance, not attestation: anyone can write one. The
+    /// hook never blocks a commit: it exits 0 whatever happens, reads the
+    /// ledger read-only, does nothing in a repository without a ledger, and
+    /// leaves merge commits, untouched templates, empty messages and messages
+    /// that already name an intent alone. It is installed where Git runs
+    /// hooks from, `core.hooksPath` included, and never replaces a hook
+    /// Foremerge did not write: that is refused, with the line to add to it
+    /// instead. `setup` never installs it.
+    Install,
+    /// Remove the hook if Foremerge installed it; any other hook is left alone.
+    Uninstall,
+    /// Say whether the hook is installed where Git will run it.
+    Status,
+    /// What the installed hook runs, with Git's prepare-commit-msg arguments.
+    /// It prints nothing and always exits 0.
+    #[command(hide = true)]
+    PrepareCommitMsg {
+        message_file: PathBuf,
+        source: Option<String>,
+        commit: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -892,6 +924,23 @@ pub fn run() {
     let command_name = command_path(&matches);
     let cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
+    // The commit hook runs this before every commit, so it skips the logging
+    // and async runtime set-up below, and it must never fail a commit.
+    if let Commands::Hooks(HooksCommand::PrepareCommitMsg {
+        message_file,
+        source,
+        commit: _,
+    }) = &cli.command
+    {
+        let cwd = cli.cwd.canonicalize().unwrap_or(cli.cwd.clone());
+        crate::hooks::prepare_commit_msg(
+            &cwd,
+            cli.database.as_deref(),
+            message_file,
+            source.as_deref(),
+        );
+        std::process::exit(0);
+    }
     let mcp_mode = matches!(&cli.command, Commands::Mcp);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1015,6 +1064,43 @@ async fn execute(cli: Cli) -> Result<Completion> {
             after.as_deref(),
             *limit,
         )?;
+        emit(cli.json, serde_json::to_value(report)?)?;
+        return Ok(Completion::Normal);
+    }
+    // Hook management writes only into Git's hooks directory and never opens
+    // the ledger for writing, so it is answered before anything else is.
+    if let Commands::Hooks(command) = &cli.command {
+        let report = match command {
+            HooksCommand::Install => {
+                let executable = std::env::current_exe().context("resolve Foremerge executable")?;
+                crate::hooks::install(&cwd, cli.database.as_deref(), &executable)?
+            }
+            HooksCommand::Uninstall => crate::hooks::uninstall(&cwd, cli.database.as_deref())?,
+            HooksCommand::Status => {
+                let executable = std::env::current_exe().context("resolve Foremerge executable")?;
+                crate::hooks::status(&cwd, cli.database.as_deref(), &executable)?
+            }
+            HooksCommand::PrepareCommitMsg {
+                message_file,
+                source,
+                commit: _,
+            } => {
+                // `run` answers this before the runtime starts; this is only
+                // reached when `execute` is called some other way.
+                crate::hooks::prepare_commit_msg(
+                    &cwd,
+                    cli.database.as_deref(),
+                    message_file,
+                    source.as_deref(),
+                );
+                return Ok(Completion::Normal);
+            }
+        };
+        if !cli.json {
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
         emit(cli.json, serde_json::to_value(report)?)?;
         return Ok(Completion::Normal);
     }
@@ -1470,6 +1556,8 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 json!({ "branch": branch, "path": path, "base": base, "created": true }),
             )?;
         }
+        // Answered above; never opens the ledger.
+        Commands::Hooks(_) => bail!("unsupported command dispatch"),
         command => {
             let service = open_service(&database, &cwd)?;
             execute_service(command, service, &cwd, cli.json).await?;
@@ -2654,7 +2742,15 @@ async fn execute_service(
         Commands::Changeset(ChangeSetCommand::Commit {
             changeset_id,
             git_ref,
-        }) => serde_json::to_value(service.record_commit(&changeset_id, &git_ref)?)?,
+        }) => {
+            let recorded = service.record_commit(&changeset_id, &git_ref)?;
+            if !json_mode {
+                for warning in &recorded.warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            serde_json::to_value(recorded)?
+        }
         Commands::Coordinate(CoordinateCommand::Send {
             from_agent_id,
             to_agent_id,

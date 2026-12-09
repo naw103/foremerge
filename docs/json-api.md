@@ -659,11 +659,18 @@ next. The committed ChangeSet records how containment was shown in
 `provenance.integration`:
 
 ```json
-{"method":"content","merge_bases":["<sha>"],"paths_checked":2,"paths_with_other_changes":["CHANGELOG.md"]}
+{"method":"content","merge_bases":["<sha>"],"paths_checked":2,"paths_with_other_changes":["CHANGELOG.md"],"added_lines":{"base":"<sha>","files_checked":2},"intent_trailers":["int_..."]}
 ```
 
-`method` is `ancestor` or `content`; the other fields appear only for
-`content`. Every later read of the ChangeSet returns it, and the
+`method` is `ancestor` or `content`; `merge_bases`, `paths_checked` and
+`paths_with_other_changes` appear only for `content`. `added_lines` and
+`intent_trailers` come from two advisory checks that run for both and never
+refuse the record: whether every line the ChangeSet added is still in the
+commit, and which `Foremerge-Intent` trailers it carries. When either finds
+something, the response carries a `warnings` array (`dropped_lines`,
+`intent_trailer_mismatch`); see
+[Git integration](git-integration.md#after-the-record-dropped-lines-and-intent-trailers).
+Every later read of the ChangeSet returns it, and the
 `changeset.committed` event stores the same object as the immutable copy. The
 caller
 remains responsible for supplying the intended target ref; the MVP does not

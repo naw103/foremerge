@@ -315,6 +315,109 @@ candidate's changes by another route is indistinguishable from its landing,
 and is accepted. As with ancestry, the recorded commit is caller-attested:
 Foremerge does not check that it reached any particular branch or remote.
 
+## After the record: dropped lines and intent trailers
+
+Containment answers whether the accepted commit landed. It does not answer
+whether all of it survived: a merge commit whose conflict resolution quietly
+lost one of the candidate's lines still has the accepted commit in its
+history, so ancestry passes and nobody reviews a merge that said it
+succeeded. Once containment is settled, `record_commit` runs two more checks.
+Neither can refuse the record, change its state, or change what it stores
+beyond the evidence below; a check that cannot run says why in the evidence
+instead of failing the call.
+
+**Added lines.** Every line the accepted ChangeSet added must still be in the
+recorded commit. The lines are measured from the ChangeSet's recorded diff
+base, the same `base_ref..accepted_commit` range its `diff_hash` covers, so a
+ChangeSet published with its first parent as base is checked for its last
+commit only. Comparison is per file and counts lines as a multiset:
+
+- a line is *added* when the accepted commit's version of the file holds more
+  copies of it than the base's version did, so a line moved within the file
+  is not an addition;
+- it is *present* when the recorded commit's version holds at least as many
+  copies as were added. Dropping one copy of a line that also appears
+  elsewhere in the file, such as a closing brace, goes unnoticed; the check
+  never blames the candidate for other edits to lines it did not add;
+- whitespace-only differences do not count: lines are compared with leading
+  and trailing whitespace removed and every inner run of whitespace read as
+  one space, so re-indenting or re-spacing a line is not a drop. Blank lines
+  are not counted at all;
+- paths are compared without rename detection, so a file renamed after
+  acceptance reads as dropped, with `absent: true`. Binary files, files over
+  the 64 MiB comparison budget, and paths that are no longer regular files
+  are listed under `not_compared`.
+
+The result is `provenance.integration.added_lines`: the `base`, how many
+`files_checked`, and any `dropped` files, each with `lines_added` and
+`lines_missing`. When it finds any, the `record_commit` response carries a
+`dropped_lines` warning in `warnings` naming each file and how many of its
+added lines are missing. Lines can change for good reasons between acceptance
+and integration, such as a later edit, a rename or a reformat, which is why
+this is a warning and not a refusal: read the files before treating it as
+lost work. A ChangeSet that records no diff base (`shallow_boundary` or
+`unborn_worktree`) is not checked, and `added_lines.skipped` says so.
+
+**Intent trailers.** The values of the recorded commit's `Foremerge-Intent`
+trailers are kept as `provenance.integration.intent_trailers`. When there are
+some and none names the intent being recorded, the response carries an
+`intent_trailer_mismatch` warning. That usually means the caller recorded a
+later commit that merely contains the work, such as the branch tip after
+other work landed, rather than the commit it landed in. A trailer is
+provenance, not attestation: anyone writing a commit message can add one, so
+the warning asks for a look and proves nothing either way.
+
+Both findings are stored in `provenance.integration` and in the
+`changeset.committed` event, so later reads show them. `warnings` itself
+belongs to the `record_commit` response and is absent from later reads.
+
+## The commit hook (opt-in)
+
+`foremerge hooks install` installs a `prepare-commit-msg` hook that adds a
+`Foremerge-Intent: <intent id>` trailer to commits made while the committing
+worktree has an intent under way. The link between an intent and its commits
+then lives in Git: it shows in `git log`, survives without Foremerge, and gives
+`record_commit` the trailer it reads.
+
+```bash
+foremerge hooks install     # install, or update one Foremerge installed
+foremerge hooks status      # installed, outdated, absent, foreign or chained
+foremerge hooks uninstall   # remove it if Foremerge installed it
+```
+
+Only that command installs it; `foremerge setup` never does. What the hook
+does:
+
+- It names every intent under way in the committing worktree: intents not
+  `ACCEPTED`, `COMMITTED` or `DISCARDED`, owned by an agent registered with
+  that worktree, one trailer each, oldest first. A linked worktree and the
+  main checkout are different worktrees. Accepted work is pinned, so commits
+  made after acceptance are not counted as part of it.
+- It leaves alone merge commits, a message that already has a
+  `Foremerge-Intent` line (written by an agent, or kept by an amend, rebase or
+  cherry-pick), a commit template, and a message with no text yet. The last
+  two would otherwise change what Git does: Git aborts a commit whose message
+  is empty or an untouched template, and a trailer alone would make it commit
+  instead. So a commit written in the editor gets no trailer; add one with
+  `git commit --trailer "Foremerge-Intent: <id>"`.
+- It reads the ledger read-only and never creates, initializes or migrates
+  one. In a repository without a ledger it does nothing.
+- It never blocks a commit. The script exits 0 whatever happens: a missing
+  Foremerge binary, an unreadable ledger, a ledger at another schema. It runs
+  the binary that installed it, or the `foremerge` on `PATH` when that one is
+  gone.
+
+The hook goes where Git runs hooks from, which is `core.hooksPath` when that
+is set; the report says so, because every repository using that directory then
+runs it. A `prepare-commit-msg` that Foremerge did not write is never replaced:
+`install` refuses with `HOOK_EXISTS` and prints the line to add to that hook
+instead, which runs Foremerge's and ignores its result. `status` reports such
+a hook as `chained`, and `uninstall` leaves it, and that line, alone.
+
+The trailer is provenance, not attestation. An agent can write it itself, and
+a rebase or squash can drop or merge it; nothing in Foremerge treats it as
+proof of anything.
+
 ## Failure behavior
 
 - Outside Git, discovery reports that no worktree was found and storage falls

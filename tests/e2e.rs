@@ -15936,10 +15936,684 @@ fn ancestry_is_still_checked_first_and_named_as_the_method() {
         None,
         ["changeset", "show", fixture.changeset.as_str()],
     );
+    // Ancestry carries none of content's evidence. The added-lines check runs
+    // whichever method applies, measured from the ChangeSet's recorded base,
+    // here the candidate's first commit.
     assert_eq!(
         shown["data"]["provenance"]["integration"],
-        json!({ "method": "ancestor" })
+        json!({
+            "method": "ancestor",
+            "added_lines": { "base": fixture.first, "files_checked": 1 }
+        })
     );
+}
+
+// The post-condition on a recorded integration (I-086): every line the
+// accepted ChangeSet added must still be in the integration commit. A merge or
+// conflict resolution that quietly drops one still contains the accepted
+// commit by ancestry, so nothing else notices. The check only warns: it never
+// refuses the record or changes what the record does.
+
+/// An accepted candidate on `feature` that adds three lines to `lib.txt`,
+/// with the worktree switched back to `trunk` ready for a landing. Returns
+/// the fixture and the commit the candidate branched from.
+fn accepted_line_adding_candidate() -> (LandingFixture, String) {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    git(&root, ["switch", "--quiet", "-c", "trunk"]);
+    fs::write(root.join("lib.txt"), "alpha\nomega\n").expect("write lib");
+    git(&root, ["add", "lib.txt"]);
+    git(&root, ["commit", "--quiet", "-m", "trunk base"]);
+    let fork_point = git(&root, ["rev-parse", "HEAD"]);
+    git(&root, ["switch", "--quiet", "-c", "feature"]);
+    fs::write(
+        root.join("lib.txt"),
+        "alpha\nfn first() {}\nfn second() {}\nfn third() {}\nomega\n",
+    )
+    .expect("edit lib");
+    git(
+        &root,
+        ["commit", "--quiet", "-am", "candidate: three functions"],
+    );
+    let accepted = git(&root, ["rev-parse", "HEAD"]);
+    let (agent, intent) = create_active_test_work(&root, "line-owner", "lines");
+    let changeset = publish_test_revision(&root, &agent, &intent, "Three functions");
+    cli_success(
+        &root,
+        None,
+        ["changeset", "validate", changeset.as_str(), "--", "true"],
+    );
+    let accepted_changeset = cli_success(&root, None, ["changeset", "accept", changeset.as_str()]);
+    assert_eq!(accepted_changeset["data"]["accepted_commit"], accepted);
+    git(&root, ["switch", "--quiet", "trunk"]);
+    (
+        LandingFixture {
+            repo,
+            intent,
+            changeset,
+            fork_point: fork_point.clone(),
+            first: accepted.clone(),
+            accepted,
+        },
+        fork_point,
+    )
+}
+
+/// Merge `feature` into `trunk` with a merge commit whose `lib.txt` is
+/// `resolved`, as a conflict resolution or a hand-edited merge would leave it.
+fn merge_feature_resolving_lib(root: &Path, resolved: &str, message: &str) -> String {
+    git(
+        root,
+        ["merge", "--quiet", "--no-ff", "--no-commit", "feature"],
+    );
+    fs::write(root.join("lib.txt"), resolved).expect("resolve lib");
+    git(root, ["add", "lib.txt"]);
+    git(root, ["commit", "--quiet", "-m", message]);
+    git(root, ["rev-parse", "HEAD"])
+}
+
+#[test]
+fn an_integration_that_silently_drops_an_added_line_is_recorded_with_a_warning() {
+    let (fixture, fork_point) = accepted_line_adding_candidate();
+    let root = &fixture.repo.root;
+    // The merge reports success, contains the accepted commit, and has lost
+    // one of the three lines the candidate added.
+    let merge = merge_feature_resolving_lib(
+        root,
+        "alpha\nfn first() {}\nfn third() {}\nomega\n",
+        "Merge feature",
+    );
+    let ancestry = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", &fixture.accepted, &merge])
+        .status()
+        .expect("run git merge-base");
+    assert!(
+        ancestry.success(),
+        "the merge must contain the accepted commit"
+    );
+
+    // The record still succeeds and moves the work on exactly as before.
+    let output = record_landing(root, &fixture.changeset, &merge);
+    assert!(
+        output.status.success(),
+        "a dropped line must not refuse the record: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let committed = parse_cli_json(&output);
+    assert_eq!(committed["data"]["status"], "COMMITTED", "{committed}");
+    assert_eq!(committed["data"]["integration_commit"], merge);
+    let integration = &committed["data"]["provenance"]["integration"];
+    assert_eq!(integration["method"], "ancestor");
+    assert_eq!(
+        integration["added_lines"],
+        json!({
+            "base": fork_point,
+            "files_checked": 1,
+            "dropped": [{ "path": "lib.txt", "lines_added": 3, "lines_missing": 1 }]
+        })
+    );
+    let warnings = committed["data"]["warnings"]
+        .as_array()
+        .expect("record_commit warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(warning.starts_with("dropped_lines: "), "{warning}");
+    assert!(warning.contains("lib.txt (1 of 3 missing)"), "{warning}");
+    assert!(warning.contains("advisory"), "{warning}");
+    assert!(warning.contains("for good reasons"), "{warning}");
+    let intent = cli_success(root, None, ["intent", "show", fixture.intent.as_str()]);
+    assert_eq!(intent["data"]["intent"]["status"], "COMMITTED", "{intent}");
+
+    // The finding is evidence on the record and in the immutable event; the
+    // warning itself belongs to the response that recorded it.
+    let event = committed_event(root, &fixture.changeset);
+    assert_eq!(
+        event["payload"]["integration"]["added_lines"],
+        integration["added_lines"]
+    );
+    let shown = cli_success(
+        root,
+        None,
+        ["changeset", "show", fixture.changeset.as_str()],
+    );
+    assert_eq!(shown["data"]["provenance"]["integration"], *integration);
+    assert!(shown["data"].get("warnings").is_none(), "{shown}");
+}
+
+#[test]
+fn a_clean_integration_records_no_warning_even_when_it_reindents_an_added_line() {
+    let (fixture, _) = accepted_line_adding_candidate();
+    let root = &fixture.repo.root;
+    // Every added line survives; one is re-indented and one gains trailing
+    // whitespace, which are whitespace-only differences and do not count.
+    let merge = merge_feature_resolving_lib(
+        root,
+        "alpha\nfn first() {}\n    fn second() {}\nfn third() {}  \nomega\n",
+        "Merge feature",
+    );
+    let output = record_landing(root, &fixture.changeset, &merge);
+    assert!(
+        output.status.success(),
+        "clean landing was refused: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let committed = parse_cli_json(&output);
+    assert_eq!(committed["data"]["status"], "COMMITTED", "{committed}");
+    assert!(committed["data"].get("warnings").is_none(), "{committed}");
+    let added = &committed["data"]["provenance"]["integration"]["added_lines"];
+    assert_eq!(added["files_checked"], 1, "{added}");
+    assert!(added.get("dropped").is_none(), "{added}");
+    assert!(added.get("skipped").is_none(), "{added}");
+}
+
+#[test]
+fn an_integration_commit_naming_another_intent_is_recorded_with_a_warning() {
+    let (fixture, _) = accepted_line_adding_candidate();
+    let root = &fixture.repo.root;
+    let other = "int_00000000000000000000000000000000";
+    git(
+        root,
+        [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            &format!("Merge feature\n\nForemerge-Intent: {other}"),
+            "feature",
+        ],
+    );
+    let merge = git(root, ["rev-parse", "HEAD"]);
+    let output = record_landing(root, &fixture.changeset, &merge);
+    assert!(
+        output.status.success(),
+        "a trailer must not refuse the record: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let committed = parse_cli_json(&output);
+    assert_eq!(committed["data"]["status"], "COMMITTED", "{committed}");
+    assert_eq!(
+        committed["data"]["provenance"]["integration"]["intent_trailers"],
+        json!([other])
+    );
+    let warnings = committed["data"]["warnings"]
+        .as_array()
+        .expect("record_commit warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(
+        warning.starts_with("intent_trailer_mismatch: "),
+        "{warning}"
+    );
+    assert!(warning.contains(other), "{warning}");
+    assert!(warning.contains(&fixture.intent), "{warning}");
+    assert!(warning.contains("provenance, not attestation"), "{warning}");
+}
+
+#[test]
+fn an_integration_commit_naming_this_intent_among_others_is_recorded_quietly() {
+    let (fixture, _) = accepted_line_adding_candidate();
+    let root = &fixture.repo.root;
+    let other = "int_00000000000000000000000000000000";
+    git(
+        root,
+        [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            &format!(
+                "Merge feature\n\nForemerge-Intent: {other}\nforemerge-intent: {}",
+                fixture.intent
+            ),
+            "feature",
+        ],
+    );
+    let merge = git(root, ["rev-parse", "HEAD"]);
+    let committed = cli_success(
+        root,
+        None,
+        [
+            "changeset",
+            "commit",
+            fixture.changeset.as_str(),
+            "--git-ref",
+            merge.as_str(),
+        ],
+    );
+    assert_eq!(committed["data"]["status"], "COMMITTED", "{committed}");
+    assert_eq!(
+        committed["data"]["provenance"]["integration"]["intent_trailers"],
+        json!([other, fixture.intent])
+    );
+    assert!(committed["data"].get("warnings").is_none(), "{committed}");
+}
+
+// The opt-in `prepare-commit-msg` hook (I-054). Every command here runs with
+// Git's global and system configuration replaced by an empty file, so a
+// contributor's own `core.hooksPath` can neither receive the hook nor keep
+// it from running.
+
+/// Point `command` at an empty global Git configuration and no system one.
+fn without_user_git_config<'a>(command: &'a mut Command, temp: &Path) -> &'a mut Command {
+    let global = temp.join("empty-gitconfig");
+    if !global.exists() {
+        fs::write(&global, "").expect("write empty Git configuration");
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("FOREMERGE_DB")
+}
+
+fn hooks_cli(repo: &RepoFixture, args: &[&str]) -> Output {
+    let mut command = cli_command(&repo.root, None);
+    without_user_git_config(&mut command, repo.temp.path())
+        .arg("hooks")
+        .args(args)
+        .output()
+        .expect("run foremerge hooks")
+}
+
+fn hooks_success(repo: &RepoFixture, args: &[&str]) -> Value {
+    let output = hooks_cli(repo, args);
+    assert!(
+        output.status.success(),
+        "foremerge hooks {args:?} failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_cli_json(&output)
+}
+
+/// Run Git in `cwd` without the user's configuration, as a commit with the
+/// hook installed would run.
+fn hooked_git(repo: &RepoFixture, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new("git");
+    without_user_git_config(&mut command, repo.temp.path())
+        .arg("-C")
+        .arg(cwd)
+        .args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run git")
+}
+
+fn hooked_commit(repo: &RepoFixture, cwd: &Path, args: &[&str]) {
+    let output = hooked_git(repo, cwd, args, &[]);
+    assert!(
+        output.status.success(),
+        "git {args:?} failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The `Foremerge-Intent` trailers on `HEAD`, as Git parses them.
+fn head_intent_trailers(cwd: &Path) -> Vec<String> {
+    git(
+        cwd,
+        [
+            "log",
+            "-1",
+            "--format=%(trailers:key=Foremerge-Intent,valueonly)",
+        ],
+    )
+    .lines()
+    .map(str::to_string)
+    .filter(|line| !line.is_empty())
+    .collect()
+}
+
+fn head_message(cwd: &Path) -> String {
+    git(cwd, ["log", "-1", "--format=%B"])
+}
+
+#[test]
+fn the_commit_hook_names_each_active_intent_and_never_stands_in_the_way() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    let ledger = root.join(".git").join("foremerge").join("state.sqlite3");
+    let hook = root.join(".git").join("hooks").join("prepare-commit-msg");
+
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "absent", "{status}");
+
+    // Installed before there is a ledger: it says the hook will do nothing
+    // yet, and a commit goes through untouched without creating one.
+    let installed = hooks_success(&repo, &["install"]);
+    assert_eq!(installed["data"]["state"], "installed", "{installed}");
+    assert_eq!(installed["data"]["ledger_exists"], false);
+    assert!(installed["data"].get("core_hooks_path").is_none());
+    assert!(
+        installed["data"]["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("no Foremerge ledger")),
+        "{installed}"
+    );
+    let script = fs::read_to_string(&hook).expect("read installed hook");
+    assert!(script.contains("# foremerge-managed: prepare-commit-msg"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&hook)
+            .expect("hook metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "the hook must be executable");
+    }
+    let again = hooks_success(&repo, &["install"]);
+    assert_eq!(again["data"]["state"], "unchanged", "{again}");
+    hooked_commit(
+        &repo,
+        &root,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "before the ledger",
+        ],
+    );
+    assert!(head_intent_trailers(&root).is_empty());
+    assert!(!ledger.exists(), "the hook must never create a ledger");
+
+    // With work under way in this worktree, a commit names its intent.
+    let (agent, intent) = create_active_test_work(&root, "hooked", "hook-trailers");
+    fs::write(root.join("README.md"), "# fixture\nchanged\n").expect("edit file");
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "-am", "Change the readme"],
+    );
+    assert_eq!(head_intent_trailers(&root), vec![intent.clone()]);
+    let message = head_message(&root);
+    assert!(
+        message.starts_with("Change the readme\n\nForemerge-Intent: "),
+        "{message}"
+    );
+
+    // Two intents under way in the worktree: one trailer each, oldest first.
+    let (_, second) = create_active_test_work(&root, "hooked-second", "hook-trailers-two");
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Both"],
+    );
+    assert_eq!(
+        head_intent_trailers(&root),
+        vec![intent.clone(), second.clone()]
+    );
+
+    // A message that already names an intent is left exactly as written.
+    hooked_commit(
+        &repo,
+        &root,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Mine only",
+            "-m",
+            &format!("Foremerge-Intent: {second}"),
+        ],
+    );
+    assert_eq!(head_intent_trailers(&root), vec![second.clone()]);
+
+    // Amending keeps the trailers the commit already has.
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--amend", "--no-edit", "--allow-empty"],
+    );
+    assert_eq!(head_intent_trailers(&root), vec![second.clone()]);
+
+    // A merge commit records where two lines of work met, not one intent.
+    let trunk = git(&root, ["branch", "--show-current"]);
+    git(&root, ["switch", "--quiet", "-c", "side"]);
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Side work"],
+    );
+    git(&root, ["switch", "--quiet", trunk.as_str()]);
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Trunk work"],
+    );
+    hooked_commit(
+        &repo,
+        &root,
+        &["merge", "--quiet", "--no-ff", "-m", "Merge side", "side"],
+    );
+    assert!(
+        head_intent_trailers(&root).is_empty(),
+        "{}",
+        head_message(&root)
+    );
+
+    // An empty message still aborts the commit: a trailer alone must not
+    // turn an abandoned edit into a commit.
+    let head = git(&root, ["rev-parse", "HEAD"]);
+    let abandoned = hooked_git(
+        &repo,
+        &root,
+        &["commit", "--allow-empty"],
+        &[("GIT_EDITOR", "true")],
+    );
+    assert!(!abandoned.status.success(), "an empty message must abort");
+    assert_eq!(git(&root, ["rev-parse", "HEAD"]), head);
+    let empty = hooked_git(&repo, &root, &["commit", "--allow-empty", "-m", ""], &[]);
+    assert!(!empty.status.success(), "an empty -m must still abort");
+    assert_eq!(git(&root, ["rev-parse", "HEAD"]), head);
+
+    // A ledger the hook cannot read never blocks a commit.
+    let broken = repo.temp.path().join("not-a-ledger.sqlite3");
+    fs::write(&broken, "this is not SQLite").expect("write broken ledger");
+    let output = hooked_git(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Broken ledger"],
+        &[("FOREMERGE_DB", broken.to_str().expect("UTF-8 path"))],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(head_intent_trailers(&root).is_empty());
+
+    // Once the work ends, its commits stop naming it.
+    cli_success(
+        &root,
+        None,
+        [
+            "work",
+            "discard",
+            intent.as_str(),
+            "--agent",
+            agent.as_str(),
+            "--reason",
+            "hook test finished with it",
+        ],
+    );
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "After"],
+    );
+    assert_eq!(head_intent_trailers(&root), vec![second]);
+
+    let removed = hooks_success(&repo, &["uninstall"]);
+    assert_eq!(removed["data"]["state"], "removed", "{removed}");
+    assert!(!hook.exists());
+    let gone = hooks_success(&repo, &["uninstall"]);
+    assert_eq!(gone["data"]["state"], "absent", "{gone}");
+}
+
+#[test]
+fn the_commit_hook_names_only_the_committing_worktrees_intents() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    let linked = repo.temp.path().join("linked");
+    git(
+        &root,
+        [
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "linked-work",
+            linked.to_str().expect("UTF-8 path"),
+        ],
+    );
+    hooks_success(&repo, &["install"]);
+    let (_, intent) = create_active_test_work(&linked, "linked-agent", "linked-task");
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Main checkout"],
+    );
+    assert!(head_intent_trailers(&root).is_empty());
+    hooked_commit(
+        &repo,
+        &linked,
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Linked worktree",
+        ],
+    );
+    assert_eq!(head_intent_trailers(&linked), vec![intent]);
+}
+
+#[test]
+fn hooks_install_leaves_a_foreign_hook_alone_and_follows_core_hooks_path() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    let hook = root.join(".git").join("hooks").join("prepare-commit-msg");
+    let foreign = "#!/bin/sh\necho mine >/dev/null\n";
+    fs::create_dir_all(hook.parent().expect("hooks directory")).expect("create hooks directory");
+    fs::write(&hook, foreign).expect("write foreign hook");
+
+    let refused = hooks_cli(&repo, &["install"]);
+    assert!(
+        !refused.status.success(),
+        "a foreign hook must not be replaced"
+    );
+    let refused = parse_cli_json(&refused);
+    assert_eq!(refused["error"]["code"], "HOOK_EXISTS", "{refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("hooks prepare-commit-msg \"$@\""),
+        "the refusal must say how to chain the hook: {message}"
+    );
+    assert_eq!(fs::read_to_string(&hook).expect("read hook"), foreign);
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "foreign", "{status}");
+    let kept = hooks_success(&repo, &["uninstall"]);
+    assert_eq!(kept["data"]["state"], "foreign", "{kept}");
+    assert_eq!(fs::read_to_string(&hook).expect("read hook"), foreign);
+
+    // Chained by hand, as the refusal says.
+    let chain = message
+        .rsplit_once("add this line to it: ")
+        .map(|(_, line)| line.to_string())
+        .expect("chain line in the refusal");
+    fs::write(&hook, format!("{foreign}{chain}\n")).expect("chain the hook");
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "chained", "{status}");
+    let (_, intent) = create_active_test_work(&root, "chained", "chained-task");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("make executable");
+        hooked_commit(
+            &repo,
+            &root,
+            &["commit", "--quiet", "--allow-empty", "-m", "Chained"],
+        );
+        assert_eq!(head_intent_trailers(&root), vec![intent]);
+    }
+    #[cfg(not(unix))]
+    let _ = intent;
+
+    // core.hooksPath decides where Git runs hooks from, so that is where the
+    // hook goes, and the report says so. The foreign hook is untouched.
+    git(&root, ["config", "core.hooksPath", "custom-hooks"]);
+    let installed = hooks_success(&repo, &["install"]);
+    assert_eq!(installed["data"]["state"], "installed", "{installed}");
+    assert_eq!(installed["data"]["core_hooks_path"], "custom-hooks");
+    let path = PathBuf::from(installed["data"]["path"].as_str().expect("hook path"));
+    assert_eq!(
+        path.canonicalize().expect("installed hook"),
+        root.join("custom-hooks")
+            .join("prepare-commit-msg")
+            .canonicalize()
+            .expect("expected hook")
+    );
+    assert!(
+        installed["data"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .is_some_and(|text| text.contains("core.hooksPath"))),
+        "{installed}"
+    );
+    assert_eq!(
+        fs::read_to_string(&hook).expect("read hook"),
+        format!("{foreign}{chain}\n")
+    );
+}
+
+#[test]
+fn a_commit_written_under_the_hook_records_quietly_against_its_own_intent() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    hooks_success(&repo, &["install"]);
+    let (agent, intent) = create_active_test_work(&root, "provenance", "provenance-task");
+    fs::write(root.join("feature.txt"), "one\ntwo\n").expect("write feature");
+    git(&root, ["add", "feature.txt"]);
+    hooked_commit(
+        &repo,
+        &root,
+        &["commit", "--quiet", "-m", "Add the feature"],
+    );
+    assert_eq!(head_intent_trailers(&root), vec![intent.clone()]);
+    let changeset = publish_test_revision(&root, &agent, &intent, "Add the feature");
+    cli_success(
+        &root,
+        None,
+        ["changeset", "validate", changeset.as_str(), "--", "true"],
+    );
+    cli_success(&root, None, ["changeset", "accept", changeset.as_str()]);
+    let head = git(&root, ["rev-parse", "HEAD"]);
+    let committed = cli_success(
+        &root,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset.as_str(),
+            "--git-ref",
+            head.as_str(),
+        ],
+    );
+    let integration = &committed["data"]["provenance"]["integration"];
+    assert_eq!(integration["intent_trailers"], json!([intent]));
+    assert_eq!(
+        integration["added_lines"]["files_checked"], 1,
+        "{integration}"
+    );
+    assert!(committed["data"].get("warnings").is_none(), "{committed}");
 }
 
 /// Publish, validate and try to accept a consumer that depends on the
