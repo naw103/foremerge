@@ -1068,11 +1068,6 @@ fn tool(
     })
 }
 
-fn with_input_any_of(mut definition: Value, any_of: Value) -> Value {
-    definition["inputSchema"]["anyOf"] = any_of;
-    definition
-}
-
 fn with_destructive_hint(mut definition: Value) -> Value {
     definition["annotations"]["destructiveHint"] = Value::Bool(true);
     definition
@@ -1094,25 +1089,19 @@ pub fn tool_catalog() -> Vec<Value> {
             false,
             false,
         ),
-        with_input_any_of(
-            tool(
-                "check_conflicts",
-                "Check intent conflicts",
-                "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent from INTENT through VALIDATED, excluding ACCEPTED, COMMITTED and DISCARDED; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true when the ids are per-call eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
-                json!({
-                    "agent_id": { "type": "string", "description": "Optional caller agent id. Informational only; it does not change which work is compared." },
-                    "intent_id": { "type": "string", "minLength": 1, "description": "A published intent (int_...) to check. Provide this or intent." },
-                    "intent": { "type": "string", "minLength": 1, "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id. Passing an intent id here is rejected; use intent_id." },
-                    "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Scopes to compare, each with the operation you would perform. With intent text, these are the proposed scopes. With intent_id, non-empty scopes replace the intent's own for this check only." }
-                }),
-                &[],
-                true,
-                false,
-            ),
-            json!([
-                { "required": ["intent_id"] },
-                { "required": ["intent"] }
-            ]),
+        tool(
+            "check_conflicts",
+            "Check intent conflicts",
+            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent from INTENT through VALIDATED, excluding ACCEPTED, COMMITTED and DISCARDED; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true when the ids are per-call eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
+            json!({
+                "agent_id": { "type": "string", "description": "Optional caller agent id. Informational only; it does not change which work is compared." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "A published intent (int_...) to check. Provide this or intent." },
+                "intent": { "type": "string", "minLength": 1, "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id. Passing an intent id here is rejected; use intent_id." },
+                "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Scopes to compare, each with the operation you would perform. With intent text, these are the proposed scopes. With intent_id, non-empty scopes replace the intent's own for this check only." }
+            }),
+            &[],
+            true,
+            false,
         ),
         tool(
             "claim_work",
@@ -1658,13 +1647,17 @@ mod tests {
             named("check_conflicts")["annotations"]["idempotentHint"],
             false
         );
-        assert_eq!(
-            named("check_conflicts")["inputSchema"]["anyOf"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
+        // Claude Code drops a tool whose input schema has a root anyOf,
+        // oneOf or allOf, so a combinator there would hide the tool.
+        for tool in tools {
+            for keyword in ["anyOf", "oneOf", "allOf"] {
+                assert!(
+                    tool["inputSchema"].get(keyword).is_none(),
+                    "{} has a root {keyword}",
+                    tool["name"]
+                );
+            }
+        }
         assert_eq!(
             named("publish_changeset")["inputSchema"]["properties"]["tests"]["items"]["required"],
             json!(["command", "status"])
@@ -1749,6 +1742,30 @@ mod tests {
                 "clientInfo": { "name": "test", "version": "1" }
             }
         })
+    }
+
+    /// The schema no longer says that check_conflicts needs intent_id or
+    /// intent, so the server must still refuse a call that sends neither.
+    #[tokio::test]
+    async fn check_conflicts_without_intent_id_or_intent_is_refused() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let response = handle_message(
+            &service,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "check_conflicts", "arguments": { "scopes": [] } }
+            }),
+        )
+        .await
+        .expect("MCP tool response");
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("INVALID_INPUT") && text.contains("intent_id or intent"),
+            "{response}"
+        );
     }
 
     #[tokio::test]

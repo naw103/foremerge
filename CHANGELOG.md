@@ -9,6 +9,14 @@ changes when they are called out here with a migration note.
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude Code can call `check_conflicts` again. Its input schema had a
+  top-level `anyOf` requiring `intent_id` or `intent`, and Claude Code drops any
+  tool whose schema has one, so the tool was missing from Claude Code sessions.
+  The schema no longer has it; a call with neither field is still refused with
+  `INVALID_INPUT`, as before.
+
 ## [0.7.0] - 2026-11-12
 
 This is a minor version because a conflict listed in `status` no longer carries
