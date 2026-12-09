@@ -156,6 +156,32 @@ changes when they are called out here with a migration note.
   a repository or when the temporary directory is inside one, and every Git
   command it runs, the service's included, ignores your global and system Git
   configuration and hooks.
+- `doctor --client <client>` in a worktree with no configuration for that
+  client, while the repository has other worktrees, now says that setup
+  configures only the checkout it runs in, names the setup command to run in
+  this worktree, and names any other worktree that is configured. Before, a
+  worktree created after setup reported the same plain step as a repository
+  that had never been set up, though the operator had just run setup in
+  another worktree.
+- `doctor --client claude` and `--client cursor` warn, in the client's new
+  `mcp_config_warnings` and in the top-level `warnings`, when the project MCP
+  file's `--cwd` names another checkout. A different repository is reported as
+  one whose ledger the server would read and write instead of this one's;
+  another worktree of this repository, which shares the ledger, is reported in
+  milder terms. They also warn when that file is tracked by Git while its
+  entry pins an absolute path, because committing it is how one checkout's
+  paths reach every clone and worktree. The portable templates in this
+  repository pin no path and are not reported. Doctor never runs the command
+  the file names.
+- Each client in the `setup` report now names the binary its MCP entry
+  launches as `mcp_command`. Setup warns when `foremerge` on `PATH` resolves to
+  a different file than a configured client launches, and names both, so an
+  upgrade that put a newer binary on `PATH` while an existing entry kept the
+  older one is no longer silent. That installation is no longer reported a
+  second time in the generic warning about other installations. The paths are
+  compared; neither binary is run.
+- `docs/agent-clients.md` has a worktree section: run setup in each worktree,
+  do not commit the generated files, and what doctor reports.
 
 ### Changed
 

@@ -28,7 +28,7 @@ static STUB_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 type Test = (&'static str, fn());
 
-const TESTS: [Test; 2] = [
+const TESTS: [Test; 3] = [
     (
         "setup_then_doctor_agree_for_every_client_and_binary_name",
         setup_then_doctor_agree_for_every_client_and_binary_name,
@@ -36,6 +36,10 @@ const TESTS: [Test; 2] = [
     (
         "doctors_force_step_repairs_a_stale_registration_under_every_name",
         doctors_force_step_repairs_a_stale_registration_under_every_name,
+    ),
+    (
+        "doctor_in_an_unconfigured_worktree_names_the_setup_to_run_there",
+        doctor_in_an_unconfigured_worktree_names_the_setup_to_run_there,
     ),
 ];
 
@@ -271,11 +275,17 @@ impl Fixture {
     }
 
     fn foremerge(&self, binary: &Path, args: &[&str]) -> Value {
+        self.foremerge_in(binary, &self.root, args)
+    }
+
+    /// Runs `binary` against the checkout at `cwd`, a worktree of this
+    /// fixture's repository or the repository itself.
+    fn foremerge_in(&self, binary: &Path, cwd: &Path, args: &[&str]) -> Value {
         let output = self
             .command(binary)
             .arg("--json")
             .arg("--cwd")
-            .arg(&self.root)
+            .arg(cwd)
             .args(args)
             .output()
             .expect("run foremerge");
@@ -378,6 +388,19 @@ fn assert_registers(fixture: &Fixture, client: &str, binary: &Path) {
     );
 }
 
+/// The setup report names the binary the client will launch, whether setup
+/// wrote the registration or found it already current.
+fn assert_reports_launch(client: &str, report: &Value, binary: &Path) {
+    let launched = report["mcp_command"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{client}: setup names no launched binary: {report}"));
+    assert!(
+        same_file(Path::new(launched), binary),
+        "{client}: expected {}, got {launched}",
+        binary.display()
+    );
+}
+
 /// Doctor, run under `doctor_binary`, reports `client` fully set up.
 fn assert_configured(fixture: &Fixture, client: &str, doctor_binary: &Path) -> Value {
     let diagnostic = fixture.doctor(doctor_binary, client);
@@ -415,6 +438,7 @@ fn setup_then_doctor_agree_for_every_client_and_binary_name() {
             let report = &setup["data"]["clients"][0];
             assert_eq!(report["mcp_configured"], true, "{client}: {report}");
             assert_eq!(report["error"], Value::Null, "{client}: {report}");
+            assert_reports_launch(client, report, binary);
             assert_registers(&fixture, client, binary);
             assert_ready(&fixture, client, binary);
 
@@ -424,6 +448,7 @@ fn setup_then_doctor_agree_for_every_client_and_binary_name() {
             let report = &again["data"]["clients"][0];
             assert_eq!(report["mcp"]["status"], "unchanged", "{client}: {report}");
             assert_eq!(report["error"], Value::Null, "{client}: {report}");
+            assert_reports_launch(client, report, binary);
             assert_ready(&fixture, client, binary);
         }
     }
@@ -473,5 +498,67 @@ fn doctors_force_step_repairs_a_stale_registration_under_every_name() {
                 assert!(warning.contains(&registered), "{client}: {warning}");
             }
         }
+    }
+}
+
+/// Setup configures only the checkout it runs in. In a worktree that has no
+/// configuration, doctor must say so, name the worktree that has it, and name
+/// a command that, run exactly as given in that worktree, makes it ready.
+/// Worktree paths come from Git in forward-slash form on Windows, so this is
+/// where a path comparison that only works on Unix would show.
+fn doctor_in_an_unconfigured_worktree_names_the_setup_to_run_there() {
+    let binary = foremerge_bin();
+    for client in CLIENTS {
+        let fixture = Fixture::new();
+        let worktree = fixture.temp.path().join("feature");
+        let output = fixture
+            .command("git")
+            .args(["worktree", "add", "--quiet", "-b", "feature"])
+            .arg(&worktree)
+            .output()
+            .expect("run git worktree add");
+        assert!(output.status.success(), "git worktree add: {output:?}");
+        let canonical = |path: &Path| {
+            path.canonicalize()
+                .expect("canonicalize")
+                .display()
+                .to_string()
+        };
+        let next_step = |cwd: &Path| -> String {
+            let doctor = fixture.foremerge_in(binary, cwd, &["doctor", "--client", client]);
+            doctor["data"]["clients"][0]["next_step"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{client}: doctor names no next step: {doctor}"))
+                .to_string()
+        };
+
+        fixture.foremerge(binary, &["setup", client]);
+        let step = next_step(&worktree);
+        assert!(
+            step.contains(&format!("from this worktree ({})", canonical(&worktree)))
+                && step.contains("configures only the checkout it runs in")
+                && step.contains(&format!(
+                    "{} has {client} configuration",
+                    canonical(&fixture.root)
+                )),
+            "{client}: {step}"
+        );
+
+        let suggested = step
+            .split('`')
+            .nth(1)
+            .unwrap_or_else(|| panic!("{client}: next step names no command: {step}"));
+        let mut words = suggested.split_whitespace();
+        assert_eq!(words.next(), Some("foremerge"), "{client}: {step}");
+        let args: Vec<&str> = words.collect();
+        fixture.foremerge_in(binary, &worktree, &args);
+        let doctor = fixture.foremerge_in(binary, &worktree, &["doctor", "--client", client]);
+        let diagnostic = &doctor["data"]["clients"][0];
+        assert_eq!(diagnostic["ready"], true, "{client}: {diagnostic}");
+        assert_eq!(
+            diagnostic["next_step"],
+            Value::Null,
+            "{client}: {diagnostic}"
+        );
     }
 }
