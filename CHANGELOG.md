@@ -247,6 +247,27 @@ changes when they are called out here with a migration note.
   and the defect never reached the issue tracker.
 - The skill tells agents to offer their user that link, and not to file the
   issue themselves.
+- The Claude Code plugin reminds an agent that edits with no active intent.
+  Detection only sees declared work, and an agent that skips declaring hides
+  its work from everyone else: on Oct 24 one Claude session did, briefed
+  subagents that never heard of Foremerge, and an issue was implemented twice
+  in parallel. A `PreToolUse` hook on `Edit`, `Write`, `MultiEdit` and
+  `NotebookEdit`, which also runs for subagents, asks whether an agent
+  registered with the edited file's worktree has an active intent. When none
+  has, it adds a reminder naming `register_agent` and `publish_intent` to the
+  agent's context, once per session and once per subagent. It never blocks the
+  edit: it makes no permission decision, exits 0 on every path, and stays
+  silent without `foremerge` on `PATH`, in a repository without a ledger, or on
+  any error. `FOREMERGE_EDIT_REMINDER=off` turns it off. `foremerge setup`
+  installs no hooks, so only the plugin carries it.
+- `foremerge intent active [PATH]` says whether an agent registered with the
+  worktree holding `PATH` (default `--cwd`) has an intent that is not
+  ACCEPTED, COMMITTED or DISCARDED, and lists those intents and the
+  worktree's agents. `PATH` may name a file that does not exist yet. It reads
+  the ledger read-only, never creates or migrates one, and always exits 0 with
+  JSON: when it cannot answer, `active` is null and `unavailable` gives the
+  code and reason, such as `NOT_INITIALIZED`, `NOT_A_REPOSITORY` or
+  `UNSUPPORTED_SCHEMA`.
 
 ### Changed
 
