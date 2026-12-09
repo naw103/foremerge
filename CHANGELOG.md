@@ -226,6 +226,21 @@ changes when they are called out here with a migration note.
   compared; neither binary is run.
 - `docs/agent-clients.md` has a worktree section: run setup in each worktree,
   do not commit the generated files, and what doctor reports.
+- A failure of Foremerge itself now says how to report it. An MCP tool error
+  with no typed code that does not come from the machine (a file or permission,
+  a locked, read-only or damaged database) or from arguments that did not parse
+  carries `"code": "INTERNAL_ERROR"` and a `defect_report` with a hint and a
+  prefilled GitHub issue link; a `--json` CLI error carries the same
+  `defect_report`, and the CLI prints it to stderr. A server that could not
+  open its store for such a reason adds it to its instructions and tool
+  results. The link names only the Foremerge version, the code, the tool or
+  command, and the OS and architecture, never the error message or anything
+  from the ledger, and nothing is sent unless someone opens it and submits the
+  issue. Refusals and operator states, such as `INVALID_INPUT`, `NOT_FOUND` or
+  `MIGRATION_REQUIRED`, get none. Agents met these failures, worked around them
+  or stopped, and the defect never reached the issue tracker.
+- The skill tells agents to offer their user that link, and not to file the
+  issue themselves.
 
 ### Changed
 

@@ -4,7 +4,7 @@ use crate::git;
 use crate::model::*;
 use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, mcp};
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -826,7 +826,13 @@ fn exit_code(completion: Completion) -> i32 {
 
 /// The command-line entry point, shared by the `foremerge` and `fmg` binaries.
 pub fn run() {
-    let cli = Cli::parse();
+    // `Cli::parse()`, taken apart only to keep the subcommand's name, which a
+    // defect report names. Clap's own names, never the arguments, which can
+    // carry paths and summaries.
+    let mut matches = Cli::command().get_matches();
+    let command_name = command_path(&matches);
+    let cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
     let mcp_mode = matches!(&cli.command, Commands::Mcp);
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -866,12 +872,19 @@ pub fn run() {
             {
                 0
             } else {
+                let report = mcp::DefectReport::for_error(
+                    mcp::ReportSurface::CliCommand,
+                    &command_name,
+                    &error,
+                );
                 if json_mode && !mcp_mode {
-                    let line = serde_json::to_string(&json!({
-                        "ok": false,
-                        "error": { "code": error_code(&error), "message": format!("{error:#}") }
-                    }))
-                    .expect("serialize error");
+                    let mut body =
+                        json!({ "code": error_code(&error), "message": format!("{error:#}") });
+                    if let Some(report) = &report {
+                        body["defect_report"] = report.to_json();
+                    }
+                    let line = serde_json::to_string(&json!({ "ok": false, "error": body }))
+                        .expect("serialize error");
                     if let Err(write_error) = write_stdout_line(&line) {
                         if write_error
                             .downcast_ref::<io::Error>()
@@ -882,6 +895,9 @@ pub fn run() {
                     }
                 } else {
                     eprintln!("error: {error:#}");
+                }
+                if let Some(report) = &report {
+                    eprintln!("{}", report.text());
                 }
                 1
             }
@@ -1527,6 +1543,7 @@ fn open_mcp_service(
     };
     opened.map_err(|error| {
         mcp::StoreUnavailable::new(error_code(&error), format!("{error:#}"), &database)
+            .with_defect_report(&error)
     })
 }
 
@@ -2460,6 +2477,17 @@ async fn run_raw_request(cwd: &Path, request: RequestArgs, json_mode: bool) -> R
         write_stdout_line(&serde_json::to_string_pretty(&value)?)?;
     }
     Ok(())
+}
+
+/// The subcommand path clap matched, such as `intent publish`.
+fn command_path(matches: &clap::ArgMatches) -> String {
+    let mut names = Vec::new();
+    let mut current = matches;
+    while let Some((name, next)) = current.subcommand() {
+        names.push(name);
+        current = next;
+    }
+    names.join(" ")
 }
 
 fn error_code(error: &anyhow::Error) -> String {

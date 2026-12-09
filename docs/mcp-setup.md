@@ -728,6 +728,23 @@ a server that recovered from an unavailable start, too.
   `foremerge ledger reset`. Restart the session so the server opens the
   current ledger.
 
+### An error carries `defect_report`
+
+Foremerge itself failed: the error has no typed code and does not trace back to
+the machine (a file or permission, a locked, read-only or damaged database, an
+unreachable daemon) or to arguments that did not parse. Such a tool result
+carries `"code": "INTERNAL_ERROR"` and `defect_report`, a `--json` CLI error
+carries `defect_report` in `error`, and a server that could not open its store
+for such a reason adds `defect_report` to every tool result and the report to
+its instructions. `defect_report`
+holds a `hint` and a `url`, which the CLI also prints to stderr: the `url` opens
+a prefilled `naw103/foremerge` issue whose title and body name only the
+Foremerge version, the code, the MCP tool or CLI command name, and the OS and
+architecture. The error message, paths, repository names,
+ids, scope keys, summaries and everything else from the ledger stay out of it.
+Nothing is sent unless you open the link and submit the issue, and the skill
+tells agents to offer you the link rather than file it.
+
 ### Agents cannot see each other's work
 
 - Confirm both clients use the same absolute database path.

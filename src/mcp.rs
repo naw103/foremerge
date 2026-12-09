@@ -115,6 +115,9 @@ pub struct StoreUnavailable {
     /// [`run_stdio_recovering`] does and [`run_stdio_unavailable`] does not.
     /// It changes what the instructions and the remedy promise.
     recovers: bool,
+    /// Set when the store failed to open for a reason that is Foremerge's own
+    /// defect rather than the operator's to fix.
+    defect_report: Option<DefectReport>,
 }
 
 impl StoreUnavailable {
@@ -129,7 +132,16 @@ impl StoreUnavailable {
             database: Some(database.display().to_string()),
             remedy,
             recovers: false,
+            defect_report: None,
         }
+    }
+
+    /// Attach a defect report when `error`, the reason the store could not be
+    /// opened, is Foremerge's own failure. Operator states such as
+    /// `MIGRATION_REQUIRED` and a locked or unreadable ledger get none.
+    pub fn with_defect_report(mut self, error: &anyhow::Error) -> Self {
+        self.defect_report = DefectReport::for_error(ReportSurface::CliCommand, "mcp", error);
+        self
     }
 
     /// No repository was resolved, so there is no ledger to open: `code` is
@@ -145,6 +157,7 @@ impl StoreUnavailable {
             database: None,
             remedy: remedy(code, false),
             recovers: false,
+            defect_report: None,
         }
     }
 
@@ -182,6 +195,7 @@ impl StoreUnavailable {
             database: self.database.clone(),
             remedy: remedy("ERROR", true),
             recovers: true,
+            defect_report: None,
         }
     }
 
@@ -197,7 +211,7 @@ impl StoreUnavailable {
         } else {
             ("every Foremerge tool returns this error", String::new())
         };
-        match &self.database {
+        let instructions = match &self.database {
             Some(database) => format!(
                 "Foremerge unavailable: {reason}. The server is running, but it could not open the coordination ledger at {database}, so {tools} and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
@@ -206,6 +220,10 @@ impl StoreUnavailable {
                 "Foremerge unavailable: {reason}. The server is running, but it could not resolve a Git repository where it was started, so there is no coordination ledger, {tools}, and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
             ),
+        };
+        match &self.defect_report {
+            Some(report) => format!("{instructions} {}", report.text()),
+            None => instructions,
         }
     }
 
@@ -219,17 +237,18 @@ impl StoreUnavailable {
         if !tool_catalog().iter().any(|tool| tool["name"] == name) {
             return Err((-32602, format!("unknown tool: {name}")));
         }
-        Ok(tool_result(
-            json!({
-                "error": format!("Foremerge unavailable: {}", self.message),
-                "code": self.code,
-                "message": self.message,
-                "database": self.database,
-                "guidance": UNAVAILABLE_GUIDANCE,
-                "remedy": self.remedy,
-            }),
-            true,
-        ))
+        let mut body = json!({
+            "error": format!("Foremerge unavailable: {}", self.message),
+            "code": self.code,
+            "message": self.message,
+            "database": self.database,
+            "guidance": UNAVAILABLE_GUIDANCE,
+            "remedy": self.remedy,
+        });
+        if let Some(report) = &self.defect_report {
+            body["defect_report"] = report.to_json();
+        }
+        Ok(tool_result(body, true))
     }
 }
 
@@ -342,6 +361,192 @@ fn remedy(code: &str, recovers: bool) -> String {
             "Run `foremerge doctor` in the repository to diagnose the ledger and fix the cause{then}. If the cause was transient, such as another process holding the database lock, {transient}."
         )
     }
+}
+
+/// The code a defect report names. An error that carries no typed code is
+/// reported under it, the name the JSON API already gives such an error.
+pub(crate) const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
+
+/// Where a defect report opens a new issue.
+const ISSUE_TRACKER: &str = "https://github.com/naw103/foremerge/issues/new";
+
+/// What a defect report tells whoever meets the failure, agent or person.
+pub(crate) const DEFECT_REPORT_HINT: &str = "This is a defect in Foremerge, not a refusal: tell the user and offer them this prefilled issue link, which holds only the version, error code, command, OS and architecture; do not file it yourself.";
+
+/// Where a defect was met, which the report names beside the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportSurface {
+    McpTool,
+    CliCommand,
+}
+
+/// How to report a failure that is Foremerge's own, rather than a refusal or
+/// a problem with the machine it runs on.
+///
+/// Agents met such failures, worked around them or stopped, and the defect
+/// never reached the issue tracker. The report is a link, never a request:
+/// nothing leaves the machine unless a person opens it and submits the issue,
+/// and the link holds only the version, the code, the tool or command, and the
+/// OS and architecture. The error message stays out of it, because messages
+/// carry paths, ids, scope keys and summaries from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefectReport {
+    url: String,
+}
+
+impl DefectReport {
+    /// A report for `error`, or `None` when the error is not Foremerge's own
+    /// failure. `command` is the MCP tool or CLI subcommand that failed.
+    pub(crate) fn for_error(
+        surface: ReportSurface,
+        command: &str,
+        error: &anyhow::Error,
+    ) -> Option<Self> {
+        is_defect(error).then(|| Self::new(surface, command, INTERNAL_ERROR))
+    }
+
+    fn new(surface: ReportSurface, command: &str, code: &str) -> Self {
+        let version = crate::db::build_label();
+        // Callers pass a tool or subcommand name, never input. Anything else is
+        // replaced whole rather than cleaned, so no part of it reaches the link.
+        let named = !command.is_empty()
+            && command.len() <= 64
+            && command.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '_' | '-' | ' ')
+            });
+        let command = if named { command } else { "unknown" };
+        let label = match surface {
+            ReportSurface::McpTool => "MCP tool",
+            ReportSurface::CliCommand => "CLI command",
+        };
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let title = format!("{code} in {command} (Foremerge {version})");
+        let body = format!(
+            "Foremerge failed with an internal error.\n\n\
+             - Version: {version}\n\
+             - Error code: {code}\n\
+             - {label}: {command}\n\
+             - OS and architecture: {os} {arch}\n\n\
+             What were you doing when it happened? This issue is public, so leave out \
+             paths, repository names and anything from your coordination ledger.\n"
+        );
+        Self {
+            url: format!(
+                "{ISSUE_TRACKER}?title={}&body={}",
+                percent_encode(&title),
+                percent_encode(&body)
+            ),
+        }
+    }
+
+    /// The report as a JSON field value: the hint and the link.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "hint": DEFECT_REPORT_HINT, "url": self.url })
+    }
+
+    /// The report as one line of prose for a log or the MCP instructions.
+    pub(crate) fn text(&self) -> String {
+        format!("{DEFECT_REPORT_HINT} {}", self.url)
+    }
+}
+
+/// Whether `error` is Foremerge's own failure.
+///
+/// Every refusal and operator state carries a typed code, such as
+/// `INVALID_INPUT` or `MIGRATION_REQUIRED`, and none of them is a defect; only
+/// [`INTERNAL_ERROR`] is. An error with no typed code is one nothing
+/// anticipated, so it is a defect too, unless its cause is the machine (a file
+/// or a program that could not be used, a locked, read-only, full or damaged
+/// database, an unreachable daemon) or input that did not parse. The first
+/// cause recognized along the chain decides.
+fn is_defect(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    if let Some(code) = typed_code(&message) {
+        return code == INTERNAL_ERROR;
+    }
+    for cause in error.chain() {
+        if let Some(sqlite) = cause.downcast_ref::<rusqlite::Error>() {
+            return !sqlite_environment(sqlite);
+        }
+        if cause.is::<std::io::Error>()
+            || cause.is::<serde_json::Error>()
+            || cause.is::<reqwest::Error>()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The typed code an error message starts with, as the CLI and the JSON API
+/// read it: the text before the first colon, when it is all capitals and
+/// underscores.
+fn typed_code(message: &str) -> Option<&str> {
+    message
+        .split_once(':')
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| {
+            !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|character| character.is_ascii_uppercase() || character == '_')
+        })
+}
+
+/// SQLite failures that describe the database file or the machine rather than
+/// a statement Foremerge got wrong: the operator's to fix, not a defect.
+fn sqlite_environment(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _) if matches!(
+            failure.code,
+            ErrorCode::PermissionDenied
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::OperationInterrupted
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DatabaseCorrupt
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+                | ErrorCode::NoLargeFileSupport
+                | ErrorCode::NotADatabase
+        )
+    )
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters, so the
+/// text survives as one query parameter value.
+fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    encoded
+}
+
+/// A failed tool call's result: the error, and for Foremerge's own failures
+/// the code and a defect report.
+fn tool_error(tool: &str, error: &anyhow::Error) -> Value {
+    let mut body = json!({ "error": format!("{error:#}") });
+    if let Some(report) = DefectReport::for_error(ReportSurface::McpTool, tool, error) {
+        body["code"] = json!(INTERNAL_ERROR);
+        body["defect_report"] = report.to_json();
+    }
+    body
 }
 
 /// The state one request is answered from.
@@ -487,6 +692,7 @@ impl Recovery {
                 database: self.failure.database.clone(),
                 remedy: String::new(),
                 recovers: false,
+                defect_report: None,
             };
             (Instant::now(), Err(stopped))
         });
@@ -1408,7 +1614,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
     };
     let mut result = match outcome {
         Ok(value) => tool_result(value, false),
-        Err(error) => tool_result(json!({ "error": format!("{error:#}") }), true),
+        Err(error) => tool_result(tool_error(name, &error), true),
     };
     // A Cloud-linked repository whose sync needs a person says so on every
     // tool result; an unlinked one adds nothing.
@@ -3708,6 +3914,282 @@ mod tests {
         };
         assert_eq!(served["result"]["isError"], false, "{served}");
         assert_eq!(attempts(&counter), 1);
+    }
+
+    /// Decode one percent-encoded query value, refusing anything that is not
+    /// strict RFC 3986 percent-encoding of UTF-8.
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'%' {
+                let hex = value
+                    .get(index + 1..index + 3)
+                    .unwrap_or_else(|| panic!("truncated escape in {value}"));
+                assert!(
+                    hex.chars().all(|digit| digit.is_ascii_hexdigit()),
+                    "bad escape %{hex} in {value}"
+                );
+                decoded.push(u8::from_str_radix(hex, 16).unwrap());
+                index += 3;
+            } else {
+                assert!(
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'),
+                    "unencoded {:?} in {value}",
+                    char::from(byte)
+                );
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+        String::from_utf8(decoded).expect("decodes to UTF-8")
+    }
+
+    /// The link's query, decoded: exactly `title` and `body`, in that order.
+    fn report_fields(report: &DefectReport) -> (String, String) {
+        let query = report
+            .url
+            .strip_prefix(&format!("{ISSUE_TRACKER}?"))
+            .unwrap_or_else(|| panic!("not an issue link: {}", report.url));
+        let fields: Vec<(&str, String)> = query
+            .split('&')
+            .map(|field| {
+                let (name, value) = field.split_once('=').expect("name=value");
+                (name, percent_decode(value))
+            })
+            .collect();
+        let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["title", "body"], "{}", report.url);
+        (fields[0].1.clone(), fields[1].1.clone())
+    }
+
+    fn sqlite_failure(code: std::ffi::c_int, message: &str) -> anyhow::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(message.to_string()))
+            .into()
+    }
+
+    #[test]
+    fn a_defect_report_holds_only_the_version_code_command_and_platform() {
+        let report = DefectReport::new(ReportSurface::McpTool, "publish_intent", INTERNAL_ERROR);
+        let (title, body) = report_fields(&report);
+        let version = crate::db::build_label();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        assert_eq!(
+            title,
+            format!("INTERNAL_ERROR in publish_intent (Foremerge {version})")
+        );
+        // The whole body, so nothing else can ride along unnoticed.
+        assert_eq!(
+            body,
+            format!(
+                "Foremerge failed with an internal error.\n\n\
+                 - Version: {version}\n\
+                 - Error code: INTERNAL_ERROR\n\
+                 - MCP tool: publish_intent\n\
+                 - OS and architecture: {os} {arch}\n\n\
+                 What were you doing when it happened? This issue is public, so leave out \
+                 paths, repository names and anything from your coordination ledger.\n"
+            )
+        );
+
+        let cli = DefectReport::new(ReportSurface::CliCommand, "intent publish", INTERNAL_ERROR);
+        let (title, body) = report_fields(&cli);
+        assert!(title.contains("in intent publish"), "{title}");
+        assert!(body.contains("- CLI command: intent publish\n"), "{body}");
+        assert!(cli.url.contains("intent%20publish"), "{}", cli.url);
+        let text = cli.text();
+        assert!(text.starts_with(DEFECT_REPORT_HINT), "{text}");
+        assert!(text.ends_with(&cli.url), "{text}");
+        assert!(!text.contains('\u{2014}'), "{text}");
+        assert_eq!(
+            cli.to_json(),
+            json!({ "hint": DEFECT_REPORT_HINT, "url": cli.url })
+        );
+    }
+
+    #[test]
+    fn a_defect_report_never_carries_the_error_or_anything_from_the_ledger() {
+        let secrets = [
+            "SecretVaultKey",
+            "Replace the vault ledger",
+            "/Users/someone/private-repo",
+            "int_0123456789abcdef",
+            "agt_fedcba9876543210",
+        ];
+        let failures = [
+            anyhow::anyhow!(
+                "INTERNAL_ERROR: scope symbol:{} for '{}' in {} ({} by {})",
+                secrets[0],
+                secrets[1],
+                secrets[2],
+                secrets[3],
+                secrets[4]
+            ),
+            sqlite_failure(
+                rusqlite::ffi::SQLITE_ERROR,
+                &format!("no such table: {}", secrets[0]),
+            )
+            .context(format!(
+                "publish '{}' in {} for {} {}",
+                secrets[1], secrets[2], secrets[3], secrets[4]
+            )),
+        ];
+        for error in &failures {
+            let report = DefectReport::for_error(ReportSurface::McpTool, "publish_intent", error)
+                .unwrap_or_else(|| panic!("{error:#} is a defect"));
+            let (title, body) = report_fields(&report);
+            for secret in secrets {
+                for carried in [report.url.as_str(), title.as_str(), body.as_str()] {
+                    assert!(!carried.contains(secret), "{secret} leaked: {carried}");
+                }
+            }
+        }
+        // A command that is not a plain name is replaced whole, not cleaned.
+        let report = DefectReport::for_error(
+            ReportSurface::CliCommand,
+            "intent publish /Users/someone/private-repo",
+            &failures[0],
+        )
+        .unwrap();
+        let (title, body) = report_fields(&report);
+        assert!(title.contains("in unknown"), "{title}");
+        assert!(body.contains("- CLI command: unknown\n"), "{body}");
+        assert!(!body.contains("private"), "{body}");
+    }
+
+    #[test]
+    fn only_failures_of_foremerge_itself_get_a_defect_report() {
+        let is_reported = |error: &anyhow::Error| {
+            DefectReport::for_error(ReportSurface::McpTool, "status", error).is_some()
+        };
+        // Refusals and operator states: each has a typed code and a remedy.
+        for code in [
+            "NOT_INITIALIZED",
+            "MIGRATION_REQUIRED",
+            "UNSUPPORTED_SCHEMA",
+            "LEDGER_REPLACED",
+            "LEDGER_IN_USE",
+            "CORRUPT_STORE",
+            "FORBIDDEN",
+            "INVALID_INPUT",
+            "INVALID_TRANSITION",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "STATE_RACE",
+            "CONFLICT",
+            "BLOCKING_CONFLICT",
+            "STALE_CHANGESET",
+            "CHECK_FAILED",
+            "UNSATISFIED_DEPENDENCY",
+            "TARGET_DIVERGED",
+            "RESOURCE_LIMIT",
+            "ERROR",
+        ] {
+            let error = anyhow::anyhow!("{code}: refused");
+            assert!(!is_reported(&error), "{code} is not a defect");
+        }
+        // The machine: a file, a locked or damaged database.
+        let denied = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))
+        .context("inspect Foremerge database");
+        assert!(!is_reported(&denied));
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_NOTADB,
+        ] {
+            let error = sqlite_failure(code, "the database file").context("open SQLite database");
+            assert!(!is_reported(&error), "SQLite code {code} is the machine");
+        }
+        // Arguments that did not parse.
+        let unparsed: anyhow::Error = serde_json::from_value::<StartWorkToolRequest>(json!({}))
+            .unwrap_err()
+            .into();
+        assert!(!is_reported(&unparsed));
+
+        // Foremerge's own failures.
+        assert!(is_reported(&anyhow::anyhow!("INTERNAL_ERROR: broken")));
+        assert!(is_reported(&anyhow::anyhow!(
+            "blocking coordinator operation failed: task 7 panicked"
+        )));
+        assert!(is_reported(
+            &sqlite_failure(rusqlite::ffi::SQLITE_ERROR, "no such column: precise_scope")
+                .context("query intents")
+        ));
+        assert!(is_reported(&sqlite_failure(
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+            "FOREIGN KEY constraint failed"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_refused_tool_call_carries_no_defect_report() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let refusals = [
+            tools_call_result(&service, "start_work", json!({})).await,
+            tools_call_result(&service, "get_intent", json!({ "id": "int_missing" })).await,
+            tools_call_result(
+                &service,
+                "accept_changeset",
+                json!({ "changeset_id": "chg_missing", "allow_unverified": true }),
+            )
+            .await,
+        ];
+        for result in refusals {
+            assert_eq!(result["isError"], true, "{result}");
+            let error = &result["structuredContent"];
+            assert!(error.get("defect_report").is_none(), "{result}");
+            assert!(error.get("code").is_none(), "{result}");
+        }
+    }
+
+    #[test]
+    fn a_store_that_failed_to_open_through_a_defect_offers_the_report() {
+        let defect = sqlite_failure(
+            rusqlite::ffi::SQLITE_ERROR,
+            "there is already a table named idx_intents_created",
+        );
+        let unavailable = StoreUnavailable::new("ERROR", format!("{defect:#}"), Path::new(LEDGER))
+            .with_defect_report(&defect);
+        let report = unavailable.defect_report.clone().expect("a defect report");
+        let (_, body) = report_fields(&report);
+        assert!(body.contains("- CLI command: mcp\n"), "{body}");
+        let instructions = unavailable.instructions();
+        assert!(instructions.ends_with(&report.text()), "{instructions}");
+        let called = unavailable
+            .tool_call(&json!({ "name": "status", "arguments": {} }))
+            .unwrap();
+        assert_eq!(
+            called["structuredContent"]["defect_report"],
+            report.to_json(),
+            "{called}"
+        );
+
+        let migration = anyhow::anyhow!("MIGRATION_REQUIRED: the ledger is at schema 8");
+        let unavailable = StoreUnavailable::new(
+            "MIGRATION_REQUIRED",
+            format!("{migration:#}"),
+            Path::new(LEDGER),
+        )
+        .with_defect_report(&migration);
+        assert!(unavailable.defect_report.is_none());
+        assert!(!unavailable.instructions().contains(ISSUE_TRACKER));
+        let called = unavailable
+            .tool_call(&json!({ "name": "status", "arguments": {} }))
+            .unwrap();
+        assert!(
+            called["structuredContent"].get("defect_report").is_none(),
+            "{called}"
+        );
     }
 
     async fn tools_call_result(service: &Foremerge, name: &str, arguments: Value) -> Value {

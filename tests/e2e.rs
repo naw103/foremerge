@@ -6610,6 +6610,14 @@ fn mcp_explains_a_ledger_it_cannot_even_inspect_instead_of_exiting() {
         "{:?}",
         responses[2]
     );
+    // A permission the operator set is not a Foremerge defect to report.
+    assert!(
+        responses[2]["result"]["structuredContent"]
+            .get("defect_report")
+            .is_none(),
+        "{:?}",
+        responses[2]
+    );
 
     let data = &doctor["data"];
     assert_eq!(data["database_ok"], false, "{doctor}");
@@ -6622,6 +6630,178 @@ fn mcp_explains_a_ledger_it_cannot_even_inspect_instead_of_exiting() {
         !next_step.contains("foremerge init"),
         "init cannot fix a ledger that cannot be read: {next_step}"
     );
+}
+
+const ISSUE_LINK: &str = "https://github.com/naw103/foremerge/issues/new?title=";
+
+/// The `defect_report` of a failure, checked to name the tracker and to carry
+/// none of `secrets`, encoded or not.
+fn checked_defect_report<'a>(error: &'a Value, secrets: &[&str]) -> &'a str {
+    let report = error
+        .get("defect_report")
+        .unwrap_or_else(|| panic!("no defect_report in {error}"));
+    let hint = report["hint"].as_str().expect("a hint");
+    assert!(hint.contains("do not file it yourself"), "{hint}");
+    let url = report["url"].as_str().expect("a url");
+    assert!(url.starts_with(ISSUE_LINK), "{url}");
+    assert!(url.contains("INTERNAL_ERROR"), "{url}");
+    for secret in secrets {
+        let encoded: String = secret
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        assert!(
+            !url.contains(secret) && !url.contains(&encoded),
+            "{secret} leaked into {url}"
+        );
+    }
+    url
+}
+
+/// A ledger whose `intents` table refuses every insert with an error no
+/// refusal anticipates, standing in for a Foremerge defect without a fault
+/// hook in the product. The repository and ledger are this test's own.
+fn ledger_that_fails_to_insert_intents(repo: &RepoFixture) -> PathBuf {
+    let database = database_from_doctor(&repo.root);
+    Connection::open(&database)
+        .expect("open the fixture ledger")
+        .execute_batch(
+            "CREATE TRIGGER defect_probe BEFORE INSERT ON intents
+             BEGIN SELECT * FROM defect_probe_missing_table; END;",
+        )
+        .expect("install the failing trigger");
+    database
+}
+
+#[test]
+fn an_internal_failure_offers_a_defect_report_with_nothing_from_the_ledger() {
+    let repo = create_repo();
+    ledger_that_fails_to_insert_intents(&repo);
+    let agent = register_test_agent(&repo.root, "defect-probe-agent");
+    let task = "vault-rotation-task";
+    let summary = "Replace the SecretVault ledger";
+    let key = "SecretVaultKey";
+    let repo_path = repo.root.to_string_lossy().into_owned();
+    let secrets = [task, summary, key, agent.as_str(), repo_path.as_str()];
+
+    let responses = mcp_exchange(
+        &repo.root,
+        None,
+        &[
+            initialize_with(json!("2025-11-25")),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "publish_intent",
+                    "arguments": {
+                        "agent_id": agent,
+                        "task": task,
+                        "summary": summary,
+                        "scopes": [{ "kind": "symbol", "key": key, "operation": "replace" }]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "get_intent", "arguments": { "id": "int_missing" } }
+            }),
+        ],
+    );
+    let failed = &responses[1]["result"];
+    assert_eq!(failed["isError"], true, "{failed}");
+    let error = &failed["structuredContent"];
+    assert_eq!(error["code"], "INTERNAL_ERROR", "{error}");
+    let url = checked_defect_report(error, &secrets);
+    assert!(url.contains("publish_intent"), "{url}");
+    // The agent reads the text block, so the report is there too.
+    let text = failed["content"][0]["text"].as_str().expect("text content");
+    assert!(text.contains(url), "{text}");
+    // A refusal in the same session gets none.
+    let refused = &responses[2]["result"];
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["structuredContent"].get("defect_report").is_none(),
+        "{refused}"
+    );
+
+    let output = cli_output(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            agent.as_str(),
+            "--task",
+            task,
+            "--summary",
+            summary,
+            "--scope",
+            &format!("symbol:{key}=replace"),
+        ],
+    );
+    assert!(!output.status.success());
+    let failed = parse_cli_json(&output);
+    let url = checked_defect_report(&failed["error"], &secrets);
+    assert!(url.contains("intent%20publish"), "{url}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(url), "{stderr}");
+
+    let refused = cli_failure(&repo.root, None, ["intent", "show", "int_missing"]);
+    assert!(refused["error"].get("defect_report").is_none(), "{refused}");
+}
+
+#[test]
+fn a_store_that_fails_to_open_through_a_defect_offers_a_defect_report() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    // Opening re-runs the schema's `CREATE INDEX IF NOT EXISTS`, which fails
+    // on a table holding the index's name: an error no operator state names.
+    Connection::open(&database)
+        .expect("open the fixture ledger")
+        .execute_batch(
+            "DROP INDEX idx_intents_created;
+             CREATE TABLE idx_intents_created (probe TEXT);",
+        )
+        .expect("shadow the index");
+    let repo_path = repo.root.to_string_lossy().into_owned();
+    let database_path = database.to_string_lossy().into_owned();
+    let secrets = [repo_path.as_str(), database_path.as_str()];
+
+    let responses = mcp_exchange(
+        &repo.root,
+        None,
+        &[
+            initialize_with(json!("2025-11-25")),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "status", "arguments": {} }
+            }),
+        ],
+    );
+    let instructions = responses[0]["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.starts_with("Foremerge unavailable:"),
+        "{instructions}"
+    );
+    let failed = &responses[1]["result"]["structuredContent"];
+    let url = checked_defect_report(failed, &secrets);
+    assert!(url.contains("CLI%20command%3A%20mcp%0A"), "{url}");
+    assert!(instructions.ends_with(url), "{instructions}");
 }
 
 #[test]
