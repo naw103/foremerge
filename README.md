@@ -382,6 +382,8 @@ Common commands:
 | Start implementation | `foremerge work start INTENT_ID --agent AGENT_ID` |
 | Ask who is changing it | `foremerge work query --scope KIND:KEY` |
 | See what every agent is doing | `foremerge status` |
+| Keep that view on screen, live | `foremerge watch` |
+| Export a branch's record for its pull request | `foremerge export --output coordination.md` |
 | Preflight a plan | `foremerge conflicts check --intent TEXT --scope KIND:KEY=OPERATION` |
 | Record what you concluded | `foremerge assess record --agent ID --intent ID --related-intent-id ID --verdict V --rationale TEXT --action A` |
 | Send coordination | `foremerge coordinate send --from ID --to ID --message TEXT` |

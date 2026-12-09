@@ -104,6 +104,8 @@ foremerge events list|audit
 foremerge graph
 foremerge status
 foremerge demo [--keep]
+foremerge watch [--interval <seconds>] [--once]
+foremerge export [--branch <name> | --task <name> | --intent <id>] [--output <file>]
 foremerge worktree create
 foremerge hooks install|uninstall|status
 foremerge request get|post <path>
@@ -173,6 +175,41 @@ was accepted past findings its owner had not assessed, within the same limit
 and with `proceeded_past_findings_omitted` for the rest. See
 [Notices](#notices). The text screen shows that section only when it has
 entries.
+
+`watch` and `export` are views for people, and both only read. They open the
+ledger read-only, never create or migrate one, refuse a ledger at another
+schema or bound to another repository the way other commands do, and append no
+event. Like `doctor`, a read-only reader of the WAL-mode ledger can leave
+SQLite's empty `-wal` file and its `-shm` index beside it; they hold no ledger
+data, and the next command that writes removes them. Neither has an MCP or
+HTTP equivalent.
+
+`watch` is the `status` screen redrawn every few seconds (`--interval`, 2 by
+default) until Ctrl-C, which exits with success. Each frame opens the ledger,
+reads one snapshot and closes it again, so the view holds nothing open between
+frames and never delays a writer. It redraws with plain ANSI sequences only
+when standard output is a terminal; piped output gets one frame after another.
+`--once` prints a single frame, and `--json` prints each frame as the `status`
+envelope on its own line. It is not `work watch`, which polls the event log.
+
+`export` writes the coordination record of a branch as Markdown that a
+reviewer can read without Foremerge, for example in a pull request: the
+intents with their scopes and rationale, every finding with its severity, how
+each was assessed and settled, the coordination messages about those findings
+and ChangeSets, each ChangeSet with the checks Foremerge ran and the tests its
+agent reported, and the commits recorded. It covers the current worktree's
+branch by default: the intents whose agent registered on that branch, and those
+with a ChangeSet published from it. `--branch`, `--task` (a task name or id)
+and `--intent` select something else. It prints to standard output, or writes
+`--output <file>`, refused inside the ledger's directory; `--json` returns the
+Markdown with counts of what it holds. The other party to a finding is named by
+intent id and agent name only, and a message linked to neither a finding nor a
+ChangeSet in the record is left out. An absolute path on this machine in
+ledger text is shown relative to the repository when it lies inside one of its
+worktrees, and replaced with `[path outside the repository]` otherwise; a
+route such as `POST /orders` is left alone.
+Sections and lists have a fixed order and the Markdown carries no clock time or
+event number, so an unchanged record exports byte for byte.
 
 ## Agent registration
 

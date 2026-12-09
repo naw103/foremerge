@@ -17958,3 +17958,984 @@ fn demo_refuses_an_environment_aimed_at_a_repository_and_cleans_up_when_it_fails
         ""
     );
 }
+
+/// The coordination record `export` reads: two agents on two branches, with a
+/// finding resolved by agreement, one still open, one dismissed when its work
+/// closed as landed, and one ChangeSet validated, accepted and committed.
+struct ExportFixture {
+    repo: RepoFixture,
+    stripe_worktree: PathBuf,
+    paypal_worktree: PathBuf,
+    stripe_intent: String,
+    readme_intent: String,
+    paypal_intents: Vec<String>,
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+fn add_worktree(repo: &RepoFixture, name: &str, branch: &str) -> PathBuf {
+    let path = repo.temp.path().join(name);
+    git(
+        &repo.root,
+        vec![
+            "worktree".into(),
+            "add".into(),
+            "--quiet".into(),
+            "-b".into(),
+            branch.into(),
+            path.as_os_str().to_owned(),
+            "HEAD".into(),
+        ],
+    );
+    path
+}
+
+fn publish_export_intent(
+    cwd: &Path,
+    agent: &str,
+    task: &str,
+    summary: &str,
+    scopes: &[&str],
+    rationale: Option<&str>,
+) -> String {
+    let mut args = strings(&[
+        "intent",
+        "publish",
+        "--agent",
+        agent,
+        "--task",
+        task,
+        "--summary",
+        summary,
+    ]);
+    for scope in scopes {
+        args.extend(strings(&["--scope", scope]));
+    }
+    if let Some(rationale) = rationale {
+        args.extend(strings(&["--rationale", rationale]));
+    }
+    let published = cli_success(cwd, None, args);
+    published["data"]["intent"]["id"]
+        .as_str()
+        .expect("intent id")
+        .to_string()
+}
+
+/// The one persisted conflict between two intents, in either direction.
+fn conflict_between(cwd: &Path, left: &str, right: &str) -> String {
+    let listed = cli_success(cwd, None, ["conflicts", "list"]);
+    let matching: Vec<&Value> = listed["data"]
+        .as_array()
+        .expect("conflict list")
+        .iter()
+        .filter(|conflict| {
+            let source = conflict["source_intent_id"].as_str();
+            let target = conflict["target_intent_id"].as_str();
+            (source == Some(left) && target == Some(right))
+                || (source == Some(right) && target == Some(left))
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "one conflict between {left} and {right}: {listed}"
+    );
+    matching[0]["id"].as_str().expect("conflict id").to_string()
+}
+
+fn seed_export_ledger() -> ExportFixture {
+    let repo = create_repo();
+    let stripe_worktree = add_worktree(&repo, "stripe-worktree", "feature/export");
+    let paypal_worktree = add_worktree(&repo, "paypal-worktree", "paypal/work");
+    let stripe = register_test_agent(&stripe_worktree, "stripe-agent");
+    let paypal = register_test_agent(&paypal_worktree, "paypal-agent");
+
+    // The rationale names a file inside this worktree, by a path that may not
+    // be the canonical one, and a file outside the repository: the first is
+    // shown relative to the repository, the second is withheld.
+    let rationale = format!(
+        "Callers keep `Option<T>` returns and Vec<u8> buffers.\nDesign notes: {}/docs/payments.md\nScratch notes: {}/scratch/notes.txt",
+        stripe_worktree.display(),
+        repo.temp.path().display()
+    );
+    let stripe_intent = publish_export_intent(
+        &stripe_worktree,
+        &stripe,
+        "payments-provider",
+        "Replace PaymentService with StripePaymentService",
+        &[
+            "symbol:PaymentService=replace",
+            "file:src/payments.rs=modify",
+        ],
+        Some(&rationale),
+    );
+    let paypal_support = publish_export_intent(
+        &paypal_worktree,
+        &paypal,
+        "paypal",
+        "Add PayPal support to PaymentService",
+        &["symbol:PaymentService=extend"],
+        None,
+    );
+    let paypal_comments = publish_export_intent(
+        &paypal_worktree,
+        &paypal,
+        "paypal",
+        "Comment the payments module",
+        &["file:src/payments.rs=extend"],
+        None,
+    );
+    let readme_intent = publish_export_intent(
+        &stripe_worktree,
+        &stripe,
+        "readme",
+        "Tidy the README",
+        &["file:README.md=extend"],
+        None,
+    );
+    let paypal_readme = publish_export_intent(
+        &paypal_worktree,
+        &paypal,
+        "paypal-readme",
+        "Document PayPal in the README",
+        &["file:README.md=extend"],
+        None,
+    );
+
+    for (cwd, agent, intent, related, verdict, action, rationale) in [
+        (
+            &paypal_worktree,
+            &paypal,
+            &paypal_support,
+            &stripe_intent,
+            "depends_on",
+            "waiting",
+            "PayPal routing builds on the provider abstraction.",
+        ),
+        (
+            &stripe_worktree,
+            &stripe,
+            &stripe_intent,
+            &paypal_comments,
+            "compatible",
+            "proceeding",
+            "Comments only; no behaviour changes.",
+        ),
+        (
+            &stripe_worktree,
+            &stripe,
+            &stripe_intent,
+            &paypal_readme,
+            "compatible",
+            "proceeding",
+            "README edits do not touch payments.",
+        ),
+    ] {
+        cli_success(
+            cwd,
+            None,
+            strings(&[
+                "assess",
+                "record",
+                "--agent-id",
+                agent,
+                "--intent-id",
+                intent,
+                "--related-intent-id",
+                related,
+                "--verdict",
+                verdict,
+                "--rationale",
+                rationale,
+                "--action",
+                action,
+            ]),
+        );
+    }
+
+    let replace_conflict = conflict_between(&stripe_worktree, &stripe_intent, &paypal_support);
+    cli_success(
+        &paypal_worktree,
+        None,
+        strings(&[
+            "coordinate",
+            "send",
+            "--from",
+            &paypal,
+            "--to",
+            &stripe,
+            "--message",
+            "Land the provider abstraction first; I will rebase PayPal on it.",
+            "--conflict",
+            &replace_conflict,
+        ]),
+    );
+    // Linked to nothing, so it does not say which work it is about.
+    cli_success(
+        &paypal_worktree,
+        None,
+        strings(&[
+            "coordinate",
+            "send",
+            "--from",
+            &paypal,
+            "--to",
+            &stripe,
+            "--message",
+            "Unlinked aside about lunch",
+        ]),
+    );
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&[
+            "conflicts",
+            "resolve",
+            &replace_conflict,
+            "--agent",
+            &stripe,
+            "--resolution",
+            "sequenced: provider abstraction lands first",
+            "--rationale",
+            "Agreed with paypal-agent over coordination.",
+        ]),
+    );
+
+    claim_test_scope(
+        &stripe_worktree,
+        &stripe,
+        &stripe_intent,
+        "symbol:PaymentService",
+    );
+    start_test_work(&stripe_worktree, &stripe, &stripe_intent);
+    fs::create_dir_all(stripe_worktree.join("src")).expect("create src");
+    fs::write(
+        stripe_worktree.join("src").join("payments.rs"),
+        "pub struct StripePaymentService;\n",
+    )
+    .expect("write payments module");
+    git(&stripe_worktree, ["add", "src/payments.rs"]);
+    git(
+        &stripe_worktree,
+        ["commit", "--quiet", "-m", "Route payments through Stripe"],
+    );
+    let changeset = cli_success(
+        &stripe_worktree,
+        None,
+        strings(&[
+            "changeset",
+            "publish",
+            "--agent",
+            &stripe,
+            "--intent",
+            &stripe_intent,
+            "--summary",
+            "Route payments through StripePaymentService",
+            "--file",
+            "src/payments.rs",
+            "--reported-test",
+            "cargo test=passed",
+            "--decision",
+            "Keep the PaymentService name",
+            "--decision-rationale",
+            "Callers outside this repository import it.",
+        ]),
+    );
+    let changeset = data_string(&changeset, "id").to_string();
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&[
+            "changeset",
+            "validate",
+            &changeset,
+            "--",
+            "git",
+            "--version",
+        ]),
+    );
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&["changeset", "accept", &changeset]),
+    );
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&[
+            "coordinate",
+            "send",
+            "--from",
+            &stripe,
+            "--to",
+            &paypal,
+            "--message",
+            "Accepted; rebase PayPal when ready.",
+            "--changeset",
+            &changeset,
+        ]),
+    );
+    git(
+        &repo.root,
+        [
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "Merge feature/export",
+            "feature/export",
+        ],
+    );
+    let head = git(&repo.root, ["rev-parse", "HEAD"]);
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&["changeset", "commit", &changeset, "--git-ref", &head]),
+    );
+    cli_success(
+        &stripe_worktree,
+        None,
+        strings(&[
+            "work",
+            "discard",
+            &readme_intent,
+            "--agent",
+            &stripe,
+            "--reason",
+            "Landed with the payments commit",
+            "--landed",
+            &head,
+        ]),
+    );
+
+    ExportFixture {
+        repo,
+        stripe_worktree,
+        paypal_worktree,
+        stripe_intent,
+        readme_intent,
+        paypal_intents: vec![paypal_support, paypal_comments, paypal_readme],
+    }
+}
+
+/// Plain `foremerge` with no `--json`, as a person runs it.
+fn text_command(cwd: &Path) -> Command {
+    let mut command = Command::new(foremerge_bin());
+    command.arg("--cwd").arg(cwd);
+    command
+}
+
+fn text_output<I, S>(cwd: &Path, args: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = text_command(cwd)
+        .args(args)
+        .output()
+        .expect("run foremerge");
+    assert!(
+        output.status.success(),
+        "Foremerge command failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("output is UTF-8")
+}
+
+/// Replace what changes from run to run (ids, times, commits, durations)
+/// with stable placeholders, numbered in order of first appearance.
+fn normalize_export(markdown: &str) -> String {
+    fn numbered(
+        text: &str,
+        pattern: &str,
+        label: impl Fn(&regex::Captures<'_>) -> String,
+    ) -> String {
+        let pattern = regex::Regex::new(pattern).expect("valid pattern");
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        pattern
+            .replace_all(text, |captures: &regex::Captures<'_>| {
+                let whole = captures[0].to_string();
+                if let Some(known) = seen.get(&whole) {
+                    return known.clone();
+                }
+                let kind = label(captures);
+                let count = counts.entry(kind.clone()).or_default();
+                *count += 1;
+                let replacement = format!("{kind}{count}");
+                seen.insert(whole, replacement.clone());
+                replacement
+            })
+            .into_owned()
+    }
+    let text = numbered(
+        markdown,
+        r"\b(agt|int|tsk|cfl|chg|msg|dec|asm)_[0-9a-f]{32}\b",
+        |captures| format!("{}_", &captures[1]),
+    );
+    let text = numbered(&text, r"`[0-9a-f]{12}`", |_| "COMMIT-".to_string());
+    let text = regex::Regex::new(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+        .expect("valid pattern")
+        .replace_all(&text, "TIME");
+    regex::Regex::new(r"\b\d+ ms\b|\b\d+\.\d s\b")
+        .expect("valid pattern")
+        .replace_all(&text, "DURATION")
+        .into_owned()
+}
+
+const EXPECTED_BRANCH_EXPORT: &str = "# Foremerge coordination record: branch `feature/export`
+
+Generated by `foremerge export` from the Foremerge ledger. It shows what was declared, what collided with it, how each finding was assessed or settled, the coordination messages about it, what the acceptance gate checked, and the commits recorded. Regenerate it instead of editing it.
+
+## Summary
+
+- Intents: 2 (1 COMMITTED, 1 DISCARDED)
+- Findings: 3 (1 HIGH, 2 MEDIUM), 1 not yet settled
+- Coordination messages: 2
+- ChangeSets: 1 (1 COMMITTED)
+- Recorded commits: 2
+
+## Intents
+
+### `int_1`: Replace PaymentService with StripePaymentService
+
+- Status: COMMITTED
+- Task: payments-provider
+- Agent: stripe-agent (model e2e-test)
+- Published: TIME
+- Scopes:
+  - `symbol:PaymentService` replace
+  - `file:src/payments.rs` modify
+- Rationale:
+  > Callers keep `Option<T>` returns and Vec&lt;u8> buffers.
+  > Design notes: docs/payments.md
+  > Scratch notes: [path outside the repository]
+
+### `int_2`: Tidy the README
+
+- Status: DISCARDED
+- Task: readme
+- Agent: stripe-agent (model e2e-test)
+- Published: TIME
+- Scopes:
+  - `file:README.md` extend
+
+## Findings
+
+### `cfl_1`: HIGH destructive_vs_additive on `symbol:PaymentService`
+
+- Status: RESOLVED
+- Between: `int_1` (stripe-agent) and `int_3` (paypal-agent, not in this record)
+- Detected: TIME
+- Explanation:
+  > One intent will replace `PaymentService` while the other will extend it; both declare the same semantic scope.
+- Assessed by paypal-agent for `int_3`: depends_on, waiting (TIME)
+  > PayPal routing builds on the provider abstraction.
+- Resolved by stripe-agent (TIME): sequenced: provider abstraction lands first
+  > Agreed with paypal-agent over coordination.
+
+### `cfl_2`: MEDIUM shared_contract on `file:src/payments.rs`
+
+- Status: OPEN
+- Between: `int_1` (stripe-agent) and `int_4` (paypal-agent, not in this record)
+- Detected: TIME
+- Explanation:
+  > Both intents change `src/payments.rs` (both declare the same semantic scope); their implementations may depend on the same contract.
+- Assessed by stripe-agent for `int_1`: compatible, proceeding (TIME)
+  > Comments only; no behaviour changes.
+- Settled: not yet
+
+### `cfl_3`: MEDIUM shared_contract on `file:README.md`
+
+- Status: DISMISSED
+- Between: `int_2` (stripe-agent) and `int_5` (paypal-agent, not in this record)
+- Detected: TIME
+- Explanation:
+  > Both intents change `README.md` (both declare the same semantic scope); their implementations may depend on the same contract.
+- Assessments: none recorded
+- Dismissed (TIME): `int_2` was discarded
+
+## Other assessments
+
+- stripe-agent for `int_1` about `int_5` (paypal-agent, not in this record): compatible, proceeding (TIME)
+  > README edits do not touch payments.
+
+## Coordination messages
+
+- TIME, paypal-agent to stripe-agent, about `cfl_1`:
+  > Land the provider abstraction first; I will rebase PayPal on it.
+- TIME, stripe-agent to paypal-agent, about `chg_1`:
+  > Accepted; rebase PayPal when ready.
+
+## ChangeSets
+
+### `chg_1`: Route payments through StripePaymentService
+
+- Status: COMMITTED
+- Intent: `int_1`
+- Agent: stripe-agent
+- Published: TIME
+- Files:
+  - `src/payments.rs`
+- Candidate commit: COMMIT-1 on branch `feature/export`, base COMMIT-2
+- Checks Foremerge ran:
+  - `git --version`: passed, exit 0, DURATION (TIME)
+- Tests the agent reported (not evidence for the acceptance gate):
+  - `cargo test`: passed
+- Decisions:
+  - Keep the PaymentService name
+    > Callers outside this repository import it.
+- Acceptance: VERIFIED, accepted commit COMMIT-1
+
+## Recorded commits
+
+- `chg_1` for `int_1`: integration commit COMMIT-3, which holds accepted commit COMMIT-1, shown by ancestry (TIME)
+- `int_2`: closed as landed in COMMIT-3 without acceptance (TIME)
+";
+
+/// A record a reviewer can read in a pull request: everything the ledger
+/// holds for the branch, in a fixed order, and nothing it holds for others.
+#[test]
+fn export_writes_the_branch_record_as_deterministic_markdown() {
+    let fixture = seed_export_ledger();
+    let markdown = text_output(&fixture.stripe_worktree, ["export"]);
+    assert_eq!(
+        normalize_export(&markdown),
+        EXPECTED_BRANCH_EXPORT,
+        "the export changed shape:\n{markdown}"
+    );
+
+    // Unchanged ledger, unchanged bytes: two agents regenerating the record
+    // produce the same file.
+    assert_eq!(text_output(&fixture.stripe_worktree, ["export"]), markdown);
+    // Naming the branch, in either spelling, is the default from that worktree.
+    assert_eq!(
+        text_output(&fixture.repo.root, ["export", "--branch", "feature/export"]),
+        markdown
+    );
+    assert_eq!(
+        text_output(
+            &fixture.paypal_worktree,
+            ["export", "--branch", "refs/heads/feature/export"]
+        ),
+        markdown
+    );
+
+    // Nothing the ledger holds only for the other branch, nothing unlinked,
+    // and no absolute path from this machine.
+    for absent in [
+        "Add PayPal support to PaymentService",
+        "Comment the payments module",
+        "Document PayPal in the README",
+        "Unlinked aside about lunch",
+    ] {
+        assert!(!markdown.contains(absent), "{absent:?} leaked:\n{markdown}");
+    }
+    let temp = fixture.repo.temp.path();
+    for path in [
+        temp.to_path_buf(),
+        temp.canonicalize().expect("canonical temp"),
+    ] {
+        let path = path.display().to_string();
+        assert!(!markdown.contains(&path), "{path} leaked:\n{markdown}");
+    }
+
+    // --output writes the same bytes, relative to --cwd, and says where.
+    let written = cli_success(
+        &fixture.stripe_worktree,
+        None,
+        ["export", "--output", "coordination.md"],
+    );
+    let file = fixture.stripe_worktree.join("coordination.md");
+    assert_eq!(fs::read_to_string(&file).expect("read export"), markdown);
+    assert_eq!(written["data"]["intents"], 2);
+    assert_eq!(written["data"]["findings"], 3);
+    assert_eq!(written["data"]["unsettled_findings"], 1);
+    assert_eq!(written["data"]["commits"], 2);
+    assert_eq!(written["data"]["selection"]["branch"], "feature/export");
+    assert!(written["data"].get("markdown").is_none(), "{written}");
+    assert_eq!(
+        PathBuf::from(data_string(&written, "output"))
+            .canonicalize()
+            .expect("written file"),
+        file.canonicalize().expect("written file")
+    );
+    let printed = cli_success(&fixture.stripe_worktree, None, ["export"]);
+    assert_eq!(data_string(&printed, "markdown"), markdown);
+
+    // A task covers its intents whatever branch they came from, and an intent
+    // id covers that intent alone.
+    let readme = text_output(&fixture.paypal_worktree, ["export", "--task", "readme"]);
+    assert!(readme.starts_with("# Foremerge coordination record: task `readme`\n"));
+    assert!(readme.contains(&format!("### `{}`: Tidy the README", fixture.readme_intent)));
+    assert!(!readme.contains(&format!("### `{}`", fixture.stripe_intent)));
+    let one = text_output(
+        &fixture.repo.root,
+        ["export", "--intent", fixture.paypal_intents[0].as_str()],
+    );
+    assert!(one.contains("### `cfl_"), "{one}");
+    assert!(
+        one.contains("Add PayPal support to PaymentService"),
+        "{one}"
+    );
+    assert!(one.contains("- Intents: 1 (1 INTENT)"), "{one}");
+    assert!(!one.contains("Tidy the README"), "{one}");
+
+    // A branch with no recorded work is an empty record, not an error; a task
+    // or intent that does not exist is.
+    let empty = text_output(&fixture.repo.root, ["export", "--branch", "nobody"]);
+    assert!(empty.contains("No intent in this ledger belongs to branch `nobody`"));
+    assert!(empty.contains("## Findings\n\nNone.\n"));
+    for args in [
+        ["export", "--task", "no-such-task"],
+        ["export", "--intent", "int_00000000000000000000000000000000"],
+    ] {
+        let refused = cli_failure(&fixture.repo.root, None, args);
+        assert_eq!(refused["error"]["code"], "NOT_FOUND", "{refused}");
+    }
+    let both = text_command(&fixture.repo.root)
+        .args(["export", "--branch", "x", "--task", "y"])
+        .output()
+        .expect("run foremerge");
+    assert!(!both.status.success(), "one selection at a time");
+}
+
+fn ledger_path(cwd: &Path) -> PathBuf {
+    let common_dir = git(
+        cwd,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    Path::new(&common_dir)
+        .join("foremerge")
+        .join("state.sqlite3")
+}
+
+/// Every file under the ledger's directory, with its bytes: the ledger, any
+/// write-ahead log or shared-memory file beside it, the token and backups.
+fn ledger_directory(database: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(directory: &Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(directory).expect("read ledger directory") {
+            let path = entry.expect("ledger directory entry").path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else {
+                let bytes = fs::read(&path).expect("read ledger file");
+                files.insert(path, bytes);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    walk(database.parent().expect("ledger directory"), &mut files);
+    files
+}
+
+/// What a read-only command may leave beside a WAL-mode ledger: SQLite's
+/// write-ahead log, empty, and its shared-memory index. Every reader of a WAL
+/// ledger opens both, `doctor` included, and a read-only connection cannot
+/// remove them when it closes; the next connection that can write removes
+/// them. Everything that was there before keeps its bytes.
+fn assert_ledger_untouched(
+    database: &Path,
+    before: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+    what: &str,
+) {
+    let after = ledger_directory(database);
+    for (path, bytes) in before {
+        let now = after
+            .get(path)
+            .unwrap_or_else(|| panic!("{what} removed {}", path.display()));
+        assert!(now == bytes, "{what} changed {}", path.display());
+    }
+    let wal = PathBuf::from(format!("{}-wal", database.display()));
+    let shm = PathBuf::from(format!("{}-shm", database.display()));
+    for (path, bytes) in &after {
+        if before.contains_key(path) {
+            continue;
+        }
+        assert!(
+            *path == wal || *path == shm,
+            "{what} created {}",
+            path.display()
+        );
+        if *path == wal {
+            assert!(bytes.is_empty(), "{what} wrote to the write-ahead log");
+        }
+    }
+}
+
+/// The ledger's event count, read from a copy so that counting cannot touch
+/// the ledger under test.
+fn event_count_from_copy(database: &Path) -> i64 {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let copy = scratch.path().join("state.sqlite3");
+    fs::copy(database, &copy).expect("copy ledger");
+    let wal = PathBuf::from(format!("{}-wal", database.display()));
+    if wal.exists() {
+        fs::copy(&wal, scratch.path().join("state.sqlite3-wal")).expect("copy ledger log");
+    }
+    Connection::open(&copy)
+        .expect("open ledger copy")
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .expect("count events")
+}
+
+/// Export and watch only read: the ledger and every file beside it keep their
+/// bytes and no event is appended. The only files that may appear are the
+/// SQLite sidecars any reader of the ledger opens, and the next ordinary
+/// command removes them.
+#[test]
+fn export_and_watch_never_write_the_ledger() {
+    let fixture = seed_export_ledger();
+    let database = ledger_path(&fixture.repo.root);
+    let before = ledger_directory(&database);
+    let events = event_count_from_copy(&database);
+    assert!(events > 20, "the seeded ledger has history: {events}");
+
+    let outside = tempfile::tempdir().expect("output directory");
+    let output = outside.path().join("record.md");
+    for cwd in [&fixture.stripe_worktree, &fixture.paypal_worktree] {
+        text_output(cwd, ["export", "--branch", "feature/export"]);
+        text_output(cwd, ["export", "--task", "paypal"]);
+        cli_success(cwd, None, ["export", "--branch", "feature/export"]);
+        cli_success(
+            cwd,
+            None,
+            vec![
+                "export".into(),
+                "--branch".into(),
+                "feature/export".into(),
+                "--output".into(),
+                output.as_os_str().to_owned(),
+            ],
+        );
+        text_output(cwd, ["watch", "--once"]);
+        cli_success(cwd, None, ["watch", "--once"]);
+    }
+    assert!(output.is_file());
+
+    assert_ledger_untouched(&database, &before, "export or watch");
+    assert_eq!(event_count_from_copy(&database), events);
+
+    // The sidecars are SQLite's, not the ledger's: the next command that can
+    // write closes the log and they are gone.
+    cli_success(&fixture.repo.root, None, ["agent", "list"]);
+    assert_eq!(
+        ledger_directory(&database).keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Neither command creates a ledger that is not there, migrates one at an
+/// older schema, or writes its output over the ledger.
+#[test]
+fn export_and_watch_refuse_what_they_cannot_read_and_change_nothing() {
+    let repo = create_repo();
+    let runtime = repo.root.join(".git").join("foremerge");
+    for args in [vec!["export"], vec!["watch", "--once"]] {
+        let refused = cli_failure(&repo.root, None, &args);
+        assert_eq!(
+            refused["error"]["code"], "NOT_INITIALIZED",
+            "{args:?}: {refused}"
+        );
+    }
+    assert!(
+        !runtime.exists(),
+        "a read-only command created runtime state"
+    );
+
+    let database = database_from_doctor(&repo.root);
+    register_test_agent(&repo.root, "only-agent");
+    stamp_older_schema(&database);
+    let before = ledger_directory(&database);
+    for args in [vec!["export"], vec!["watch", "--once"]] {
+        let refused = cli_failure(&repo.root, None, &args);
+        assert_eq!(
+            refused["error"]["code"], "MIGRATION_REQUIRED",
+            "{args:?}: {refused}"
+        );
+    }
+    assert_ledger_untouched(&database, &before, "a refused read");
+
+    // Restore the stamp, then aim --output at the ledger and beside it.
+    Connection::open(&database)
+        .expect("open ledger")
+        .execute(
+            "UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("restore the schema stamp");
+    let before = ledger_directory(&database);
+    let beside = database.with_file_name("record.md");
+    for target in [database.clone(), beside.clone()] {
+        let refused = cli_failure(
+            &repo.root,
+            None,
+            vec![
+                "export".into(),
+                "--output".into(),
+                target.as_os_str().to_owned(),
+            ],
+        );
+        assert_eq!(refused["error"]["code"], "INVALID_INPUT", "{refused}");
+    }
+    assert!(!beside.exists());
+    assert_ledger_untouched(&database, &before, "--output");
+    // The export works once the output goes somewhere else.
+    text_output(&repo.root, ["export"]);
+}
+
+#[test]
+fn watch_once_prints_one_status_frame_without_screen_control() {
+    let repo = create_repo();
+    let stripe = register_test_agent(&repo.root, "stripe-watch-agent");
+    let paypal = register_test_agent(&repo.root, "paypal-watch-agent");
+    publish_test_intent(
+        &repo.root,
+        &stripe,
+        "watch-replace",
+        "Replace PaymentService with StripePaymentService",
+        "symbol:PaymentService=replace",
+    );
+    publish_test_intent(
+        &repo.root,
+        &paypal,
+        "watch-extend",
+        "Add PayPal support to PaymentService",
+        "symbol:PaymentService=extend",
+    );
+
+    let frame = text_output(&repo.root, ["watch", "--once"]);
+    assert!(
+        frame.starts_with("Foremerge watch: ledger event "),
+        "{frame}"
+    );
+    assert_eq!(frame.matches("Foremerge watch:").count(), 1, "{frame}");
+    assert!(
+        !frame.contains('\u{1b}'),
+        "no screen control in one frame:\n{frame}"
+    );
+    assert!(!frame.contains("Refreshes every"), "{frame}");
+    for needle in [
+        "Agents (2 active)",
+        "stripe-watch-agent",
+        "Intents (2)",
+        "Conflicts (1 open or coordinating)",
+        "destructive_vs_additive",
+    ] {
+        assert!(frame.contains(needle), "missing {needle:?}:\n{frame}");
+    }
+    // The frame is the status screen under one header line.
+    let status = text_output(&repo.root, ["status"]);
+    assert!(
+        frame.ends_with(&status),
+        "frame:\n{frame}\nstatus:\n{status}"
+    );
+
+    // With --json the frame is the status envelope.
+    let watched = cli_success(&repo.root, None, ["watch", "--once"]);
+    let status = cli_success(&repo.root, None, ["status"]);
+    assert_eq!(watched["data"], status["data"]);
+
+    let zero = text_command(&repo.root)
+        .args(["watch", "--interval", "0"])
+        .output()
+        .expect("run foremerge");
+    assert!(!zero.status.success(), "an interval of 0 is refused");
+}
+
+/// The view follows the ledger while agents write to it, never holds them up,
+/// and Ctrl-C ends it with success.
+#[cfg(unix)]
+#[test]
+fn watch_follows_new_work_and_exits_cleanly_on_ctrl_c() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let repo = create_repo();
+    register_test_agent(&repo.root, "first-watch-agent");
+    // Killed and reaped if an assertion fails before Ctrl-C is sent.
+    let mut watch = DaemonGuard {
+        child: Some(
+            text_command(&repo.root)
+                .args(["watch", "--interval", "1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn watch"),
+        ),
+    };
+    let child = watch.child.as_mut().expect("watch process");
+    let stdout = child.stdout.take().expect("watch stdout");
+    let (lines, received) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let wait_for = |needle: &str, seen: &mut Vec<String>| {
+        let budget = wait_budget(Duration::from_secs(30));
+        let deadline = Instant::now() + budget;
+        while !seen.iter().any(|line: &String| line.contains(needle)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "watch never showed {needle:?} within {}s:\n{}",
+                budget.as_secs(),
+                seen.join("\n")
+            );
+            if let Ok(line) = received.recv_timeout(left) {
+                seen.push(line);
+            }
+        }
+    };
+    wait_for("first-watch-agent", &mut seen);
+
+    // A write while the view is running finishes promptly and shows up in a
+    // later frame.
+    let started = Instant::now();
+    register_test_agent(&repo.root, "late-watch-agent");
+    assert!(
+        started.elapsed() < wait_budget(Duration::from_secs(5)),
+        "a write waited on the view"
+    );
+    wait_for("late-watch-agent", &mut seen);
+
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(interrupted.success());
+    let budget = wait_budget(Duration::from_secs(30));
+    let deadline = Instant::now() + budget;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll watch") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watch did not exit within {}s of Ctrl-C",
+            budget.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    reader.join().expect("join reader");
+    seen.extend(received.try_iter());
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().expect("watch stderr"), &mut stderr)
+        .expect("read stderr");
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    let output = seen.join("\n");
+    assert!(
+        output.matches("Foremerge watch: ledger event").count() >= 2,
+        "{output}"
+    );
+    assert!(!output.contains('\u{1b}'), "piped output is never redrawn");
+}
