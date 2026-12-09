@@ -45,6 +45,7 @@ record the integration commit
 The complete lifecycle and core read parity are available through 19 MCP tools:
 
 - `accept_changeset`
+- `adopt_work`
 - `check_conflicts`
 - `claim_work`
 - `coordinate_with_agent`

@@ -143,7 +143,8 @@ impl From<anyhow::Error> for ApiError {
             | "STALE_CHANGESET"
             | "BLOCKING_CONFLICT"
             | "UNSATISFIED_DEPENDENCY"
-            | "TARGET_DIVERGED" => StatusCode::UNPROCESSABLE_ENTITY,
+            | "TARGET_DIVERGED"
+            | "PUBLISHED_CHANGESET" => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {
@@ -190,6 +191,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/work/{id}/start", post(start_work))
         .route("/v1/work/{id}/wait", post(wait_work))
         .route("/v1/work/{id}/resume", post(resume_work))
+        .route("/v1/work/{id}/adopt", post(adopt_work))
         .route("/v1/work/{id}/discard", post(discard_work))
         .route("/v1/conflicts", get(list_conflicts))
         .route("/v1/conflicts/check", post(check_conflicts))
@@ -539,6 +541,35 @@ async fn resume_work(
     let service = state.service;
     Ok(success(
         api_blocking(move || service.resume_work(&request.agent_id, &id)).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptAction {
+    agent_id: String,
+    reason: String,
+    #[serde(default)]
+    allow_published_changeset: bool,
+}
+
+async fn adopt_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<AdoptAction>,
+) -> ApiResult<Intent> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || {
+            service.adopt_intent(
+                &request.agent_id,
+                &id,
+                &request.reason,
+                request.allow_published_changeset,
+            )
+        })
+        .await?,
     ))
 }
 

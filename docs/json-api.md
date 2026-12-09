@@ -80,6 +80,7 @@ The machine-readable form of this contract is
 | `POST` | `/v1/work/{id}/start` | Mark an intent in progress |
 | `POST` | `/v1/work/{id}/wait` | Mark finished work as waiting on a human |
 | `POST` | `/v1/work/{id}/resume` | End a wait marked on your own work |
+| `POST` | `/v1/work/{id}/adopt` | Take over an intent whose agent has stopped |
 | `POST` | `/v1/work/{id}/discard` | Discard speculative work |
 
 ## Health
@@ -455,6 +456,38 @@ restarts the wait. Resuming work that is not marked returns `422` with
 discarding it ends the wait; publishing a ChangeSet revision does not. Both
 responses are the intent view `GET /v1/intents/{id}` returns.
 
+## Adopt stopped work
+
+Adoption hands an intent whose agent has stopped to the calling agent, as
+`foremerge work adopt` and the `adopt_work` MCP tool do:
+
+```bash
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/adopt" \
+  -d '{"agent_id":"agt_REPLACE_ME","reason":"the owning session ended mid-task"}' | jq .
+```
+
+The gates apply and none can be waived. The intent must be `INTENT`,
+`CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`, or the call returns `422` with
+`INVALID_TRANSITION`. It must hold no live claim, nothing may have happened on
+it for two hours, its owner must have made no Foremerge call for two hours,
+and it must not be marked as waiting on a human, or the call returns `403`
+with `FORBIDDEN` naming the gate. An empty `reason` returns `400` with
+`INVALID_INPUT`.
+
+An intent with a published ChangeSet returns `422` with `PUBLISHED_CHANGESET`
+even when the gates pass, because finished work waiting on review looks the
+same as abandoned work once its lease lapses. The message names the
+ChangeSet. Add `"allow_published_changeset":true` to adopt it anyway; that
+waives this refusal and nothing else, and the `intent.adopted` event records
+the ChangeSet as `published_changeset_id`.
+
+The response is the updated intent, owned by the caller in the status it had.
+Its expired claims are released, so claim again before editing; claiming
+works in `PROVISIONAL` and `VALIDATED` too, and leaves the status as it is. A later write
+by the previous owner on that intent returns `403` with `FORBIDDEN`, and the
+message names the adopting agent, the time and the reason.
+
 ## Publish a ChangeSet
 
 ```bash
@@ -697,7 +730,7 @@ The current status mapping is:
 | `METHOD_NOT_ALLOWED` | `405` |
 | `STATE_RACE` | `409` |
 | `NOT_READY` | `503` |
-| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED` | `422` |
+| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED`, `PUBLISHED_CHANGESET` | `422` |
 | unclassified failure | `500` |
 
 Before retrying a mutation after a transport failure, query current state. The
