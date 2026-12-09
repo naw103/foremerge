@@ -836,8 +836,12 @@ async fn execute(cli: Cli) -> Result<Completion> {
                         .map(|error| format!("{}: {error}", report.client))
                 })
                 .collect();
-            let mut warnings =
-                integrations::installation_warnings(&integrations::installations(&executable));
+            let mut warnings = integrations::setup_installation_warnings(
+                &reports,
+                &executable,
+                &integrations::installations(&executable),
+                doctor_client,
+            );
             if let Some(stored_version) =
                 existing.filter(|stored| *stored < DATABASE_SCHEMA_VERSION)
             {
@@ -924,12 +928,13 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 )
             });
             let mut warnings = integrations::installation_warnings(&installations);
-            warnings.extend(
-                client_diagnostics
+            warnings.extend(client_diagnostics.iter().flatten().flat_map(|value| {
+                value
+                    .warning
                     .iter()
-                    .flatten()
-                    .filter_map(|value| value.warning.clone()),
-            );
+                    .chain(&value.mcp_config_warnings)
+                    .cloned()
+            }));
             let clients_ready = client_diagnostics
                 .as_ref()
                 .is_none_or(|values| values.iter().all(|value| value.ready));

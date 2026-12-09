@@ -12014,6 +12014,382 @@ fn doctor_never_runs_the_command_a_client_is_configured_to_launch() {
     assert!(database.is_file());
 }
 
+/// A `foremerge` CLI command that sees only the `HOME` and `PATH` it is given,
+/// so neither the developer's installations nor their client configuration
+/// reach the test.
+fn isolated_cli(cwd: &Path, home: &Path, path: &str) -> Command {
+    let mut command = cli_command(cwd, None);
+    command
+        .env("HOME", home)
+        .env("PATH", path)
+        .env_remove("CARGO_HOME");
+    command
+}
+
+fn isolated_success(cwd: &Path, home: &Path, path: &str, args: &[&str]) -> Value {
+    let output = isolated_cli(cwd, home, path)
+        .args(args)
+        .output()
+        .expect("run foremerge");
+    let value = parse_cli_json(&output);
+    assert!(
+        output.status.success() && value["ok"] == true,
+        "foremerge {args:?} failed: {value}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    value
+}
+
+/// An executable shell script at `path` that records each run in `sentinel`.
+#[cfg(unix)]
+fn write_stub(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().expect("stub directory")).expect("create stub directory");
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+}
+
+fn canonical_display(path: &Path) -> String {
+    path.canonicalize()
+        .expect("canonicalize")
+        .display()
+        .to_string()
+}
+
+/// Setup configures only the checkout it runs in, so a worktree created after
+/// it has no client configuration and nothing says so. Doctor's next step in
+/// that worktree must say why and name the exact setup to run there, and name
+/// the worktree that does have configuration, which is the confusing case.
+#[cfg(unix)]
+#[test]
+fn doctor_in_an_unconfigured_worktree_says_setup_configures_only_its_own_checkout() {
+    let repo = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let stubs = repo.temp.path().join("stubs");
+    write_stub(&stubs.join("claude"), "echo 'claude-stub 0.0.0'");
+    let path = format!("{}:/usr/bin:/bin", stubs.display());
+    let worktree = repo.temp.path().join("feature");
+    git(
+        &repo.root,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--quiet"),
+            OsStr::new("-b"),
+            OsStr::new("feature"),
+            worktree.as_os_str(),
+        ],
+    );
+    isolated_success(&repo.root, &home, &path, &["init"]);
+    let doctor_claude = |cwd: &Path| {
+        isolated_success(cwd, &home, &path, &["doctor", "--client", "claude"])["data"]["clients"][0]
+            .clone()
+    };
+
+    // No worktree has been set up yet.
+    let diagnostic = doctor_claude(&worktree);
+    assert_eq!(diagnostic["ready"], false, "{diagnostic}");
+    let step = diagnostic["next_step"].as_str().expect("next step");
+    assert!(
+        step.contains("Run `foremerge setup claude` from this worktree")
+            && step.contains(&canonical_display(&worktree))
+            && step.contains("configures only the checkout it runs in"),
+        "{step}"
+    );
+    assert!(!step.contains("has claude configuration"), "{step}");
+
+    // Set up the main checkout: the worktree still has nothing, and the step
+    // now names the checkout that does.
+    isolated_success(&repo.root, &home, &path, &["setup", "claude"]);
+    let diagnostic = doctor_claude(&worktree);
+    let step = diagnostic["next_step"].as_str().expect("next step");
+    assert!(
+        step.contains(&format!(
+            "{} has claude configuration",
+            canonical_display(&repo.root)
+        )) && step.contains("this worktree has none"),
+        "{step}"
+    );
+    assert_eq!(
+        diagnostic.get("mcp_config_warnings"),
+        None,
+        "a worktree with no MCP file has nothing to warn about: {diagnostic}"
+    );
+
+    // The configured checkout is ready, and the step that fixes the worktree
+    // works there.
+    assert_eq!(doctor_claude(&repo.root)["ready"], true);
+    isolated_success(&worktree, &home, &path, &["setup", "claude"]);
+    let diagnostic = doctor_claude(&worktree);
+    assert_eq!(diagnostic["ready"], true, "{diagnostic}");
+    assert_eq!(diagnostic["next_step"], Value::Null, "{diagnostic}");
+
+    // Control: a repository with one checkout keeps the plain step.
+    let single = create_repo();
+    let diagnostic = doctor_claude(&single.root);
+    assert_eq!(
+        diagnostic["next_step"], "Run `foremerge setup claude` from this repository.",
+        "{diagnostic}"
+    );
+}
+
+/// A project `.mcp.json` copied or committed from another checkout starts its
+/// server there. Another repository means another ledger, the worst case;
+/// another worktree of this repository shares the ledger and is warned about
+/// in its own, milder, terms.
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_the_project_mcp_cwd_names_another_checkout() {
+    let repo = create_repo();
+    let other = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let path = "/usr/bin:/bin";
+    let worktree = repo.temp.path().join("feature");
+    git(
+        &repo.root,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--quiet"),
+            OsStr::new("-b"),
+            OsStr::new("feature"),
+            worktree.as_os_str(),
+        ],
+    );
+    let configure = |cwd: &Path| {
+        fs::write(
+            repo.root.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "foremerge": {
+                        "command": foremerge_bin().display().to_string(),
+                        "args": ["--cwd", cwd.display().to_string(), "mcp"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write client config");
+        isolated_success(&repo.root, &home, path, &["doctor", "--client", "claude"])
+    };
+
+    let doctor = configure(&other.root);
+    let warnings = doctor["data"]["clients"][0]["mcp_config_warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a --cwd in another repository must warn: {doctor}"));
+    assert_eq!(warnings.len(), 1, "{doctor}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(
+        warning.contains("is a different repository")
+            && warning.contains(&other.root.display().to_string())
+            && warning.contains(&canonical_display(&other.root.join(".git")))
+            && warning.contains("ledger"),
+        "{warning}"
+    );
+    assert!(
+        doctor["data"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|value| value == warning),
+        "the top-level warnings must carry it: {doctor}"
+    );
+
+    let doctor = configure(&worktree);
+    let warnings = doctor["data"]["clients"][0]["mcp_config_warnings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a --cwd in another worktree must warn: {doctor}"));
+    assert_eq!(warnings.len(), 1, "{doctor}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(
+        warning.contains("another worktree of this repository")
+            && warning.contains(&worktree.display().to_string())
+            && !warning.contains("different repository"),
+        "{warning}"
+    );
+
+    // Controls: this checkout's own --cwd, and a directory inside it, are not
+    // another checkout.
+    let inside = repo.root.join("src");
+    fs::create_dir(&inside).expect("create subdirectory");
+    for cwd in [repo.root.clone(), inside] {
+        let doctor = configure(&cwd);
+        assert_eq!(
+            doctor["data"]["clients"][0].get("mcp_config_warnings"),
+            None,
+            "{doctor}"
+        );
+    }
+}
+
+/// Committing the generated file is what binds every other clone and worktree
+/// to one checkout. The tracked portable template, with no absolute path in
+/// it, is the control.
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_a_generated_mcp_file_is_tracked() {
+    let repo = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let path = "/usr/bin:/bin";
+    let tracked_warnings = || -> Vec<String> {
+        let doctor = isolated_success(&repo.root, &home, path, &["doctor", "--client", "claude"]);
+        doctor["data"]["clients"][0]["mcp_config_warnings"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|text| text.contains("tracked by Git"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    isolated_success(&repo.root, &home, path, &["setup", "claude"]);
+    assert!(
+        tracked_warnings().is_empty(),
+        "an untracked file is what setup intends"
+    );
+
+    git(&repo.root, ["add", ".mcp.json"]);
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-m", "commit generated config"],
+    );
+    let warnings = tracked_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("git rm --cached .mcp.json")
+            && warnings[0].contains(&format!("--cwd {}", canonical_display(&repo.root)))
+            && warnings[0].contains("foremerge setup claude"),
+        "{}",
+        warnings[0]
+    );
+
+    fs::write(
+        repo.root.join(".mcp.json"),
+        json!({ "mcpServers": { "foremerge": { "command": "foremerge", "args": ["mcp"] } } })
+            .to_string(),
+    )
+    .expect("write portable template");
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-am", "commit portable template"],
+    );
+    assert!(
+        tracked_warnings().is_empty(),
+        "a portable template pins nothing to one checkout"
+    );
+}
+
+/// Setup pins an absolute binary into each client. When a shell resolves
+/// `foremerge` to a different file, the two can run different builds, so
+/// setup says which one the clients launch. The other binary is never run.
+#[cfg(unix)]
+#[test]
+fn setup_warns_when_path_resolves_foremerge_to_a_different_binary() {
+    let repo = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let sentinel = repo.temp.path().join("stub-was-executed");
+    let stub = repo.temp.path().join("other-bin").join("foremerge");
+    write_stub(
+        &stub,
+        &format!("touch '{}'\necho 'foremerge 0.0.1'", sentinel.display()),
+    );
+    let this_binary = foremerge_bin().display().to_string();
+
+    // A stub first on PATH: the clients launch this binary, a shell the stub.
+    let path = format!(
+        "{}:/usr/bin:/bin",
+        stub.parent().expect("stub dir").display()
+    );
+    let setup = isolated_success(&repo.root, &home, &path, &["setup", "claude"]);
+    let launched = setup["data"]["clients"][0]["mcp_command"]
+        .as_str()
+        .expect("setup reports the binary the client launches");
+    assert_eq!(
+        canonical_display(Path::new(launched)),
+        canonical_display(foremerge_bin())
+    );
+    let warnings: Vec<&str> = setup["data"]["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let stub_text = stub.display().to_string();
+    let resolved: Vec<&&str> = warnings
+        .iter()
+        .filter(|text| text.contains("on PATH resolves to"))
+        .collect();
+    assert_eq!(resolved.len(), 1, "{warnings:?}");
+    assert!(
+        resolved[0].contains(&format!(
+            "resolves to {stub_text}, but claude will launch {launched} (this binary, Foremerge "
+        )) && resolved[0].contains(&format!("{stub_text} was not run"))
+            && resolved[0].contains(&format!("`{stub_text} setup claude --force`")),
+        "{}",
+        resolved[0]
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|text| text.contains(&format!("Another foremerge is installed at {stub_text}"))),
+        "one installation is warned about once: {warnings:?}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "setup must never run the binary on PATH"
+    );
+
+    // Control: PATH resolves to this binary, so there is nothing to say.
+    let path = format!(
+        "{}:/usr/bin:/bin",
+        foremerge_bin().parent().expect("binary dir").display()
+    );
+    let setup = isolated_success(&repo.root, &home, &path, &["setup", "claude"]);
+    assert_eq!(setup["data"]["warnings"], json!([]), "{setup}");
+
+    // An existing entry that already names another current installation is
+    // kept, so the client still launches it even though this binary ran
+    // setup and is the one on PATH: the upgrade that left clients behind.
+    fs::write(
+        repo.root.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "foremerge": {
+                    "command": stub_text,
+                    "args": ["--cwd", canonical_display(&repo.root), "mcp"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write client config");
+    let setup = isolated_success(&repo.root, &home, &path, &["setup", "claude"]);
+    let client = &setup["data"]["clients"][0];
+    assert_eq!(client["mcp"]["status"], "unchanged", "{setup}");
+    assert_eq!(client["mcp_command"], stub_text, "{setup}");
+    let warnings = setup["data"]["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{setup}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(
+        warning.contains(&format!("resolves to {this_binary} (this binary"))
+            && warning.contains(&format!("claude will launch {stub_text}."))
+            && warning.contains(&format!("{stub_text} was not run")),
+        "{warning}"
+    );
+    assert!(
+        !sentinel.exists(),
+        "setup must never run a configured binary"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn ledger_reset_leaves_the_permissions_of_directories_it_did_not_create() {

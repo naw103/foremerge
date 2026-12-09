@@ -32,6 +32,14 @@ and `.cursor/mcp.json` templates tracked in a source clone, so running setup in
 a clone reports its MCP entry as stale and rewrites it with absolute paths under
 `--force`. Setup is idempotent when installed content is current.
 
+Setup pins the absolute path of the binary that ran it, and keeps an existing
+entry that already names another current `foremerge` binary. Each client report
+names the binary that client will launch as `mcp_command`. When `foremerge` on
+your shell's `PATH` resolves to a different file, setup warns and names both,
+because a shell and the clients would then run different builds, and once a
+newer build migrates the ledger an older one cannot open it. Setup compares the
+paths only; it never runs the other binary.
+
 Every installed skill file ends with a managed stamp naming the release that
 wrote it and a digest of the instructions above it. Upgrading Foremerge
 therefore replaces its own unedited skill file in place, with no `--force`:
@@ -114,6 +122,38 @@ it to use Foremerge for parallel work. Codex can explicitly invoke
 `$foremerge`; Claude Code exposes the project skill as `/foremerge`; Cursor
 discovers the project skill from its skills directory and selects it from the
 description when the task matches.
+
+## Worktrees and clones
+
+Setup configures only the checkout it runs in. Every linked worktree, and every
+other clone, is a separate checkout: a worktree created after you ran setup has
+no skill and no project MCP file, so its agents get no Foremerge tools and
+nothing reports an error. The ledger itself is shared, because it lives in
+Git's common directory, so only the client files need repeating.
+
+- Run `foremerge setup <client>` inside each worktree an agent will work in.
+  For Codex this installs the worktree's skill; its MCP registration is
+  user-level and already serves every checkout.
+- Do not commit the files setup generates (`.mcp.json`, `.cursor/mcp.json`).
+  They carry absolute paths to this machine's binary and to this checkout as
+  `--cwd`, so every clone and worktree that checks them out starts a server
+  bound to the checkout that wrote them, or one that fails to start on another
+  machine.
+
+`foremerge doctor --client <client>` reports these cases:
+
+- In a worktree with no configuration for the client, while the repository has
+  other worktrees, the client's `next_step` names the setup command to run in
+  this worktree and any other worktree that is configured.
+- When a project MCP file's `--cwd` names a different repository, the client's
+  `mcp_config_warnings` says its server would read and write that repository's
+  ledger. When it names another worktree of this repository, which shares the
+  ledger, the warning says so in those terms.
+- When a project MCP file whose entry pins an absolute path is tracked by Git,
+  `mcp_config_warnings` says to stop tracking it. The portable templates in
+  this source repository pin no path and are not reported.
+
+Every one of these warnings also appears in the report's top-level `warnings`.
 
 ## Configure verification policy
 

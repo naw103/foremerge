@@ -306,10 +306,16 @@ impl Client {
     }
 
     fn mcp_path(self, root: &Path) -> Option<PathBuf> {
+        self.mcp_relative_path().map(|relative| root.join(relative))
+    }
+
+    /// The project MCP file, relative to the checkout root. Codex has none: its
+    /// registration lives in user-level configuration.
+    fn mcp_relative_path(self) -> Option<&'static str> {
         match self {
             Self::Codex => None,
-            Self::Claude => Some(root.join(".mcp.json")),
-            Self::Cursor => Some(root.join(".cursor/mcp.json")),
+            Self::Claude => Some(".mcp.json"),
+            Self::Cursor => Some(".cursor/mcp.json"),
         }
     }
 
@@ -334,6 +340,11 @@ pub struct ClientInstallReport {
     pub skill: FileInstall,
     pub mcp: Option<FileInstall>,
     pub mcp_configured: bool,
+    /// The binary the client's MCP entry launches once setup is done. Usually
+    /// the binary that ran setup, but an existing entry naming another current
+    /// installation is kept as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_command: Option<String>,
     pub next_step: Option<String>,
     pub warning: Option<String>,
     pub error: Option<String>,
@@ -342,6 +353,7 @@ pub struct ClientInstallReport {
 struct McpOutcome {
     install: Option<FileInstall>,
     configured: bool,
+    command: Option<String>,
     next_step: Option<String>,
     warning: Option<String>,
 }
@@ -368,6 +380,10 @@ pub struct ClientDiagnostic {
     /// Set when that binary is not this one and reports another version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// Problems with the project MCP file itself: a `--cwd` naming another
+    /// checkout, or a generated file tracked by Git.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_config_warnings: Vec<String>,
 }
 
 /// One `foremerge` binary found where a shell or an MCP client could launch it.
@@ -659,6 +675,137 @@ fn launched_binary_warning(
     ))
 }
 
+/// Setup's warnings about which `foremerge` a shell runs and which one each
+/// configured client launches, followed by one for every other installation.
+///
+/// Setup pins an absolute binary into each client it configures, and keeps an
+/// existing entry that already names another current installation. A shell
+/// runs whichever `foremerge` comes first on `PATH`. When the two differ, an
+/// operator upgrades or runs one build while the clients launch another, and
+/// the newer one migrates the ledger out from under the older. The paths are
+/// compared, never run.
+pub fn setup_installation_warnings(
+    reports: &[ClientInstallReport],
+    current_exe: &Path,
+    installations: &[Installation],
+    setup_client: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // Paths a launch warning already names, so the generic warning below does
+    // not report the same installation a second time.
+    let mut named: Vec<PathBuf> = Vec::new();
+    if let Some(shell) = shell_foremerge() {
+        let mut launched: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+        for report in reports.iter().filter(|report| report.mcp_configured) {
+            let Some(command) = report.mcp_command.as_deref().map(PathBuf::from) else {
+                continue;
+            };
+            match launched
+                .iter_mut()
+                .find(|(existing, _)| paths_match(existing, &command))
+            {
+                Some((_, clients)) => clients.push(&report.client),
+                None => launched.push((command, vec![&report.client])),
+            }
+        }
+        for (command, clients) in launched {
+            if runs_same_binary(&shell, &command, current_exe) {
+                continue;
+            }
+            let describe = |path: &Path| {
+                if paths_match(path, current_exe) {
+                    format!(
+                        "{} (this binary, Foremerge {})",
+                        path.display(),
+                        env!("CARGO_PKG_VERSION")
+                    )
+                } else {
+                    path.display().to_string()
+                }
+            };
+            let unrun: Vec<String> = [&shell, &command]
+                .into_iter()
+                .filter(|path| !paths_match(path, current_exe))
+                .map(|path| path.display().to_string())
+                .collect();
+            let unverified = match unrun.as_slice() {
+                [only] => format!("{only} was not run, so its version was not checked"),
+                _ => "Neither was run, so their versions were not checked".to_string(),
+            };
+            // Setup keeps a current Codex registration even under --force, so
+            // the registration has to go before setup can write another.
+            let codex_first = if clients.contains(&Client::Codex.name()) {
+                " (for codex, run `codex mcp remove foremerge` first: setup keeps a current Codex registration even with --force)"
+            } else {
+                ""
+            };
+            warnings.push(format!(
+                "`foremerge` on PATH resolves to {}, but {} will launch {}. {unverified}. A shell and the clients can then run different builds, and once a newer build has migrated the ledger an older one cannot open it. Keep one installation, or run `{} setup {setup_client} --force`{codex_first} so the clients launch the one on PATH.",
+                describe(&shell),
+                clients.join(" and "),
+                describe(&command),
+                shell.display(),
+            ));
+            named.push(shell.clone());
+            named.push(command);
+        }
+    }
+    let rest: Vec<Installation> = installations
+        .iter()
+        .filter(|installation| {
+            installation.this_binary
+                || !named
+                    .iter()
+                    .any(|path| paths_match(path, Path::new(&installation.path)))
+        })
+        .cloned()
+        .collect();
+    warnings.extend(installation_warnings(&rest));
+    warnings
+}
+
+/// The file a shell runs for a bare `foremerge`: the first launcher name in an
+/// absolute `PATH` entry. Only looked up, never run. Relative entries are
+/// skipped for the same reason [`installations`] skips them.
+fn shell_foremerge() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            launcher_names()
+                .iter()
+                .map(move |name| directory.join(name))
+        })
+        .find(|candidate| launchable(candidate))
+}
+
+/// Whether a shell would run `path`: a regular file, executable on Unix.
+#[cfg(unix)]
+fn launchable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether a shell would run `path`. Windows decides by extension, which
+/// [`launcher_names`] already fixes.
+#[cfg(not(unix))]
+fn launchable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Whether running `shell` runs the same program as `command`: the same file,
+/// or the npm launcher for this binary when `command` is this binary.
+fn runs_same_binary(shell: &Path, command: &Path, current_exe: &Path) -> bool {
+    if paths_match(shell, command) {
+        return true;
+    }
+    let canonical = shell.canonicalize().unwrap_or_else(|_| shell.to_path_buf());
+    paths_match(command, current_exe)
+        && npm_launcher_script(&canonical)
+            .is_some_and(|script| launches_this_binary(&script, current_exe))
+}
+
 pub fn install(
     root: &Path,
     clients: &[Client],
@@ -680,11 +827,239 @@ pub fn diagnose(
     current_exe: &Path,
     installations: &[Installation],
 ) -> Vec<ClientDiagnostic> {
+    let checkout = Checkout::inspect(root);
     clients
         .iter()
         .copied()
-        .map(|client| diagnose_client(root, client, current_exe, installations))
+        .map(|client| diagnose_client(root, &checkout, client, current_exe, installations))
         .collect()
+}
+
+/// The checkout a diagnosis describes, as Git sees it.
+///
+/// Every query here is read-only, and a query Git does not answer leaves its
+/// field empty. A diagnosis reads an empty field as "unknown", so a Git
+/// command that failed can never manufacture a warning.
+struct Checkout {
+    root: PathBuf,
+    common_dir: Option<PathBuf>,
+    /// This repository's other worktrees that have a working tree on disk.
+    other_worktrees: Vec<PathBuf>,
+}
+
+impl Checkout {
+    fn inspect(root: &Path) -> Checkout {
+        let root = canonical(root);
+        let common_dir = git_common_dir(&root);
+        let other_worktrees = if common_dir.is_some() {
+            worktree_paths(&root)
+                .into_iter()
+                .filter(|worktree| *worktree != root && worktree.is_dir())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Checkout {
+            root,
+            common_dir,
+            other_worktrees,
+        }
+    }
+
+    /// Whether Git tracks `relative` in this checkout's index.
+    fn tracks(&self, relative: &str) -> bool {
+        git_query(&self.root, &["ls-files", "--cached", "--", relative])
+            .is_some_and(|listing| !listing.trim().is_empty())
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A read-only Git query run in `directory`. `None` when Git did not answer.
+fn git_query(directory: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The repository `directory` belongs to, as its canonical Git common
+/// directory: the directory every worktree of one repository shares, and the
+/// one its ledger lives in.
+///
+/// `rev-parse` reads no index and runs no hook or configured program, so it is
+/// safe to ask about a directory named by repository content.
+fn git_common_dir(directory: &Path) -> Option<PathBuf> {
+    git_query(
+        directory,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .map(|value| canonical(Path::new(value.trim())))
+    .filter(|value| !value.as_os_str().is_empty())
+}
+
+/// Every worktree of the repository at `root` that has a working tree, as
+/// canonical paths, this one included. Bare entries have no working tree to
+/// hold client configuration, so they are left out.
+fn worktree_paths(root: &Path) -> Vec<PathBuf> {
+    let Some(listing) = git_query(root, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    listing
+        .split("\n\n")
+        .filter_map(|block| {
+            let mut path = None;
+            for line in block.lines() {
+                if let Some(value) = line.strip_prefix("worktree ") {
+                    path = Some(PathBuf::from(value));
+                } else if line == "bare" {
+                    return None;
+                }
+            }
+            path.map(|path| canonical(&path))
+        })
+        .collect()
+}
+
+/// Whether `root` holds any Foremerge configuration for `client`: its skill
+/// file, or a `foremerge` entry in its project MCP file. Codex's MCP
+/// registration is user-level, so for Codex only the skill is per checkout.
+fn has_client_configuration(client: Client, root: &Path) -> bool {
+    client.skill_path(root).is_file()
+        || client
+            .mcp_path(root)
+            .is_some_and(|path| mcp_json_entry(&path).is_some())
+}
+
+/// The setup step for a worktree that has no configuration for `client` while
+/// the repository has other worktrees. Setup configures only the checkout it
+/// runs in, so a worktree created after setup gets nothing from it, and an
+/// operator who set up another worktree has no reason to expect that.
+fn worktree_setup_step(client: Client, checkout: &Checkout) -> Option<String> {
+    if checkout.other_worktrees.is_empty() || has_client_configuration(client, &checkout.root) {
+        return None;
+    }
+    let name = client.name();
+    let configured: Vec<&PathBuf> = checkout
+        .other_worktrees
+        .iter()
+        .filter(|worktree| has_client_configuration(client, worktree))
+        .collect();
+    let mut step = format!(
+        "Run `foremerge setup {name}` from this worktree ({}). Setup configures only the checkout it runs in, so each worktree needs its own run",
+        checkout.root.display()
+    );
+    match configured.as_slice() {
+        [] => step.push('.'),
+        [only] => step.push_str(&format!(
+            ": {} has {name} configuration from setup run there, and this worktree has none.",
+            only.display()
+        )),
+        [first, rest @ ..] => step.push_str(&format!(
+            ": {} and {} other worktree(s) have {name} configuration from setup run there, and this worktree has none.",
+            first.display(),
+            rest.len()
+        )),
+    }
+    Some(step)
+}
+
+/// The `--cwd` a project MCP entry starts its server with, in either the
+/// separate (`--cwd PATH`) or joined (`--cwd=PATH`) form.
+fn entry_cwd(entry: &Value) -> Option<PathBuf> {
+    let args = entry.get("args")?.as_array()?;
+    args.iter().enumerate().find_map(|(index, arg)| {
+        let arg = arg.as_str()?;
+        if arg == "--cwd" {
+            args.get(index + 1)?.as_str().map(PathBuf::from)
+        } else {
+            arg.strip_prefix("--cwd=").map(PathBuf::from)
+        }
+    })
+}
+
+/// Warnings about the project MCP file at `path` for `client`, beyond whether
+/// its entry is current: a `--cwd` naming another checkout, and a generated
+/// file committed to Git, which is how one checkout's paths reach another.
+fn project_config_warnings(
+    client: Client,
+    path: &Path,
+    entry: &Value,
+    checkout: &Checkout,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let name = client.name();
+    let cwd = entry_cwd(entry);
+    if let Some(cwd) = cwd.as_deref().filter(|cwd| cwd.is_absolute()) {
+        if let Some(warning) = cwd_warning(name, path, cwd, checkout) {
+            warnings.push(warning);
+        }
+    }
+    let command = entry.get("command").and_then(Value::as_str);
+    let pinned: Vec<String> = command
+        .filter(|command| Path::new(command).is_absolute())
+        .map(str::to_string)
+        .into_iter()
+        .chain(
+            cwd.filter(|cwd| cwd.is_absolute())
+                .map(|cwd| format!("--cwd {}", cwd.display())),
+        )
+        .collect();
+    let relative = client.mcp_relative_path();
+    if let Some(relative) =
+        relative.filter(|relative| !pinned.is_empty() && checkout.tracks(relative))
+    {
+        warnings.push(format!(
+            "{} is tracked by Git, and its foremerge entry pins absolute paths from one machine and one checkout ({}). Every clone and worktree that checks it out starts a server bound to that checkout, or one that fails to start where those paths do not exist. Stop tracking it (`git rm --cached {relative}`) and ignore it, then run `foremerge setup {name}` in each checkout.",
+            path.display(),
+            pinned.join(", ")
+        ));
+    }
+    warnings
+}
+
+/// A warning when an entry's `--cwd` names a checkout other than this one.
+///
+/// Another repository is the worst case: its server reads and writes that
+/// repository's ledger, so agents here coordinate with the wrong agents and
+/// nobody here sees their work. Another worktree of this repository shares the
+/// ledger, so it is milder, but the entry belongs to that worktree. A `--cwd`
+/// that does not resolve at all is left to the stale-entry next step.
+fn cwd_warning(name: &str, path: &Path, cwd: &Path, checkout: &Checkout) -> Option<String> {
+    if paths_match(cwd, &checkout.root) || !cwd.is_dir() {
+        return None;
+    }
+    let ours = checkout.common_dir.as_ref()?;
+    let theirs = git_common_dir(cwd)?;
+    if theirs != *ours {
+        return Some(format!(
+            "{} starts the {name} MCP server with --cwd {}, which is a different repository (Git common directory {}). Agents here would read and write that repository's ledger, not this one's, so agents in this repository never see their work. Run `foremerge setup {name} --force` from this checkout to point it here.",
+            path.display(),
+            cwd.display(),
+            theirs.display()
+        ));
+    }
+    let their_root = git_query(cwd, &["rev-parse", "--show-toplevel"])
+        .map(|value| canonical(Path::new(value.trim())))?;
+    if their_root == checkout.root {
+        // A directory inside this checkout: not another worktree.
+        return None;
+    }
+    Some(format!(
+        "{} starts the {name} MCP server with --cwd {}, another worktree of this repository. It shares this repository's ledger, but the entry belongs to that worktree: it stops working when that worktree is moved or removed, and setup here will not replace it without --force. Run `foremerge setup {name} --force` from this worktree to point it here.",
+        path.display(),
+        cwd.display()
+    ))
 }
 
 fn install_client(
@@ -703,6 +1078,7 @@ fn install_client(
         },
         mcp: None,
         mcp_configured: false,
+        mcp_command: None,
         next_step: None,
         warning: None,
         error: None,
@@ -738,6 +1114,7 @@ fn install_client(
         Ok(outcome) => {
             report.mcp = outcome.install;
             report.mcp_configured = outcome.configured;
+            report.mcp_command = outcome.command;
             report.next_step = outcome.next_step;
             report.warning = outcome.warning;
         }
@@ -760,16 +1137,21 @@ fn configure_client_mcp(
             if configure_mcp {
                 configure_codex_mcp(root, foremerge_exe, force)
             } else {
-                let (configured, warning) = match codex_mcp_configured() {
-                    Ok(configured) => (configured, None),
+                let (configured, command, warning) = match codex_mcp_entry() {
+                    Ok(Some(entry)) if entry.registration() == CodexRegistration::Current => {
+                        (true, entry.command, None)
+                    }
+                    Ok(_) => (false, None, None),
                     Err(error) => (
                         false,
+                        None,
                         Some(format!("Could not probe the codex CLI: {error:#}")),
                     ),
                 };
                 Ok(McpOutcome {
                     install: None,
                     configured,
+                    command,
                     next_step: (!configured).then(|| {
                         format!(
                             "Run `codex mcp add foremerge -- {} mcp` to enable Foremerge tools.",
@@ -782,11 +1164,16 @@ fn configure_client_mcp(
         }
         Client::Claude | Client::Cursor => {
             let path = client.mcp_path(root).expect("project MCP path");
+            let command = || {
+                mcp_json_entry(&path)
+                    .and_then(|entry| entry.get("command")?.as_str().map(str::to_string))
+            };
             if configure_mcp {
                 let change = merge_mcp_config(&path, root, foremerge_exe, force)?;
                 Ok(McpOutcome {
                     install: Some(change),
                     configured: true,
+                    command: command(),
                     next_step: None,
                     warning: None,
                 })
@@ -795,6 +1182,7 @@ fn configure_client_mcp(
                 Ok(McpOutcome {
                     install: None,
                     configured,
+                    command: configured.then(command).flatten(),
                     next_step: (!configured)
                         .then(|| format!("Configure Foremerge in {}.", path.display())),
                     warning: None,
@@ -806,6 +1194,7 @@ fn configure_client_mcp(
 
 fn diagnose_client(
     root: &Path,
+    checkout: &Checkout,
     client: Client,
     current_exe: &Path,
     installations: &[Installation],
@@ -823,10 +1212,16 @@ fn diagnose_client(
     // entry pointing elsewhere needs --force and a message naming both
     // repositories. Project JSON entries only need the generic --force step.
     let mut mcp_command: Option<String> = None;
+    let mut mcp_config_warnings = Vec::new();
     let (mcp_configured, mcp_probe_error, mcp_entry_stale) = match mcp_path.as_deref() {
         Some(path) => {
-            mcp_command = mcp_json_entry(path)
-                .and_then(|entry| entry.get("command")?.as_str().map(str::to_string));
+            if let Some(entry) = mcp_json_entry(path) {
+                mcp_command = entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                mcp_config_warnings = project_config_warnings(client, path, &entry, checkout);
+            }
             (
                 mcp_json_configured(path, root),
                 None,
@@ -876,10 +1271,12 @@ fn diagnose_client(
     } else if !blocked.is_empty() {
         Some(force_setup_step(client, &blocked))
     } else if !skill_current || !mcp_configured {
-        Some(format!(
-            "Run `foremerge setup {}` from this repository.",
-            client.name()
-        ))
+        Some(worktree_setup_step(client, checkout).unwrap_or_else(|| {
+            format!(
+                "Run `foremerge setup {}` from this repository.",
+                client.name()
+            )
+        }))
     } else {
         None
     };
@@ -895,6 +1292,7 @@ fn diagnose_client(
         next_step,
         mcp_command,
         warning,
+        mcp_config_warnings,
     }
 }
 
@@ -960,6 +1358,7 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
         return Ok(McpOutcome {
             install: None,
             configured: false,
+            command: None,
             next_step: Some(format!(
                 "Run `codex mcp add foremerge -- {} mcp` after installing Codex CLI.",
                 foremerge_exe.display()
@@ -979,6 +1378,7 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
                         status: "unchanged".to_string(),
                     }),
                     configured: true,
+                    command: entry.command.clone(),
                     next_step: None,
                     warning: None,
                 });
@@ -1050,6 +1450,7 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
             status: "written".to_string(),
         }),
         configured: true,
+        command: Some(foremerge_exe.to_string_lossy().into_owned()),
         next_step: None,
         warning,
     })
@@ -1303,15 +1704,6 @@ fn find_command_object(value: &Value) -> Option<&Map<String, Value>> {
         Value::Array(items) => items.iter().find_map(find_command_object),
         _ => None,
     }
-}
-
-/// Ok(true): a current, enabled registration exists. Ok(false): verifiably
-/// absent, stale, or disabled. Err: the codex CLI could not be probed, which
-/// callers must surface rather than treat as absence.
-fn codex_mcp_configured() -> Result<bool> {
-    Ok(
-        matches!(codex_mcp_entry()?, Some(entry) if entry.registration() == CodexRegistration::Current),
-    )
 }
 
 fn command_available(command: &str) -> bool {
@@ -1645,6 +2037,23 @@ mod tests {
             npm_launcher_script(Path::new("/usr/local/bin/foremerge")),
             None
         );
+    }
+
+    #[test]
+    fn entry_cwd_reads_both_argument_forms_and_nothing_else() {
+        let cwd = |args: Value| entry_cwd(&json!({ "command": "/bin/foremerge", "args": args }));
+        assert_eq!(
+            cwd(json!(["--cwd", "/repo", "mcp"])),
+            Some(PathBuf::from("/repo"))
+        );
+        assert_eq!(
+            cwd(json!(["--cwd=/repo", "mcp"])),
+            Some(PathBuf::from("/repo"))
+        );
+        assert_eq!(cwd(json!(["mcp"])), None);
+        // `--cwd` as the last argument has no value to take.
+        assert_eq!(cwd(json!(["mcp", "--cwd"])), None);
+        assert_eq!(entry_cwd(&json!({ "command": "/bin/foremerge" })), None);
     }
 
     #[test]
