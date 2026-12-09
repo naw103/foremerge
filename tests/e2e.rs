@@ -8761,16 +8761,32 @@ fn unverified_work_is_recorded_as_unverified_rather_than_faked() {
 /// `depends_on`. The MCP tool descriptions once said the reverse, and an agent
 /// following them would either skip a dependency it needed enforced or name a
 /// package in `dependencies` and make its own work impossible to accept. This
-/// pins the real contract so the descriptions can be held to it.
+/// pins the real contract so the descriptions can be held to it. Since I-070 an
+/// intent's `depends_on` must name intents that exist, which publication
+/// checks, but acceptance still does not enforce it.
 #[test]
 fn acceptance_enforces_changeset_dependencies_and_not_intent_depends_on() {
     // One published ChangeSet under an advisory policy, with the intent's
-    // depends_on and the ChangeSet's dependencies set independently.
-    let publish = |depends_on: Option<&str>, dependency: Option<&str>| {
+    // depends_on and the ChangeSet's dependencies set independently. With
+    // `depends_on_other_work`, the intent depends on another agent's intent
+    // that is published and never accepted.
+    let publish = |depends_on_other_work: bool, dependency: Option<&str>| {
         let repo = create_repo();
         let root = repo.root.clone();
         cli_success(&root, None, ["init"]);
         cli_success(&root, None, ["checks", "policy", "advisory"]);
+        let unfinished = if depends_on_other_work {
+            let owner = register_test_agent(&root, "unfinished-owner");
+            Some(publish_test_intent(
+                &root,
+                &owner,
+                "unfinished",
+                "Plan the thing's successor",
+                "component:Successor=add",
+            ))
+        } else {
+            None
+        };
         let agent = cli_success(
             &root,
             None,
@@ -8798,7 +8814,7 @@ fn acceptance_enforces_changeset_dependencies_and_not_intent_depends_on() {
             "--scope",
             "component:Thing=extend",
         ];
-        if let Some(target) = depends_on {
+        if let Some(target) = unfinished.as_deref() {
             intent_args.extend(["--depends-on", target]);
         }
         let intent = cli_success(&root, None, intent_args)["data"]["intent"]["id"]
@@ -8843,15 +8859,44 @@ fn acceptance_enforces_changeset_dependencies_and_not_intent_depends_on() {
         (repo, changeset)
     };
 
-    // An intent's depends_on is recorded but never checked: even an intent id
-    // that does not exist does not hold acceptance back.
-    let (repo, changeset) = publish(Some("int_does_not_exist"), None);
+    // An intent's depends_on is checked at publication: an id that names no
+    // intent is refused, with every unknown id named.
+    let repo = create_repo();
+    cli_success(&repo.root, None, ["init"]);
+    let agent = register_test_agent(&repo.root, "worker");
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            &agent,
+            "--task",
+            "t",
+            "--summary",
+            "Extend the thing",
+            "--scope",
+            "component:Thing=extend",
+            "--depends-on",
+            "int_does_not_exist",
+            "--depends-on",
+            "serde",
+        ],
+    );
+    assert_eq!(refused["error"]["code"], "INVALID_INPUT", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("int_does_not_exist, serde"), "{refused}");
+
+    // It is still not enforced at acceptance: depending on another agent's
+    // intent that was never accepted does not hold this work back.
+    let (repo, changeset) = publish(true, None);
     let accepted = cli_success(&repo.root, None, ["changeset", "accept", &changeset]);
     assert_eq!(accepted["data"]["status"], "ACCEPTED", "{accepted}");
 
-    // A ChangeSet's dependencies are intent ids, checked at acceptance. The
-    // same missing intent there blocks it.
-    let (repo, changeset) = publish(None, Some("int_does_not_exist"));
+    // A ChangeSet's dependencies are intent ids, checked at acceptance. A
+    // missing intent there blocks it.
+    let (repo, changeset) = publish(false, Some("int_does_not_exist"));
     let refused = cli_failure(&repo.root, None, ["changeset", "accept", &changeset]);
     assert_eq!(
         refused["error"]["code"], "UNSATISFIED_DEPENDENCY",
@@ -8860,7 +8905,7 @@ fn acceptance_enforces_changeset_dependencies_and_not_intent_depends_on() {
 
     // And a package name is not an intent id, so listing one makes the
     // ChangeSet impossible to accept.
-    let (repo, changeset) = publish(None, Some("serde"));
+    let (repo, changeset) = publish(false, Some("serde"));
     let refused = cli_failure(&repo.root, None, ["changeset", "accept", &changeset]);
     assert_eq!(
         refused["error"]["code"], "UNSATISFIED_DEPENDENCY",
@@ -8870,6 +8915,268 @@ fn acceptance_enforces_changeset_dependencies_and_not_intent_depends_on() {
         refused["error"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("intent serde does not exist")),
+        "{refused}"
+    );
+}
+
+/// The Sep 17 scratch run, end to end: one agent publishing its plan twice got
+/// a second intent flagged against its own first as `duplicate_work` MEDIUM and
+/// `divergent_rewrite` HIGH, and the HIGH one refused its acceptance with
+/// BLOCKING_CONFLICT. A retry now returns the first intent, and a revision on
+/// the same task is a warning, never a conflict with itself (I-068).
+#[test]
+fn one_agent_publishing_its_plan_again_is_never_blocked_by_itself() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    let root_text = root.to_string_lossy().into_owned();
+    cli_success(&root, None, ["init"]);
+    cli_success(&root, None, ["checks", "policy", "advisory"]);
+    let agent = data_string(
+        &cli_success(
+            &root,
+            None,
+            [
+                "agent",
+                "register",
+                "--name",
+                "worker",
+                "--worktree",
+                &root_text,
+            ],
+        ),
+        "id",
+    )
+    .to_string();
+    let publish = |summary: &str| {
+        cli_success(
+            &root,
+            None,
+            [
+                "intent",
+                "publish",
+                "--agent",
+                &agent,
+                "--task",
+                "payments",
+                "--summary",
+                summary,
+                "--scope",
+                "symbol:PaymentService=replace",
+                "--scope",
+                "file:payments.txt=modify",
+            ],
+        )["data"]
+            .clone()
+    };
+    let first = publish("Replace PaymentService with the Stripe client");
+    let first_id = first["intent"]["id"].as_str().unwrap().to_string();
+
+    let again = publish("Replace PaymentService with the Stripe client");
+    assert_eq!(again["intent"]["id"], first_id.as_str(), "{again}");
+    assert!(
+        again["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.starts_with("this agent already published this intent")),
+        "{again}"
+    );
+
+    let revised = publish("Swap PaymentService for a Stripe-backed client");
+    let revised_id = revised["intent"]["id"].as_str().unwrap().to_string();
+    assert_ne!(revised_id, first_id);
+    assert_eq!(revised["conflicts"], json!([]), "{revised}");
+    assert!(
+        revised["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains(&first_id) && warning.contains("discard_work")),
+        "{revised}"
+    );
+    let open = cli_success(&root, None, ["conflicts", "list", "--status", "OPEN"]);
+    assert_eq!(open["data"], json!([]), "{open}");
+
+    // The revision carries on to acceptance, the first still open beside it.
+    for scope in ["symbol:PaymentService", "file:payments.txt"] {
+        claim_test_scope(&root, &agent, &revised_id, scope);
+    }
+    start_test_work(&root, &agent, &revised_id);
+    fs::write(root.join("payments.txt"), "stripe\n").expect("write file");
+    git(&root, ["add", "-A"]);
+    git(
+        &root,
+        ["commit", "--quiet", "-m", "swap the payment service"],
+    );
+    let changeset = data_string(
+        &cli_success(
+            &root,
+            None,
+            [
+                "changeset",
+                "publish",
+                "--agent",
+                &agent,
+                "--intent",
+                &revised_id,
+                "--summary",
+                "Swap PaymentService",
+                "--worktree",
+                &root_text,
+            ],
+        ),
+        "id",
+    )
+    .to_string();
+    let accepted = cli_success(&root, None, ["changeset", "accept", &changeset]);
+    assert_eq!(accepted["data"]["status"], "ACCEPTED", "{accepted}");
+}
+
+/// An intent records the commit its plan was made against, and get_intent
+/// says how far the owner's worktree has moved past it, counting the commits
+/// that touch the intent's declared files (I-068).
+#[tokio::test]
+async fn get_intent_reports_how_far_the_owner_moved_past_the_intent_base() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let service = Foremerge::new(Store::open(database).unwrap());
+    let agent = mcp_tool_call(
+        &service,
+        1,
+        "register_agent",
+        json!({ "name": "drift", "worktree": repo.root.to_string_lossy() }),
+    )
+    .await;
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+    let base = git(&repo.root, ["rev-parse", "HEAD"]);
+    let published = mcp_tool_call(
+        &service,
+        2,
+        "publish_intent",
+        json!({
+            "agent_id": agent_id,
+            "task": "payments",
+            "summary": "Rework the payments module",
+            "scopes": [
+                { "kind": "file", "key": "src/payments.rs", "operation": "modify" },
+                { "kind": "symbol", "key": "PaymentService", "operation": "modify" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        published["intent"]["metadata"]["base_commit"],
+        base.as_str()
+    );
+    let intent_id = published["intent"]["id"].as_str().unwrap().to_string();
+    let base_of = |shown: &Value| shown["base"].clone();
+
+    let shown = mcp_tool_call(&service, 3, "get_intent", json!({ "id": intent_id })).await;
+    assert_eq!(
+        base_of(&shown),
+        json!({
+            "base_commit": base,
+            "head": base,
+            "moved": false,
+            "commits_since_base": 0,
+            "commits_touching_scopes": 0
+        })
+    );
+
+    // A commit outside the declared files moves HEAD and touches nothing.
+    fs::write(repo.root.join("README.md"), "# fixture, revised\n").unwrap();
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-am", "revise the readme"],
+    );
+    let shown = mcp_tool_call(&service, 4, "get_intent", json!({ "id": intent_id })).await;
+    assert_eq!(base_of(&shown)["moved"], true, "{shown}");
+    assert_eq!(base_of(&shown)["commits_since_base"], 1, "{shown}");
+    assert_eq!(base_of(&shown)["commits_touching_scopes"], 0, "{shown}");
+
+    // A commit inside them is counted.
+    fs::create_dir_all(repo.root.join("src")).unwrap();
+    fs::write(repo.root.join("src/payments.rs"), "pub struct Payments;\n").unwrap();
+    git(&repo.root, ["add", "src/payments.rs"]);
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-m", "land payments elsewhere"],
+    );
+    let head = git(&repo.root, ["rev-parse", "HEAD"]);
+    let shown = mcp_tool_call(&service, 5, "get_intent", json!({ "id": intent_id })).await;
+    assert_eq!(
+        base_of(&shown),
+        json!({
+            "base_commit": base,
+            "head": head,
+            "moved": true,
+            "commits_since_base": 2,
+            "commits_touching_scopes": 1
+        })
+    );
+
+    // With no file scope there is nothing to count against, and the CLI and
+    // the JSON API read the same detail.
+    let symbols_only = mcp_tool_call(
+        &service,
+        6,
+        "publish_intent",
+        json!({
+            "agent_id": agent_id,
+            "task": "billing",
+            "summary": "Extend the billing service",
+            "scopes": [{ "kind": "symbol", "key": "BillingService", "operation": "extend" }]
+        }),
+    )
+    .await;
+    let symbols_only_id = symbols_only["intent"]["id"].as_str().unwrap().to_string();
+    fs::write(repo.root.join("README.md"), "# fixture, again\n").unwrap();
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-am", "revise the readme again"],
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", &symbols_only_id]);
+    assert_eq!(shown["data"]["base"]["commits_since_base"], 1, "{shown}");
+    assert!(
+        shown["data"]["base"]
+            .get("commits_touching_scopes")
+            .is_none(),
+        "{shown}"
+    );
+
+    // Finished work has no base left to go stale.
+    mcp_tool_call(
+        &service,
+        7,
+        "discard_work",
+        json!({ "agent_id": agent_id, "intent_id": intent_id, "reason": "done elsewhere" }),
+    )
+    .await;
+    let shown = mcp_tool_call(&service, 8, "get_intent", json!({ "id": intent_id })).await;
+    assert!(shown.get("base").is_none(), "{shown}");
+
+    // And an unknown dependency is refused through MCP as INVALID_INPUT.
+    let refused = mcp::handle_message(
+        &service,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "publish_intent",
+                "arguments": {
+                    "agent_id": agent_id,
+                    "task": "refunds",
+                    "summary": "Add refunds",
+                    "depends_on": ["int_missing"]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let error = refused["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        error.starts_with("INVALID_INPUT:") && error.contains("int_missing"),
         "{refused}"
     );
 }

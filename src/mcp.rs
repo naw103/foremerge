@@ -1454,7 +1454,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "get_intent",
             "Get an intent",
-            "Read one intent by id, with its owning agent and the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity). Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
+            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
             json!({ "id": { "type": "string", "minLength": 1, "description": "The intent id (int_...)." } }),
             &["id"],
             true,
@@ -1546,15 +1546,15 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "publish_intent",
             "Publish intent",
-            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to, after register_agent; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. Entries with asserted: true are collisions with both declared operations stated; the rest are candidates, with why_surfaced saying why. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Use check_conflicts instead for a what-if check that stores nothing.",
+            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to, after register_agent; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. Entries with asserted: true are collisions with both declared operations stated; the rest are candidates, with why_surfaced saying why. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task while that intent is active returns it with a warning instead of storing a second. Your own overlapping intents on one task raise no conflict, only a warning to discard one. Use check_conflicts instead for a what-if check that stores nothing.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...) from register_agent." },
                 "task": { "type": "string", "minLength": 1, "description": "Short name of the task this belongs to, for example payments-provider. Intents with the same task text share one task record." },
                 "summary": { "type": "string", "minLength": 1, "description": "What you are going to change, in one sentence." },
                 "rationale": { "type": "string", "description": "Optional reason for the change." },
                 "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Every scope this work will touch, each with the operation performed on it. Conflict detection relies on these, so declare them all." },
-                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on, recorded for the coordination graph and reported as dependents by query_work. Not checked or enforced: to make acceptance require them, also list them in publish_changeset's dependencies." },
-                "metadata": { "type": "object", "default": {}, "description": "Optional JSON object of extra context stored with the intent." }
+                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. Recorded for the coordination graph and reported as dependents by query_work, but not enforced: to make acceptance require them, also list them in publish_changeset's dependencies." },
+                "metadata": { "type": "object", "default": {}, "description": "Optional JSON object of extra context stored with the intent. Foremerge adds base_commit, your worktree HEAD, unless you set it." }
             }),
             &["agent_id", "task", "summary"],
             false,
@@ -1826,7 +1826,8 @@ mod tests {
     /// written backwards, and prose presence alone cannot catch that. These
     /// say what `acceptance_enforces_changeset_dependencies_and_not_intent_depends_on`
     /// proves: acceptance enforces a ChangeSet's `dependencies`, and an
-    /// intent's `depends_on` is not checked.
+    /// intent's `depends_on` is checked for existence at publish but not
+    /// enforced at acceptance.
     #[test]
     fn dependency_descriptions_match_what_acceptance_enforces() {
         let catalog = tool_catalog();
@@ -1844,7 +1845,9 @@ mod tests {
         assert!(enforced.contains("UNSATISFIED_DEPENDENCY"), "{enforced}");
         assert!(enforced.contains("not package"), "{enforced}");
         let recorded = property("publish_intent", "depends_on");
-        assert!(recorded.contains("Not checked or enforced"), "{recorded}");
+        assert!(recorded.contains("not enforced"), "{recorded}");
+        assert!(recorded.contains("must exist"), "{recorded}");
+        assert!(recorded.contains("INVALID_INPUT"), "{recorded}");
         let accept = catalog
             .iter()
             .find(|entry| entry["name"] == "accept_changeset")

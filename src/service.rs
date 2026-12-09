@@ -331,20 +331,30 @@ impl Foremerge {
             bail!("INVALID_INPUT: intent metadata must be a JSON object");
         }
         request.scopes = normalize_scopes(request.scopes)?;
+        request.depends_on = normalize_dependencies(request.depends_on);
+        // Read before the store lock is taken, because it runs Git.
+        let base_commit = self.publishing_head(&request.agent_id);
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let agent = agent_by_id(&tx, &request.agent_id)?;
         touch_agent(&tx, &agent.id)?;
+        let mut warnings = dependency_warnings(&tx, &request.depends_on)?;
         let now = Utc::now().to_rfc3339();
         let task_key = digest(&request.task);
-        let task_id: String = match tx
+        let existing_task_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM tasks WHERE task_key = ?1",
                 [&task_key],
                 |row| row.get(0),
             )
-            .optional()?
-        {
+            .optional()?;
+        // A retry of a publish whose response was lost must not leave the
+        // agent with two intents for one plan, flagged against each other.
+        let repeat = match existing_task_id.as_deref() {
+            Some(task_id) => repeated_intent(&tx, &agent.id, task_id, &request)?,
+            None => None,
+        };
+        let task_id = match existing_task_id {
             Some(value) => value,
             None => {
                 let value = id("tsk");
@@ -356,98 +366,21 @@ impl Foremerge {
                 value
             }
         };
-        let intent = Intent {
-            id: id("int"),
-            agent_id: agent.id.clone(),
-            task_id: task_id.clone(),
-            task: request.task.trim().to_string(),
-            summary: request.summary.trim().to_string(),
-            rationale: request.rationale,
-            scopes: request.scopes,
-            depends_on: request.depends_on,
-            metadata: request.metadata,
-            status: "INTENT".to_string(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            open_conflicts: None,
+        let intent = match repeat.clone() {
+            Some(existing) => {
+                warnings.insert(
+                    0,
+                    format!(
+                        "this agent already published this intent on task '{task}' as {id} ({status}), with the same summary, scopes and depends_on, and it is still active, so {id} was returned and nothing new was stored; rationale and metadata sent with this call were not applied. To publish separate work, change the summary or the scopes",
+                        task = existing.task,
+                        id = existing.id,
+                        status = existing.status,
+                    ),
+                );
+                existing
+            }
+            None => insert_intent(&tx, &agent, &task_id, request, base_commit, &now)?,
         };
-        tx.execute(
-            "INSERT INTO intents(id, agent_id, task_id, summary, rationale, scopes_json,
-             depends_on_json, metadata_json, status, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                intent.id,
-                intent.agent_id,
-                intent.task_id,
-                intent.summary,
-                intent.rationale,
-                to_json(&intent.scopes)?,
-                to_json(&intent.depends_on)?,
-                to_json(&intent.metadata)?,
-                intent.status,
-                intent.created_at,
-                intent.updated_at,
-            ],
-        )?;
-        for claim in &intent.scopes {
-            tx.execute(
-                "INSERT INTO intent_scopes(intent_id, scope_kind, scope_key, canonical_scope,
-                                           precise_scope, operation, operation_inferred)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    intent.id,
-                    claim.scope.kind,
-                    claim.scope.key,
-                    claim.scope.canonical(),
-                    claim.scope.precise(),
-                    claim.operation.as_str(),
-                    claim.inferred,
-                ],
-            )?;
-        }
-
-        let agent_node = Store::upsert_node(&tx, "Agent", &agent.id, &agent.name, &json!({}))?;
-        let task_node = Store::upsert_node(
-            &tx,
-            "Task",
-            &task_id,
-            &intent.task,
-            &json!({ "task": intent.task }),
-        )?;
-        let intent_node = Store::upsert_node(
-            &tx,
-            "Intent",
-            &intent.id,
-            &intent.summary,
-            &serde_json::to_value(&intent)?,
-        )?;
-        Store::link_nodes(&tx, &agent_node, &task_node, "WORKS_ON", &json!({}))?;
-        Store::link_nodes(&tx, &task_node, &intent_node, "HAS_INTENT", &json!({}))?;
-        for dependency in &intent.depends_on {
-            let dependency_node = Store::upsert_node(
-                &tx,
-                "Dependency",
-                dependency,
-                dependency,
-                &json!({ "target": dependency }),
-            )?;
-            Store::link_nodes(
-                &tx,
-                &intent_node,
-                &dependency_node,
-                "DEPENDS_ON",
-                &json!({}),
-            )?;
-        }
-
-        Store::append_event(
-            &tx,
-            "intent.published",
-            "Intent",
-            &intent.id,
-            Some(&agent.id),
-            &serde_json::to_value(&intent)?,
-        )?;
 
         let source = IntentCandidate {
             id: intent.id.clone(),
@@ -465,10 +398,20 @@ impl Foremerge {
         // example one file named directly and through its directory. The row
         // is one finding, so the response lists it once.
         let mut listed = HashSet::new();
+        // This agent's other intents on this task that overlap this one.
+        let mut same_task = Vec::new();
         for candidate in candidates {
             let detected = conflict::detect_pair(&source, &candidate);
             let overlap = conflict::overlap_views(&source.scopes, &candidate.scopes);
             if detected.is_empty() && overlap.is_empty() {
+                continue;
+            }
+            // Two overlapping intents of one agent on one task are one plan
+            // published twice, not two agents colliding. Comparing them as a
+            // pair raised a HIGH finding of the agent against itself, which
+            // blocked its own acceptance; what it needs is to be told.
+            if same_agent_and_task(&tx, &candidate.id, &agent.id, &task_id)? {
+                same_task.push(intent_by_id(&tx, &candidate.id)?);
                 continue;
             }
             let stopped_since = owner_stopped_since(&tx, &candidate.id)?;
@@ -486,16 +429,28 @@ impl Foremerge {
                 if owner_stopped && !records_against_stopped_work(&detected) {
                     continue;
                 }
+                recorded = true;
+                // A repeat stores nothing: its findings were recorded when it
+                // was first published, and the stored ones are returned below.
+                if repeat.is_some() {
+                    continue;
+                }
                 detected.source_intent_id = Some(intent.id.clone());
                 let stored = persist_conflict(&tx, &detected, Some(&agent.id))?;
                 if listed.insert(stored.id.clone()) {
                     conflicts.push(stored);
                 }
-                recorded = true;
             }
             if owner_stopped && !recorded {
                 set_aside.insert(candidate.id.clone());
             }
+        }
+        if repeat.is_some() {
+            conflicts = open_conflicts_for_intent(&tx, &intent.id)?
+                .ids
+                .iter()
+                .map(|conflict_id| conflict_by_id(&tx, conflict_id))
+                .collect::<Result<Vec<_>>>()?;
         }
         // Live work first, then strongest first, so an agent reading top-down
         // sees asserted collisions before candidates it merely ought to look
@@ -508,9 +463,11 @@ impl Foremerge {
                 .then_with(|| b.overlap.len().cmp(&a.overlap.len()))
                 .then_with(|| a.intent_id.cmp(&b.intent_id))
         });
+        for earlier in &same_task {
+            warnings.push(same_task_warning(earlier));
+        }
         // A scope-less intent is allowed, because it may be a planning
         // placeholder, but it is invisible to every scope comparison, so say so.
-        let mut warnings = Vec::new();
         if intent.scopes.is_empty() {
             warnings.push(NO_SCOPES_WARNING.to_string());
         }
@@ -535,6 +492,11 @@ impl Foremerge {
         let stopped = set_aside.len();
         let assessment_required = related_work.len() > stopped;
         let mut steps = Vec::new();
+        if !same_task.is_empty() {
+            steps.push(
+                "You already have an overlapping intent on this task (see warnings): discard the one you will not carry on with, using discard_work, before you write code.",
+            );
+        }
         if assessment_required {
             steps.push(
                 "Assess each entry in related_work against your own plan and call record_assessment for each before you write code. Foremerge states what overlaps; deciding what it means is yours.",
@@ -562,6 +524,18 @@ impl Foremerge {
             next,
             warnings,
         })
+    }
+
+    /// The publishing agent's worktree `HEAD`, recorded as a new intent's base
+    /// commit. Read before the store lock is taken, because it runs Git.
+    /// `None` when the agent is unknown, has no worktree, or its worktree has
+    /// no commit yet; publication then records no base and says nothing.
+    fn publishing_head(&self, agent_id: &str) -> Option<String> {
+        let worktree = {
+            let conn = self.store.lock().ok()?;
+            agent_by_id(&conn, agent_id).ok()?.worktree?
+        };
+        git::verify_ref(&worktree, "HEAD").ok()
     }
 
     /// Transfer a stranded intent to another agent.
@@ -1327,8 +1301,12 @@ impl Foremerge {
         }
         // From here on the comparison runs in memory: an ad-hoc summary, or a
         // persisted intent with replacement scopes. Neither is recorded.
+        // A persisted intent's owner and task, for the rule publish_intent
+        // applies to an agent's own overlapping intents on one task.
+        let mut owner_and_task = None;
         let source = if let Some(intent_id) = request.intent_id.as_deref() {
             let intent = intent_by_id(conn, intent_id)?;
+            owner_and_task = Some((intent.agent_id.clone(), intent.task_id.clone()));
             IntentCandidate {
                 id: intent.id,
                 summary: intent.summary,
@@ -1357,8 +1335,13 @@ impl Foremerge {
             if detected.is_empty() {
                 continue;
             }
-            // The same rule publish_intent applies, so a what-if check
+            // The same rules publish_intent applies, so a what-if check
             // predicts what publishing would record.
+            if let Some((agent_id, task_id)) = owner_and_task.as_ref() {
+                if same_agent_and_task(conn, &candidate.id, agent_id, task_id)? {
+                    continue;
+                }
+            }
             let owner_stopped = owner_stopped_since(conn, &candidate.id)?.is_some();
             let before = conflicts.len();
             let found = detected.len();
@@ -3132,11 +3115,17 @@ impl Foremerge {
     }
 
     /// Full read view of one intent: the intent itself, the owning agent, the
-    /// ids of open or coordinating conflicts touching it, and whether it is
-    /// waiting on a human or stopped.
+    /// ids of open or coordinating conflicts touching it, whether it is
+    /// waiting on a human or stopped, and how far the owner's worktree has
+    /// moved past the intent's base commit.
     pub fn show_intent(&self, intent_id: &str) -> Result<IntentDetail> {
-        let conn = self.store.lock()?;
-        intent_detail(&conn, intent_id)
+        let mut detail = {
+            let conn = self.store.lock()?;
+            intent_detail(&conn, intent_id)?
+        };
+        // Git runs after the store lock is released.
+        detail.base = base_drift(&detail.intent, &detail.agent);
+        Ok(detail)
     }
 
     /// Every registered agent, oldest first.
@@ -4378,6 +4367,293 @@ fn operation_in_key_warnings<'a>(scopes: impl IntoIterator<Item = &'a Scope>) ->
         .collect()
 }
 
+/// Store a new intent with its scopes, graph nodes and publication event.
+///
+/// The publishing agent's `HEAD` goes into `metadata.base_commit` unless
+/// the caller already put a value there, so a client that knows its true
+/// base, such as a branch's fork point, can state it instead.
+fn insert_intent(
+    tx: &Transaction<'_>,
+    agent: &Agent,
+    task_id: &str,
+    request: PublishIntentRequest,
+    base_commit: Option<String>,
+    now: &str,
+) -> Result<Intent> {
+    let mut metadata = request.metadata;
+    if let (Some(fields), Some(commit)) = (metadata.as_object_mut(), base_commit) {
+        fields
+            .entry(BASE_COMMIT_METADATA_KEY)
+            .or_insert(Value::String(commit));
+    }
+    let intent = Intent {
+        id: id("int"),
+        agent_id: agent.id.clone(),
+        task_id: task_id.to_string(),
+        task: request.task.trim().to_string(),
+        summary: request.summary.trim().to_string(),
+        rationale: request.rationale,
+        scopes: request.scopes,
+        depends_on: request.depends_on,
+        metadata,
+        status: "INTENT".to_string(),
+        created_at: now.to_string(),
+        updated_at: now.to_string(),
+        open_conflicts: None,
+    };
+    tx.execute(
+        "INSERT INTO intents(id, agent_id, task_id, summary, rationale, scopes_json,
+         depends_on_json, metadata_json, status, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            intent.id,
+            intent.agent_id,
+            intent.task_id,
+            intent.summary,
+            intent.rationale,
+            to_json(&intent.scopes)?,
+            to_json(&intent.depends_on)?,
+            to_json(&intent.metadata)?,
+            intent.status,
+            intent.created_at,
+            intent.updated_at,
+        ],
+    )?;
+    for claim in &intent.scopes {
+        tx.execute(
+            "INSERT INTO intent_scopes(intent_id, scope_kind, scope_key, canonical_scope,
+                                       precise_scope, operation, operation_inferred)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                intent.id,
+                claim.scope.kind,
+                claim.scope.key,
+                claim.scope.canonical(),
+                claim.scope.precise(),
+                claim.operation.as_str(),
+                claim.inferred,
+            ],
+        )?;
+    }
+
+    let agent_node = Store::upsert_node(tx, "Agent", &agent.id, &agent.name, &json!({}))?;
+    let task_node = Store::upsert_node(
+        tx,
+        "Task",
+        task_id,
+        &intent.task,
+        &json!({ "task": intent.task }),
+    )?;
+    let intent_node = Store::upsert_node(
+        tx,
+        "Intent",
+        &intent.id,
+        &intent.summary,
+        &serde_json::to_value(&intent)?,
+    )?;
+    Store::link_nodes(tx, &agent_node, &task_node, "WORKS_ON", &json!({}))?;
+    Store::link_nodes(tx, &task_node, &intent_node, "HAS_INTENT", &json!({}))?;
+    for dependency in &intent.depends_on {
+        let dependency_node = Store::upsert_node(
+            tx,
+            "Dependency",
+            dependency,
+            dependency,
+            &json!({ "target": dependency }),
+        )?;
+        Store::link_nodes(tx, &intent_node, &dependency_node, "DEPENDS_ON", &json!({}))?;
+    }
+
+    Store::append_event(
+        tx,
+        "intent.published",
+        "Intent",
+        &intent.id,
+        Some(&agent.id),
+        &serde_json::to_value(&intent)?,
+    )?;
+    Ok(intent)
+}
+
+/// Where an intent records the commit it was planned against.
+const BASE_COMMIT_METADATA_KEY: &str = "base_commit";
+
+/// Each `depends_on` entry trimmed, keeping the first of any repeats.
+fn normalize_dependencies(depends_on: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    depends_on
+        .into_iter()
+        .map(|dependency| dependency.trim().to_string())
+        .filter(|dependency| seen.insert(dependency.clone()))
+        .collect()
+}
+
+/// Refuse a `depends_on` naming an intent that does not exist, naming every
+/// unknown id at once, and return a warning for each one that is DISCARDED.
+///
+/// A missing id used to be stored without a word, so an intent could depend
+/// on work nobody had published, a typo or a package name, and the graph and
+/// `query_work` reported a dependency that could never be met. A DISCARDED one
+/// did exist and may still explain the plan, so it is kept, but the work it
+/// stood for will not land.
+fn dependency_warnings(conn: &Connection, depends_on: &[String]) -> Result<Vec<String>> {
+    let mut unknown = Vec::new();
+    let mut warnings = Vec::new();
+    for dependency in depends_on {
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM intents WHERE id = ?1",
+                [dependency],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None if dependency.is_empty() => unknown.push("\"\"".to_string()),
+            None => unknown.push(dependency.clone()),
+            Some("DISCARDED") => warnings.push(format!(
+                "depends_on names {dependency}, which is DISCARDED: the work it stood for will not land, so nothing waiting on it will arrive; drop it from depends_on unless you are taking that work on yourself"
+            )),
+            Some(_) => {}
+        }
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "INVALID_INPUT: depends_on must name intents that exist, and no intent has the id {}; it takes intent ids (int_...) from publish_intent or query_work, not package or task names",
+            unknown.join(", ")
+        );
+    }
+    Ok(warnings)
+}
+
+/// The agent's active intent on this task that this publish repeats, if any.
+///
+/// A repeat has the same summary, the same scopes with the same operations
+/// and the same `depends_on`, which is what a retry sends. Rationale and
+/// metadata are not compared: a retry may word its reasons differently, and
+/// metadata carries this server's own `base_commit`. A `depends_on` naming the
+/// repeated intent itself is refused, because that intent cannot depend on
+/// itself. Any other difference makes it new work.
+fn repeated_intent(
+    conn: &Connection,
+    agent_id: &str,
+    task_id: &str,
+    request: &PublishIntentRequest,
+) -> Result<Option<Intent>> {
+    let scope_set = |scopes: &[ScopeClaim]| {
+        scopes
+            .iter()
+            .map(|claim| (claim.scope.precise(), claim.operation.as_str()))
+            .collect::<BTreeSet<_>>()
+    };
+    let summary = request.summary.trim();
+    let scopes = scope_set(&request.scopes);
+    let depends_on = request.depends_on.iter().collect::<BTreeSet<_>>();
+    let mut statement = conn.prepare(
+        "SELECT id FROM intents WHERE agent_id = ?1 AND task_id = ?2 AND summary = ?3
+         AND status NOT IN ('ACCEPTED', 'COMMITTED', 'DISCARDED')
+         ORDER BY created_at, id",
+    )?;
+    let ids = statement
+        .query_map(params![agent_id, task_id, summary], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for id in ids {
+        let existing = intent_by_id(conn, &id)?;
+        if scope_set(&existing.scopes) != scopes {
+            continue;
+        }
+        if depends_on.contains(&existing.id) {
+            bail!(
+                "INVALID_INPUT: depends_on names {id}, which is this same intent: this agent already published it on this task with the same summary and scopes, and an intent cannot depend on itself. Publish again without it to get {id} back, or change the summary or the scopes if this is separate work"
+            );
+        }
+        if existing.depends_on.iter().collect::<BTreeSet<_>>() == depends_on {
+            return Ok(Some(existing));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an intent belongs to this agent and this task.
+fn same_agent_and_task(
+    conn: &Connection,
+    intent_id: &str,
+    agent_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    let (owner, task): (String, String) = conn.query_row(
+        "SELECT agent_id, task_id FROM intents WHERE id = ?1",
+        [intent_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(owner == agent_id && task == task_id)
+}
+
+/// What an agent is told in place of a finding against its own other intent
+/// on the same task.
+fn same_task_warning(earlier: &Intent) -> String {
+    format!(
+        "this agent already published {id} on task '{task}' ({status}): \"{summary}\", and this intent overlaps it. Two overlapping intents of one agent on one task are one plan published twice, so no conflict was recorded between them. If this intent replaces {id}, discard {id} with discard_work; if not, discard this one",
+        id = earlier.id,
+        task = earlier.task,
+        status = earlier.status,
+        summary = earlier.summary,
+    )
+}
+
+/// How far the owning agent's worktree has moved past an intent's base
+/// commit, for `get_intent`.
+///
+/// Advisory, so every failure is silence: no base recorded, a base that is
+/// not a commit id, an owner without a worktree, or a commit Git cannot read.
+/// Finished work is skipped, because a plan that already landed or was
+/// dropped has no base left to go stale.
+fn base_drift(intent: &Intent, agent: &Agent) -> Option<BaseDrift> {
+    if TERMINAL_INTENT_STATES.contains(&intent.status.as_str()) {
+        return None;
+    }
+    let recorded = intent
+        .metadata
+        .get(BASE_COMMIT_METADATA_KEY)?
+        .as_str()?
+        .trim();
+    // Only an object id, so a value a client put there can never reach Git as
+    // an option or a revision expression.
+    if !(4..=64).contains(&recorded.len()) || !recorded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let worktree = PathBuf::from(agent.worktree.as_deref()?);
+    let base_commit = git::verify_ref(&worktree, recorded).ok()?;
+    let head = git::verify_ref(&worktree, "HEAD").ok()?;
+    let paths = intent
+        .scopes
+        .iter()
+        .filter(|claim| claim.scope.kind == "file")
+        .map(|claim| claim.scope.key.as_str())
+        .collect::<Vec<_>>();
+    let moved = head != base_commit;
+    let (commits_since_base, commits_touching_scopes) = if moved {
+        let since = git::count_commits_since(&worktree, &base_commit, &head, &[]).ok()?;
+        let touching = if paths.is_empty() {
+            None
+        } else {
+            Some(git::count_commits_since(&worktree, &base_commit, &head, &paths).ok()?)
+        };
+        (since, touching)
+    } else {
+        (0, (!paths.is_empty()).then_some(0))
+    };
+    Some(BaseDrift {
+        base_commit,
+        head,
+        moved,
+        commits_since_base,
+        commits_touching_scopes,
+    })
+}
+
 /// Build the caller-facing view of one related intent.
 ///
 /// Everything here is either stored fact or a comparison of two declared
@@ -4809,6 +5085,11 @@ fn record_missed_findings(tx: &Transaction<'_>, intent_id: &str, agent_id: &str)
         scopes: intent.scopes.clone(),
     };
     for candidate in active_candidates(tx, Some(intent_id))? {
+        // publish_intent records nothing between one agent's own intents on
+        // one task, so there is no gap here to fill either.
+        if same_agent_and_task(tx, &candidate.id, &intent.agent_id, &intent.task_id)? {
+            continue;
+        }
         let candidate_created_at: String = tx.query_row(
             "SELECT created_at FROM intents WHERE id = ?1",
             [&candidate.id],
@@ -4944,6 +5225,9 @@ fn intent_detail(conn: &Connection, intent_id: &str) -> Result<IntentDetail> {
         intent,
         agent,
         open_conflicts,
+        // Needs Git, so callers holding the store lock leave it out;
+        // `show_intent` fills it in after releasing the lock.
+        base: None,
     })
 }
 
@@ -7717,5 +8001,369 @@ mod tests {
             stopped(&service).is_none(),
             "a renewal is activity even after its own lease has lapsed"
         );
+    }
+}
+
+/// `publish_intent` hygiene: `depends_on` must name real intents, a retried
+/// publish returns the intent it repeats, and one agent's overlapping intents
+/// on one task are not compared as a conflicting pair (I-068, I-070).
+#[cfg(test)]
+mod publish_hygiene_tests {
+    use super::*;
+
+    fn agent(service: &Foremerge, name: &str) -> Agent {
+        service
+            .register_agent(RegisterAgentRequest {
+                name: name.into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap()
+            .agent
+    }
+
+    /// The plan from the Sep 17 scratch run: a replacement, so two copies of
+    /// it are a divergent rewrite, and a file both copies modify.
+    fn plan(agent: &Agent, task: &str, summary: &str) -> PublishIntentRequest {
+        PublishIntentRequest {
+            agent_id: agent.id.clone(),
+            task: task.into(),
+            summary: summary.into(),
+            rationale: None,
+            scopes: vec![
+                ScopeClaim::new(Scope::new("symbol", "PaymentService"), Operation::Replace),
+                ScopeClaim::new(Scope::new("file", "src/payments.rs"), Operation::Modify),
+            ],
+            depends_on: vec![],
+            metadata: json!({}),
+        }
+    }
+
+    const SUMMARY: &str = "Replace PaymentService with the Stripe client";
+
+    /// Kind and severity of every stored conflict between two intents.
+    fn findings_between(service: &Foremerge, a: &str, b: &str) -> Vec<(String, String)> {
+        let conn = service.store.lock().unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT kind, severity FROM conflicts
+                 WHERE (source_intent_id = ?1 AND target_intent_id = ?2)
+                    OR (source_intent_id = ?2 AND target_intent_id = ?1)
+                 ORDER BY kind",
+            )
+            .unwrap();
+        statement
+            .query_map(params![a, b], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn count(service: &Foremerge, sql: &str) -> i64 {
+        let conn = service.store.lock().unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn silence(service: &Foremerge, agent: &Agent) {
+        let long_ago =
+            (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
+        let conn = service.store.lock().unwrap();
+        conn.execute(
+            "UPDATE agents SET last_seen_at = ?1 WHERE id = ?2",
+            params![long_ago, agent.id],
+        )
+        .unwrap();
+    }
+
+    /// The Sep 17 scratch run: one agent publishing the same plan twice got
+    /// a second intent flagged against its own first as `duplicate_work`
+    /// MEDIUM and `divergent_rewrite` HIGH, which blocked its acceptance.
+    /// A repeat now returns the first intent and stores nothing.
+    #[test]
+    fn one_agent_publishing_one_plan_twice_gets_its_first_intent_back() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let other = agent(&service, "other");
+        let theirs = service
+            .publish_intent(PublishIntentRequest {
+                summary: "Log refunds in the payments module".into(),
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("file", "src/payments.rs"),
+                    Operation::Extend,
+                )],
+                ..plan(&other, "refunds", "unused")
+            })
+            .unwrap()
+            .intent;
+        let worker = agent(&service, "worker");
+        let first = service
+            .publish_intent(plan(&worker, "payments", SUMMARY))
+            .unwrap();
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        assert_eq!(first.related_work.len(), 1);
+        assert_eq!(first.conflicts.len(), 1, "{:?}", first.conflicts);
+        let intents = count(&service, "SELECT COUNT(*) FROM intents");
+        let detections = count(&service, "SELECT COUNT(*) FROM conflict_detections");
+        let events = count(&service, "SELECT COUNT(*) FROM events");
+
+        // A retry, worded with a different rationale and metadata.
+        let again = service
+            .publish_intent(PublishIntentRequest {
+                rationale: Some("retrying after a timeout".into()),
+                metadata: json!({ "attempt": 2 }),
+                ..plan(&worker, "payments", &format!("  {SUMMARY} "))
+            })
+            .unwrap();
+        assert_eq!(again.intent.id, first.intent.id);
+        assert_eq!(again.intent.metadata, json!({}), "the first record stands");
+        assert!(
+            again.warnings[0].starts_with("this agent already published this intent")
+                && again.warnings[0].contains(&first.intent.id),
+            "{:?}",
+            again.warnings
+        );
+        // The response a lost first reply would have carried, read again
+        // rather than detected again.
+        assert_eq!(again.related_work.len(), 1);
+        assert_eq!(again.related_work[0].intent_id, theirs.id);
+        assert!(again.assessment_required);
+        assert_eq!(
+            again.conflicts.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            first.conflicts.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+        assert_eq!(count(&service, "SELECT COUNT(*) FROM intents"), intents);
+        assert_eq!(
+            count(&service, "SELECT COUNT(*) FROM conflict_detections"),
+            detections,
+            "a repeat records no new detection"
+        );
+        assert_eq!(
+            count(&service, "SELECT COUNT(*) FROM events"),
+            events,
+            "a repeat appends no event"
+        );
+        let report = service
+            .check_conflicts(ConflictCheckRequest {
+                intent: None,
+                intent_id: Some(first.intent.id.clone()),
+                scopes: vec![],
+                agent_id: None,
+            })
+            .unwrap();
+        assert!(!report.blocking, "{:?}", report.conflicts);
+
+        // Once the first is finished, the same plan is new work again.
+        service
+            .discard_work(&worker.id, &first.intent.id, "superseded")
+            .unwrap();
+        let later = service
+            .publish_intent(plan(&worker, "payments", SUMMARY))
+            .unwrap();
+        assert_ne!(later.intent.id, first.intent.id);
+        assert!(later.warnings.is_empty(), "{:?}", later.warnings);
+    }
+
+    /// The positive fixture: the same agent revising its plan on one task.
+    /// Today's detector calls the pair a divergent rewrite, HIGH. Nothing is
+    /// recorded between them, on publish, on a what-if check, or when the
+    /// agent returns from silence, and the agent is told what to do instead.
+    #[test]
+    fn one_agent_revising_its_plan_on_one_task_is_told_rather_than_flagged() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let worker = agent(&service, "worker");
+        let first = service
+            .publish_intent(plan(&worker, "payments", SUMMARY))
+            .unwrap()
+            .intent;
+        let revised = service
+            .publish_intent(plan(
+                &worker,
+                "payments",
+                "Swap PaymentService for a Stripe-backed client",
+            ))
+            .unwrap();
+        assert_ne!(revised.intent.id, first.id);
+        assert!(revised.conflicts.is_empty(), "{:?}", revised.conflicts);
+        assert!(
+            revised.related_work.is_empty(),
+            "{:?}",
+            revised.related_work
+        );
+        assert!(!revised.assessment_required);
+        assert_eq!(revised.warnings.len(), 1, "{:?}", revised.warnings);
+        let warning = &revised.warnings[0];
+        assert!(
+            warning.starts_with(&format!("this agent already published {}", first.id))
+                && warning.contains("discard_work"),
+            "{warning}"
+        );
+        assert!(revised.next.unwrap().contains("discard_work"));
+        assert!(findings_between(&service, &first.id, &revised.intent.id).is_empty());
+
+        // A what-if check on the revision predicts the same.
+        let what_if = service
+            .check_conflicts(ConflictCheckRequest {
+                intent: None,
+                intent_id: Some(revised.intent.id.clone()),
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("symbol", "PaymentService"),
+                    Operation::Remove,
+                )],
+                agent_id: None,
+            })
+            .unwrap();
+        assert!(what_if.conflicts.is_empty(), "{:?}", what_if.conflicts);
+
+        // Returning from silence fills gaps in what was recorded; this pair
+        // has none to fill.
+        silence(&service, &worker);
+        service
+            .publish_intent(PublishIntentRequest {
+                scopes: vec![],
+                ..plan(&worker, "docs", "Document the payments module")
+            })
+            .unwrap();
+        assert!(findings_between(&service, &first.id, &revised.intent.id).is_empty());
+
+        // Separate work on the same task, with nothing in common, is not a
+        // second copy of the plan and earns no warning.
+        let split = service
+            .publish_intent(PublishIntentRequest {
+                summary: "Add a receipts page".into(),
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("file", "web/receipts.html"),
+                    Operation::Add,
+                )],
+                ..plan(&worker, "payments", "unused")
+            })
+            .unwrap();
+        assert!(split.warnings.is_empty(), "{:?}", split.warnings);
+    }
+
+    /// The negative controls: a different agent with the same plan on the
+    /// same task, and the same agent with it on a different task, are still
+    /// compared exactly as before.
+    #[test]
+    fn another_agent_or_another_task_still_conflicts_with_the_same_plan() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let worker = agent(&service, "worker");
+        let first = service
+            .publish_intent(plan(&worker, "payments", SUMMARY))
+            .unwrap()
+            .intent;
+
+        let colleague = agent(&service, "colleague");
+        let theirs = service
+            .publish_intent(plan(&colleague, "payments", SUMMARY))
+            .unwrap();
+        assert_ne!(theirs.intent.id, first.id);
+        assert!(theirs.warnings.is_empty(), "{:?}", theirs.warnings);
+        let findings = findings_between(&service, &first.id, &theirs.intent.id);
+        assert!(
+            findings.contains(&("divergent_rewrite".into(), "HIGH".into()))
+                && findings.contains(&("duplicate_work".into(), "MEDIUM".into())),
+            "{findings:?}"
+        );
+
+        let elsewhere = service
+            .publish_intent(plan(&worker, "payments-v2", SUMMARY))
+            .unwrap();
+        assert_ne!(elsewhere.intent.id, first.id);
+        assert!(elsewhere.warnings.is_empty(), "{:?}", elsewhere.warnings);
+        assert!(
+            findings_between(&service, &first.id, &elsewhere.intent.id)
+                .contains(&("divergent_rewrite".into(), "HIGH".into())),
+            "the same agent on another task is still two plans"
+        );
+    }
+
+    #[test]
+    fn depends_on_must_name_intents_that_exist() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let worker = agent(&service, "worker");
+        let real = service
+            .publish_intent(plan(&worker, "schema", "Add the receipts table"))
+            .unwrap()
+            .intent;
+        let intents = count(&service, "SELECT COUNT(*) FROM intents");
+
+        // Every unknown id is named at once, and nothing is stored.
+        let error = service
+            .publish_intent(PublishIntentRequest {
+                depends_on: vec!["int_missing".into(), real.id.clone(), "serde".into()],
+                ..plan(&worker, "payments", SUMMARY)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("INVALID_INPUT:"), "{error}");
+        assert!(error.contains("int_missing, serde"), "{error}");
+        assert!(!error.contains(&real.id), "{error}");
+        assert_eq!(count(&service, "SELECT COUNT(*) FROM intents"), intents);
+
+        // An existing one is stored once, however it was spelled.
+        let depending = service
+            .publish_intent(PublishIntentRequest {
+                depends_on: vec![format!(" {} ", real.id), real.id.clone()],
+                ..plan(&worker, "payments", SUMMARY)
+            })
+            .unwrap();
+        assert_eq!(depending.intent.depends_on, vec![real.id.clone()]);
+        assert!(depending.warnings.is_empty(), "{:?}", depending.warnings);
+
+        // The same plan naming itself as its own dependency is refused.
+        let error = service
+            .publish_intent(PublishIntentRequest {
+                depends_on: vec![real.id.clone(), depending.intent.id.clone()],
+                ..plan(&worker, "payments", SUMMARY)
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("INVALID_INPUT:") && error.contains("cannot depend on itself"),
+            "{error}"
+        );
+
+        // A DISCARDED one is kept, with a warning.
+        service
+            .discard_work(&worker.id, &real.id, "dropped")
+            .unwrap();
+        let on_discarded = service
+            .publish_intent(PublishIntentRequest {
+                depends_on: vec![real.id.clone()],
+                ..plan(&worker, "billing", "Bill through the receipts table")
+            })
+            .unwrap();
+        assert_eq!(on_discarded.intent.depends_on, vec![real.id.clone()]);
+        assert!(
+            on_discarded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&real.id) && warning.contains("DISCARDED")),
+            "{:?}",
+            on_discarded.warnings
+        );
+    }
+
+    /// No worktree, no base: the field is left out rather than guessed. A
+    /// base the caller states is kept as written.
+    #[test]
+    fn the_base_commit_is_recorded_only_when_known_and_never_overwritten() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let worker = agent(&service, "worker");
+        let plain = service
+            .publish_intent(plan(&worker, "payments", SUMMARY))
+            .unwrap()
+            .intent;
+        assert_eq!(plain.metadata, json!({}));
+        let detail = service.show_intent(&plain.id).unwrap();
+        assert!(detail.base.is_none());
+        let stated = service
+            .publish_intent(PublishIntentRequest {
+                metadata: json!({ "base_commit": "abc1234" }),
+                ..plan(&worker, "billing", SUMMARY)
+            })
+            .unwrap()
+            .intent;
+        assert_eq!(stated.metadata, json!({ "base_commit": "abc1234" }));
     }
 }

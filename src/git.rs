@@ -436,6 +436,26 @@ pub fn create_accepted_ref(
     Ok(ref_name)
 }
 
+/// How many commits `tip` has that `base` does not, counting only those that
+/// change one of `paths` when any are given. Paths are taken literally, never
+/// as pathspec magic or globs; a directory counts every file beneath it.
+pub fn count_commits_since(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    tip: &str,
+    paths: &[&str],
+) -> Result<usize> {
+    let range = format!("{base}..{tip}");
+    let mut args = vec!["--literal-pathspecs", "rev-list", "--count", range.as_str()];
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend_from_slice(paths);
+    }
+    git_output(worktree.as_ref(), &args)?
+        .parse()
+        .context("parse git rev-list --count")
+}
+
 pub fn is_ancestor(worktree: impl AsRef<Path>, ancestor: &str, descendant: &str) -> Result<bool> {
     let output = Command::new("git")
         .arg("-C")
