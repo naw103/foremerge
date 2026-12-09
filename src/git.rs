@@ -846,6 +846,18 @@ fn merge_bases(worktree: &Path, first: &str, second: &str) -> Result<Vec<String>
     }
 }
 
+/// Every path that differs between `from` and `to`, from the repository root,
+/// with the same pinned options as `raw_diff`. There is no rename detection,
+/// so a renamed file is listed under its old path and its new path. `from` may
+/// be a tree, such as the empty tree for a root commit. Non-UTF-8 bytes in a
+/// path are replaced, so use this for reporting, not for addressing content.
+pub fn changed_paths(worktree: impl AsRef<Path>, from: &str, to: &str) -> Result<Vec<String>> {
+    Ok(raw_diff(worktree.as_ref(), from, to)?
+        .into_iter()
+        .map(|change| String::from_utf8_lossy(&change.path).into_owned())
+        .collect())
+}
+
 /// The paths that differ between two commits, each with its mode and object id
 /// on both sides. Every option that configuration could otherwise change is
 /// pinned: `diff.renames` (`--no-renames`), `diff.relative` and the current

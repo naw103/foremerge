@@ -9,6 +9,26 @@ changes when they are called out here with a migration note.
 
 ## [Unreleased]
 
+### Added
+
+- `publish_changeset` (CLI, MCP and `POST /v1/changesets`) now compares what
+  the ChangeSet changed with the `file:` scopes its intent declared, and
+  returns the result as `scope_check`. `scope_drift` names changed files that
+  no declared `file:` scope covers, where a scope covers its own path and
+  everything under it as a directory. `scope_unmet` names declared `file:`
+  scopes that nothing changed, the sign of work that stopped halfway.
+  `empty_changeset` says the ChangeSet changed no files at all. The changed
+  files come from Git, not from the request's `files`: the candidate commit's
+  diff against the base `diff_hash` measures, plus uncommitted changes, so a
+  ChangeSet published from a clean worktree is measured by what it committed.
+  All three are findings only. They never refuse a publish and never gate
+  acceptance. Symbol and other non-file scopes are not compared, since they
+  cannot be mapped to files without a language adapter; `not_checked` lists
+  each one, and an intent that declares no `file:` scope gets drift reported as
+  not computed rather than every file flagged. The same object is stored in the
+  ChangeSet's `provenance.scope_check`, so later reads and the
+  `changeset.published` event keep it. No schema change.
+
 ### Changed
 
 - An MCP tool call with a missing required field, a value outside an enum or a
@@ -21,6 +41,9 @@ changes when they are called out here with a migration note.
 - The skill now tells agents to load Foremerge's tool schemas before the first
   call and again after a context summary, instead of rebuilding arguments from
   memory.
+- `docs/limitations.md` now says what acceptance does not check about scope
+  conformance: the scope check reports drift and unmet scopes without gating
+  anything, and symbols, routes and other non-file scopes are not compared.
 
 ### Fixed
 

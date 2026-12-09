@@ -385,6 +385,62 @@ COORDINATING conflicts touching the intent at that moment, and the
 `as_of_event` they were read at), so a publisher
 learns about conflicts that later publishes created against it.
 
+### Scope check
+
+The publish response also carries `scope_check`, which compares what the
+ChangeSet changed with the `file:` scopes its intent declared:
+
+```json
+"scope_check": {
+  "advisory": true,
+  "changed_files": ["README.md", "src/payments.rs"],
+  "empty_changeset": false,
+  "scope_drift": ["README.md"],
+  "scope_unmet": ["file:docs/payments.md"],
+  "not_checked": [
+    {
+      "subject": "symbol:PaymentProvider",
+      "reason": "only file: scopes are compared with the changed files; a symbol scope cannot be mapped to files without a language adapter"
+    }
+  ]
+}
+```
+
+- `changed_files` is derived from Git, never from the request's `files`: every
+  path the candidate commit changed against the same base `diff_hash` measures
+  (a rename counts as its old and its new path), plus every uncommitted change
+  in the worktree, untracked files included and excluded generated files left
+  out.
+- `scope_drift` lists changed files that no declared `file:` scope covers. A
+  scope covers a path when it is that path or a directory above it on a
+  path-segment boundary, so `file:src/` and `file:src` cover `src/a.rs` while
+  `file:src/a` does not cover `src/ab.rs`. Paths compare case-insensitively, as
+  file scopes do everywhere, with `\` read as `/` and a leading `./` ignored.
+  Glob characters are compared literally.
+- `scope_unmet` lists declared `file:` scopes, as `file:KEY`, that no changed
+  file falls under: what work that stopped halfway looks like from its
+  declaration.
+- `empty_changeset` is `true` when the ChangeSet changed no files.
+- `not_checked` says what was not compared and why: each non-file scope, since
+  symbols, routes and the other kinds cannot be mapped to files without a
+  language adapter; `scope_drift` when the intent declares no `file:` scope,
+  in which case `scope_drift` and `scope_unmet` are `null` rather than listing
+  every file; and `changed_files` when the committed part could not be read,
+  such as at a shallow clone boundary without `base_ref`, in which case every
+  other field is `null`.
+
+`null` means not computed; an empty list means computed and found nothing. All
+three findings are advisory. They never refuse a publish and never gate
+validation or acceptance. The same object is stored as
+`provenance.scope_check`, so `get_changeset` and the `changeset.published`
+event keep it; the top-level `scope_check` field appears only on the publish
+response.
+
+Work spread over several commits and published without `base_ref` is measured
+against its last commit only, like `diff_hash`, so pass the fork point as
+`base_ref` or the earlier commits' files go unseen and their scopes can look
+unmet.
+
 On acceptance, the exact validated hash is stored as `accepted_commit` and
 mirrored by `refs/foremerge/accepted/<changeset-id>`. Recording a later landing
 stores `integration_commit`; it does not overwrite the accepted pin. The landing
