@@ -60,6 +60,11 @@ agent doing the work is better placed to make than any rule in the detector.
 Assessments are how that judgement becomes durable provenance rather than
 something that happened only inside one agent's context.
 
+Two open intents whose latest assessments of each other both say `waiting`
+form a wait cycle: neither will move until one records another action or is
+closed. Foremerge reports it from the stored assessments and changes no
+state. See [Wait cycles](conflict-detection.md#wait-cycles).
+
 ### ChangeSet
 
 A ChangeSet is a provenance-rich description of provisional implementation:

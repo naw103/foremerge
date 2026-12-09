@@ -488,6 +488,91 @@ fn jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
     intersection / union
 }
 
+/// Scope kinds whose keys are opaque identifiers. Two different keys of one of
+/// these kinds name two different things however alike they read:
+/// `BILLING_STRIPE_SECRET_KEY_LIVE` and `BILLING_STRIPE_SECRET_KEY_TEST` are
+/// two variables, and `2026_12_05_add_voice_flags_to_users` and
+/// `2026_12_05_add_voice_flags_to_teams` are two migrations. Two keys of the
+/// same opaque kind meet only through the exact and alias tiers. Against a key
+/// of another kind the token tier still applies, because there the shared
+/// words are the name of the thing one key refers to, such as a migration
+/// named after the column it changes.
+const OPAQUE_KINDS: &[&str] = &["env", "migration"];
+
+/// Scope kinds whose keys are file-system paths however they are written.
+const PATH_KINDS: &[&str] = &["file", "test"];
+
+/// Whether the token tier compares this key as a path. Keys of the path kinds
+/// always are, and so is a key of any other kind written with `/`, except a
+/// symbol, whose separators the alias already folds together, and an API
+/// route, whose last segment is a parameter or a verb more often than a name.
+fn compared_as_path(scope: &Scope) -> bool {
+    let kind = scope.kind.to_ascii_lowercase();
+    PATH_KINDS.contains(&kind.as_str())
+        || (kind != "symbol" && kind != "api" && scope.key.contains('/'))
+}
+
+/// The similarity the token tier scores two keys on, `0.0` when the pair may
+/// not match through that tier at all.
+fn token_similarity(left: &Scope, right: &Scope) -> f64 {
+    if left.kind.eq_ignore_ascii_case(&right.kind)
+        && OPAQUE_KINDS.contains(&left.kind.to_ascii_lowercase().as_str())
+    {
+        return 0.0;
+    }
+    if compared_as_path(left) && compared_as_path(right) {
+        return path_similarity(&left.key, &right.key);
+    }
+    jaccard(&tokenize(&left.key), &tokenize(&right.key))
+}
+
+/// Token similarity between two paths, judged on their names.
+///
+/// A directory is where a file is, not what it is. Compared whole, two files
+/// side by side in a deep directory share most of their tokens:
+/// `resources/js/views/Knowledge.vue` and `resources/js/views/Conversation.vue`
+/// share four of six, and pass the threshold on location alone. So two paths
+/// are compared on their last segments. Two paths with the same last segment
+/// in different directories are two different files, `src/a/index.ts` and
+/// `src/b/index.ts`, and do not match here at all. Paths that are the same, or
+/// where one extends the other (`docs/` and `docs/guide.md`, or
+/// `project.pbxproj` and `project.pbxproj:VERSION`), are still compared whole,
+/// as they always were.
+fn path_similarity(left: &str, right: &str) -> f64 {
+    let (left_path, right_path) = (trim_path(left), trim_path(right));
+    let (left_lower, right_lower) = (left_path.to_lowercase(), right_path.to_lowercase());
+    if left_lower == right_lower
+        || extends_path(&left_lower, &right_lower)
+        || extends_path(&right_lower, &left_lower)
+    {
+        return jaccard(&tokenize(left), &tokenize(right));
+    }
+    let left_name = left_path.rsplit(['/', '\\']).next().unwrap_or(left_path);
+    let right_name = right_path.rsplit(['/', '\\']).next().unwrap_or(right_path);
+    if left_name.eq_ignore_ascii_case(right_name) {
+        return 0.0;
+    }
+    jaccard(&tokenize(left_name), &tokenize(right_name))
+}
+
+/// A path without surrounding space, leading `./` or a trailing `/`.
+fn trim_path(path: &str) -> &str {
+    let mut path = path.trim();
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path.trim_end_matches('/')
+}
+
+/// Whether `longer` is `shorter` followed by a separator and more: a path
+/// inside a directory, an extension, or a section of a file.
+fn extends_path(shorter: &str, longer: &str) -> bool {
+    !shorter.is_empty()
+        && longer.len() > shorter.len()
+        && longer.starts_with(shorter)
+        && matches!(longer.as_bytes()[shorter.len()], b'/' | b':' | b'.' | b'#')
+}
+
 /// Scope kinds where the right coordination advice is agreeing an explicit
 /// migration order rather than introducing a provider abstraction.
 const MIGRATION_KINDS: &[&str] = &["schema", "migration", "config"];
@@ -771,7 +856,7 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
                     ),
                 }
             } else {
-                let similarity = jaccard(&tokenize(&first.scope.key), &tokenize(&second.scope.key));
+                let similarity = token_similarity(&first.scope, &second.scope);
                 if similarity < 0.66 {
                     continue;
                 }
@@ -1395,6 +1480,170 @@ mod tests {
         assert_eq!(conflicts[0].kind, "destructive_vs_additive");
         assert_eq!(conflicts[0].severity, "MEDIUM");
         assert_eq!(conflicts[0].evidence["asserted"], false);
+    }
+
+    /// Overlaps between two single-scope intents, both declaring `modify`.
+    fn overlaps_between(left: &str, right: &str) -> Vec<DeclaredOverlap> {
+        declared_overlaps(
+            &[claim(left, Operation::Modify)],
+            &[claim(right, Operation::Modify)],
+        )
+    }
+
+    /// The whole-key token score the tier used before opaque kinds and
+    /// path names, so each negative case below proves it used to surface.
+    fn whole_key_similarity(left: &str, right: &str) -> f64 {
+        let (left, right) = (Scope::parse(left).unwrap(), Scope::parse(right).unwrap());
+        jaccard(&tokenize(&left.key), &tokenize(&right.key))
+    }
+
+    /// Two environment variables, or two migrations, are two different
+    /// things however alike their names read.
+    #[test]
+    fn keys_of_one_opaque_kind_never_match_through_tokens() {
+        for (left, right) in [
+            (
+                "env:BILLING_STRIPE_SECRET_KEY_LIVE",
+                "env:BILLING_STRIPE_SECRET_KEY_TEST",
+            ),
+            (
+                "migration:2026_12_05_add_voice_flags_to_users",
+                "migration:2026_12_05_add_voice_flags_to_teams",
+            ),
+        ] {
+            assert!(
+                whole_key_similarity(left, right) >= 0.66,
+                "{left} and {right} must have matched on whole-key tokens"
+            );
+            assert!(
+                overlaps_between(left, right).is_empty(),
+                "{left} and {right} name two different things"
+            );
+        }
+        // The exact tier is untouched: the same variable still meets itself.
+        let same = overlaps_between("env:STRIPE_SECRET_KEY", "env:stripe_secret_key");
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].score, 1.0);
+    }
+
+    /// Across kinds the shared words name the referenced thing, so a
+    /// migration still meets the column it is named after.
+    #[test]
+    fn an_opaque_key_still_meets_another_kind_through_tokens() {
+        let overlaps = overlaps_between("migration:users-email-unique", "schema:users.email");
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].reason, "overlapping semantic scope tokens");
+        assert!(!overlaps[0].asserted);
+    }
+
+    /// Files side by side in one deep directory share its tokens, and two
+    /// files with one name in different directories share all of theirs.
+    /// Neither is a reason to look.
+    #[test]
+    fn paths_that_share_only_a_directory_or_a_file_name_do_not_match() {
+        for (left, right) in [
+            (
+                "file:resources/js/views/Knowledge.vue",
+                "file:resources/js/views/Conversation.vue",
+            ),
+            (
+                "file:app/Voice/Services/VoiceTranscripts.php",
+                "file:app/Voice/Services/VoicePreferences.php",
+            ),
+            (
+                "test:tests/frontend/voice/realtimeVoice.test.js",
+                "test:tests/frontend/voice/realtimeTranscripts.test.js",
+            ),
+            (
+                "file:resources/js/components/MobileChat.vue",
+                "file:resources/js/components/mobile/MobileChat.vue",
+            ),
+            (
+                "file:.claude/skills/foremerge/SKILL.md",
+                "file:.codex/skills/foremerge/SKILL.md",
+            ),
+            (
+                "file:resources/js/views/Billing.vue",
+                "component:resources/js/views/Admin.vue",
+            ),
+        ] {
+            assert!(
+                whole_key_similarity(left, right) >= 0.66,
+                "{left} and {right} must have matched on whole-key tokens"
+            );
+            assert!(
+                overlaps_between(left, right).is_empty(),
+                "{left} and {right} are different files"
+            );
+        }
+    }
+
+    /// What still matches: alike file names, a path inside a declared
+    /// directory, a section of a declared file, and one path written two
+    /// ways. None of it is asserted.
+    #[test]
+    fn paths_with_alike_names_or_one_inside_the_other_still_match() {
+        for (left, right) in [
+            ("file:package.json", "file:package-lock.json"),
+            (
+                "file:resources/js/composables/useMessageSending.js",
+                "file:resources/js/composables/usePaneMessageSending.js",
+            ),
+            (
+                "file:resources/js/voice/",
+                "file:resources/js/voice/effects.js",
+            ),
+            (
+                "config:apps/ios/App.xcodeproj/project.pbxproj",
+                "config:apps/ios/App.xcodeproj/project.pbxproj:MARKETING_VERSION",
+            ),
+            ("file:tests/frontend/voice/", "file:./tests/frontend/voice"),
+        ] {
+            let overlaps = overlaps_between(left, right);
+            assert_eq!(overlaps.len(), 1, "{left} and {right} should still meet");
+            assert!(!overlaps[0].asserted);
+        }
+    }
+
+    /// The path rule leaves the other kinds alone: a file still meets the
+    /// class it defines, and symbols keep the whole-key comparison.
+    #[test]
+    fn the_path_rule_does_not_touch_symbols() {
+        let overlaps = overlaps_between(
+            "file:app/Services/Billing/InvoiceTotals.php",
+            "symbol:App\\Services\\Billing\\InvoiceTotals",
+        );
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].reason, "overlapping semantic scope tokens");
+        let overlaps = overlaps_between(
+            "file:resources/js/components/ConversationPane.vue",
+            "symbol:resources/js/components/ConversationPane.vue::resendMessage",
+        );
+        assert_eq!(overlaps.len(), 1);
+    }
+
+    /// Independent-intent negative control: two agents editing sibling views
+    /// for unrelated reasons get no finding of any kind.
+    #[test]
+    fn sibling_files_in_independent_intents_produce_no_finding() {
+        let first = candidate(
+            "a",
+            "Add a usage chart to the billing page",
+            vec![claim(
+                "file:resources/js/views/Billing.vue",
+                Operation::Modify,
+            )],
+        );
+        let second = candidate(
+            "b",
+            "Show connector health on the knowledge page",
+            vec![claim(
+                "file:resources/js/views/Knowledge.vue",
+                Operation::Modify,
+            )],
+        );
+        assert!(detect_pair(&first, &second).is_empty());
+        assert!(detect_pair(&second, &first).is_empty());
     }
 
     #[test]

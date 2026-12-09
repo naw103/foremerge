@@ -134,7 +134,10 @@ party is attended, HIGH ones first, within the same limit; those below HIGH
 where no party is attended are only counted, in `conflicts_on_stopped_work`,
 and clear when that work is closed with `discard_work`. A listed conflict
 names each party's agent and intent and the overlapping scope; `get_intent`
-has each party's full scope list. Use `query_work`, `list_agents`, and
+has each party's full scope list.
+`wait_cycles` lists open intents that are each waiting on the other, which is
+how a stalled negotiation shows up, with `wait_cycles_omitted` past the limit;
+the plain-text screen shows that section only when there is a cycle. Use `query_work`, `list_agents`, and
 `foremerge conflicts list --status OPEN` and `--status COORDINATING` for the
 entries a list left out.
 
@@ -262,6 +265,13 @@ work records it:
 assessment is stored, linked in the graph, and appended to the event log, so a
 later reader sees not only that two intents overlapped but what was decided and
 why.
+
+The answer is the stored assessment. When its action is `waiting` and the
+intent it waits on is already waiting, directly or through other intents, on
+this one, the answer also carries `wait_cycle`: the intents in the loop, the
+`waiting` assessments that make it, and a message naming them. `status` lists
+every open cycle in `wait_cycles`. See
+[Wait cycles](conflict-detection.md#wait-cycles).
 
 ### Scope kinds
 

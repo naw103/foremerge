@@ -1803,6 +1803,31 @@ fn render_status(report: &StatusReport) -> String {
         ));
     }
 
+    // Shown only when there is one, so a ledger without a stalled
+    // negotiation reads as it always did.
+    if !report.wait_cycles.is_empty() {
+        out.push_str(&format!(
+            "\nWait cycles ({})\n",
+            report.wait_cycles.len() + report.wait_cycles_omitted
+        ));
+        for cycle in &report.wait_cycles {
+            out.push_str(&format!("  {}\n", cycle.message));
+            for wait in &cycle.waits {
+                out.push_str(&format!(
+                    "    {} waits on {} ({})\n",
+                    wait.intent_id, wait.waiting_on, wait.assessment_id
+                ));
+            }
+        }
+        // No other read lists cycles, so the hint says how to reach the rest.
+        if report.wait_cycles_omitted > 0 {
+            out.push_str(&format!(
+                "  ... and {} more, listed once those above are broken\n",
+                report.wait_cycles_omitted
+            ));
+        }
+    }
+
     let changeset_total: usize = report.changesets.iter().map(|group| group.count).sum();
     out.push_str(&format!("\nChangeSets ({changeset_total})\n"));
     if report.changesets.is_empty() {
@@ -2087,6 +2112,70 @@ mod tests {
                 help.contains("=OPERATION is rejected"),
                 "`work {command} --scope` help should say an operation is refused, got: {help}"
             );
+        }
+    }
+
+    /// A wait cycle gets its own section on the status screen, naming both
+    /// intents and each waiting assessment, and the section is absent when
+    /// there is none.
+    #[test]
+    fn the_status_screen_shows_a_wait_cycle_only_when_there_is_one() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let mut intents = Vec::new();
+        for name in ["left", "right"] {
+            let agent = service
+                .register_agent(RegisterAgentRequest {
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent;
+            let intent = service
+                .publish_intent(PublishIntentRequest {
+                    agent_id: agent.id.clone(),
+                    task: "wait-cycle".into(),
+                    summary: format!("{name} extends the ledger"),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", "CreditLedger"),
+                        Operation::Extend,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+                .intent;
+            intents.push((agent, intent));
+        }
+        assert!(!render_status(&service.status().unwrap()).contains("Wait cycles"));
+        let mut recorded = Vec::new();
+        for (mine, theirs) in [(0, 1), (1, 0)] {
+            let outcome = service
+                .record_assessment(RecordAssessmentRequest {
+                    agent_id: intents[mine].0.id.clone(),
+                    intent_id: intents[mine].1.id.clone(),
+                    related_intent_id: intents[theirs].1.id.clone(),
+                    verdict: AssessmentVerdict::DependsOn,
+                    rationale: "Theirs lands first.".into(),
+                    action: AssessmentAction::Waiting,
+                })
+                .unwrap();
+            recorded.push(outcome);
+        }
+        assert!(recorded[0].wait_cycle.is_none());
+        assert_eq!(recorded[1].action, AssessmentAction::Waiting);
+        assert!(recorded[1].wait_cycle.is_some());
+
+        let screen = render_status(&service.status().unwrap());
+        assert!(screen.contains("\nWait cycles (1)\n"), "{screen}");
+        for (mine, theirs) in [(0, 1), (1, 0)] {
+            let line = format!(
+                "    {} waits on {} ({})",
+                intents[mine].1.id, intents[theirs].1.id, recorded[mine].id
+            );
+            assert!(screen.contains(&line), "missing {line:?} in:\n{screen}");
         }
     }
 
