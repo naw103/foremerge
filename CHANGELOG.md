@@ -9,6 +9,19 @@ changes when they are called out here with a migration note.
 
 ## [Unreleased]
 
+### Changed
+
+- An MCP tool call with a missing required field, a value outside an enum or a
+  value of the wrong type is still refused, and the refusal now says what to
+  send: an `INVALID_INPUT` error that names the tool, each field by its path
+  (`scopes[1].operation`), what the field takes (its allowed values, or its
+  shape with a short example) and a hint to load the tool schema again. It was
+  serde's bare message, such as ``missing field `action` ``, which left agents
+  that had lost the schema to a context summary guessing again.
+- The skill now tells agents to load Foremerge's tool schemas before the first
+  call and again after a context summary, instead of rebuilding arguments from
+  memory.
+
 ### Fixed
 
 - Claude Code can call `check_conflicts` again. Its input schema had a

@@ -722,7 +722,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "register_agent" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RegisterAgentRequest>(arguments)
+                parse::<RegisterAgentRequest>("register_agent", arguments)
                     .and_then(|request| service.register_agent(request))
                     .and_then(to_value)
             })
@@ -731,7 +731,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "publish_intent" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<PublishIntentRequest>(arguments)
+                parse::<PublishIntentRequest>("publish_intent", arguments)
                     .and_then(|request| service.publish_intent(request))
                     .and_then(to_value)
             })
@@ -740,7 +740,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "record_assessment" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RecordAssessmentRequest>(arguments)
+                parse::<RecordAssessmentRequest>("record_assessment", arguments)
                     .and_then(|request| service.record_assessment(request))
                     .and_then(to_value)
             })
@@ -749,7 +749,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "claim_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<ClaimWorkRequest>(arguments)
+                parse::<ClaimWorkRequest>("claim_work", arguments)
                     .and_then(|request| service.claim_work(request))
                     .and_then(to_value)
             })
@@ -758,7 +758,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "query_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<WorkQuery>(arguments)
+                parse::<WorkQuery>("query_work", arguments)
                     .and_then(|request| service.query_work(request))
                     .and_then(to_value)
             })
@@ -767,7 +767,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "check_conflicts" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<ConflictCheckRequest>(arguments)
+                parse::<ConflictCheckRequest>("check_conflicts", arguments)
                     .and_then(|request| service.check_conflicts(request))
                     .and_then(to_value)
             })
@@ -776,7 +776,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "publish_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<PublishChangeSetRequest>(arguments)
+                parse::<PublishChangeSetRequest>("publish_changeset", arguments)
                     .and_then(|request| service.publish_changeset(request))
                     .and_then(to_value)
             })
@@ -785,7 +785,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "coordinate_with_agent" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<CoordinateRequest>(arguments)
+                parse::<CoordinateRequest>("coordinate_with_agent", arguments)
                     .and_then(|request| service.coordinate_with_agent(request))
                     .and_then(to_value)
             })
@@ -794,28 +794,30 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "start_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<StartWorkToolRequest>(arguments)
+                parse::<StartWorkToolRequest>("start_work", arguments)
                     .and_then(|request| service.start_work(&request.agent_id, &request.intent_id))
                     .and_then(to_value)
             })
             .await
         }
-        "run_verification" => match parse::<RunVerificationToolRequest>(arguments) {
-            Ok(request) => service
-                .validate_changeset_with_check(
-                    &request.changeset_id,
-                    CheckValidationRequest {
-                        check: request.check,
-                    },
-                )
-                .await
-                .and_then(to_value),
-            Err(error) => Err(error),
-        },
+        "run_verification" => {
+            match parse::<RunVerificationToolRequest>("run_verification", arguments) {
+                Ok(request) => service
+                    .validate_changeset_with_check(
+                        &request.changeset_id,
+                        CheckValidationRequest {
+                            check: request.check,
+                        },
+                    )
+                    .await
+                    .and_then(to_value),
+                Err(error) => Err(error),
+            }
+        }
         "resolve_conflict" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<ResolveConflictToolRequest>(arguments)
+                parse::<ResolveConflictToolRequest>("resolve_conflict", arguments)
                     .and_then(|request| {
                         service.resolve_conflict_as_party(
                             &request.conflict_id,
@@ -833,7 +835,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "accept_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<AcceptChangeSetToolRequest>(arguments)
+                parse::<AcceptChangeSetToolRequest>("accept_changeset", arguments)
                     .and_then(|request| {
                         if request.allow_high_conflicts
                             || request.allow_unverified
@@ -864,7 +866,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "discard_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<DiscardWorkToolRequest>(arguments)
+                parse::<DiscardWorkToolRequest>("discard_work", arguments)
                     .and_then(|request| match request.landed_ref.as_deref() {
                         Some(landed_ref) => service.close_landed_work(
                             &request.agent_id,
@@ -885,7 +887,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "record_commit" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RecordCommitToolRequest>(arguments)
+                parse::<RecordCommitToolRequest>("record_commit", arguments)
                     .and_then(|request| {
                         service.record_commit(&request.changeset_id, &request.git_ref)
                     })
@@ -900,7 +902,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "get_intent" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<IdToolRequest>(arguments)
+                parse::<IdToolRequest>("get_intent", arguments)
                     .and_then(|request| service.show_intent(&request.id))
                     .and_then(to_value)
             })
@@ -909,7 +911,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "get_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<IdToolRequest>(arguments)
+                parse::<IdToolRequest>("get_changeset", arguments)
                     .and_then(|request| service.get_changeset(&request.id))
                     .and_then(to_value)
             })
@@ -937,8 +939,268 @@ where
         .map_err(|error| anyhow::anyhow!("blocking coordinator operation failed: {error}"))?
 }
 
-fn parse<T: serde::de::DeserializeOwned>(value: Value) -> anyhow::Result<T> {
-    serde_json::from_value(value).map_err(Into::into)
+/// Deserializes a tool's arguments, and when they are refused, says what to
+/// send instead.
+///
+/// Serde alone decides whether the call is accepted, so validation is exactly
+/// as strict as the request types make it. Only a refusal is explained, from
+/// the tool's advertised schema: a bare "missing field `action`" left agents
+/// that had lost the schema to a context summary guessing again.
+fn parse<T: serde::de::DeserializeOwned>(tool: &str, value: Value) -> anyhow::Result<T> {
+    T::deserialize(&value).map_err(|error| anyhow::anyhow!(argument_error(tool, &value, &error)))
+}
+
+/// The INVALID_INPUT message for arguments that did not deserialize: the
+/// tool, each field that is missing, invalid or of the wrong type, what it
+/// takes, and a hint to load the schema rather than guess again.
+fn argument_error(tool: &str, arguments: &Value, error: &serde_json::Error) -> String {
+    let schema = tool_catalog()
+        .into_iter()
+        .find(|definition| definition["name"] == tool)
+        .map(|definition| definition["inputSchema"].clone());
+    let problems = schema
+        .as_ref()
+        .map(|schema| {
+            let mut problems = Vec::new();
+            argument_problems(schema, arguments, "", &mut problems);
+            problems
+        })
+        .unwrap_or_default();
+    let detail = if problems.is_empty() {
+        error.to_string()
+    } else {
+        problems.join("; ")
+    };
+    format!(
+        "INVALID_INPUT: {tool} arguments rejected: {detail}. Load the {tool} tool schema again \
+         (tools/list, or your client's tool search) and send every required field; \
+         after a context summary, do not guess the arguments."
+    )
+}
+
+/// Walks `value` against the subset of JSON Schema the catalog uses and
+/// describes each departure serde would refuse: a missing required field, a
+/// value outside an enum, or a value of the wrong type. Fields the schema does
+/// not know are mentioned as well, since a misnamed field is the usual reason
+/// a required one is missing.
+fn argument_problems(schema: &Value, value: &Value, path: &str, problems: &mut Vec<String>) {
+    let expected = schema.get("type").and_then(Value::as_str);
+    if expected.is_some_and(|expected| !has_json_type(value, expected)) {
+        problems.push(format!(
+            "`{path}` must be {}, not {}",
+            describe_shape(schema),
+            json_type_name(value)
+        ));
+        return;
+    }
+    let allowed = schema.get("enum").and_then(Value::as_array);
+    if allowed.is_some_and(|allowed| !allowed.contains(value)) {
+        problems.push(format!(
+            "`{path}` is {value}, which is not {}",
+            describe_shape(schema)
+        ));
+        return;
+    }
+    match value {
+        Value::Object(object) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            for field in required {
+                if !object.contains_key(field) {
+                    let field_schema = properties.and_then(|properties| properties.get(field));
+                    problems.push(missing_field(&join_path(path, field), field_schema));
+                }
+            }
+            let Some(properties) = properties else {
+                return;
+            };
+            let mut unknown = Vec::new();
+            for (field, field_value) in object {
+                match properties.get(field) {
+                    Some(field_schema) => argument_problems(
+                        field_schema,
+                        field_value,
+                        &join_path(path, field),
+                        problems,
+                    ),
+                    None => unknown.push(format!("`{}`", join_path(path, field))),
+                }
+            }
+            if !unknown.is_empty() && !problems.is_empty() {
+                let known: Vec<&str> = properties.keys().map(String::as_str).collect();
+                problems.push(format!(
+                    "{} {} not in the schema, which takes {}",
+                    unknown.join(", "),
+                    if unknown.len() == 1 { "is" } else { "are" },
+                    known.join(", ")
+                ));
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    argument_problems(item_schema, item, &format!("{path}[{index}]"), problems);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn missing_field(path: &str, schema: Option<&Value>) -> String {
+    let Some(schema) = schema else {
+        return format!("missing required field `{path}`");
+    };
+    let mut message = format!(
+        "missing required field `{path}`, {}",
+        describe_shape(schema)
+    );
+    if matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("array" | "object")
+    ) {
+        message.push_str(&format!(", for example {}", example_value(schema)));
+    }
+    if let Some(description) = schema.get("description").and_then(Value::as_str) {
+        message.push_str(&format!(" ({})", description.trim_end_matches('.')));
+    }
+    message
+}
+
+fn join_path(path: &str, field: &str) -> String {
+    if path.is_empty() {
+        field.to_string()
+    } else {
+        format!("{path}.{field}")
+    }
+}
+
+fn has_json_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(number) if number.is_f64() => "a fractional number",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// What a schema accepts, in words, for example `one of "proceeding",
+/// "rescoping"` or `an array of at least 1, each an object with kind (...) and
+/// key (a string)`.
+fn describe_shape(schema: &Value) -> String {
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        let allowed: Vec<String> = allowed.iter().map(Value::to_string).collect();
+        return format!("one of {}", allowed.join(", "));
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => "a string".to_string(),
+        Some("boolean") => "true or false".to_string(),
+        Some("integer") => {
+            let minimum = schema.get("minimum").and_then(Value::as_i64);
+            let maximum = schema.get("maximum").and_then(Value::as_i64);
+            match (minimum, maximum) {
+                (Some(minimum), Some(maximum)) => {
+                    format!("an integer from {minimum} to {maximum}")
+                }
+                _ => "an integer".to_string(),
+            }
+        }
+        Some("array") => {
+            let item = schema
+                .get("items")
+                .map(describe_shape)
+                .unwrap_or_else(|| "values".to_string());
+            match schema.get("minItems").and_then(Value::as_u64) {
+                Some(minimum) if minimum > 0 => {
+                    format!("an array of at least {minimum}, each {item}")
+                }
+                _ => format!("an array, each item {item}"),
+            }
+        }
+        Some("object") => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let required: Vec<String> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|field| {
+                    let shape = properties
+                        .and_then(|properties| properties.get(field))
+                        .map(describe_shape)
+                        .unwrap_or_else(|| "a value".to_string());
+                    format!("{field} ({shape})")
+                })
+                .collect();
+            match required.as_slice() {
+                [] => "an object".to_string(),
+                [only] => format!("an object with {only}"),
+                [rest @ .., last] => format!("an object with {} and {last}", rest.join(", ")),
+            }
+        }
+        _ => "a value".to_string(),
+    }
+}
+
+/// A minimal value the schema accepts, holding only required fields: the
+/// first allowed value of an enum, "..." for free text.
+fn example_value(schema: &Value) -> Value {
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|allowed| allowed.first())
+    {
+        return first.clone();
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let mut example = serde_json::Map::new();
+            for field in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let value = properties
+                    .and_then(|properties| properties.get(field))
+                    .map(example_value)
+                    .unwrap_or(Value::Null);
+                example.insert(field.to_string(), value);
+            }
+            Value::Object(example)
+        }
+        Some("array") => json!([schema
+            .get("items")
+            .map(example_value)
+            .unwrap_or(Value::Null)]),
+        Some("integer") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+        Some("boolean") => json!(false),
+        _ => json!("..."),
+    }
 }
 
 fn to_value<T: serde::Serialize>(value: T) -> anyhow::Result<Value> {
@@ -2490,6 +2752,267 @@ mod tests {
             assert!(
                 error.contains("publish_intent"),
                 "{tool}: the refusal names the tool that takes an operation: {error}"
+            );
+        }
+    }
+
+    fn tool_error(result: &Value) -> String {
+        assert_eq!(result["isError"], true, "{result}");
+        result["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// An agent that lost the schema to a context summary sent everything but
+    /// `action`. 85 of these were seen in real transcripts, each answered with
+    /// a bare "missing field `action`". The call is still refused, and now the
+    /// refusal says what the field takes and to reload the schema.
+    #[tokio::test]
+    async fn record_assessment_without_action_says_what_action_takes() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files."
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.starts_with(
+                "INVALID_INPUT: record_assessment arguments rejected: missing required field `action`, one of \"proceeding\", \"rescoping\", \"waiting\", \"abandoning\" (What you will do next."
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains("Load the record_assessment tool schema again"),
+            "{error}"
+        );
+        assert!(!error.contains('\u{2014}'), "{error}");
+    }
+
+    #[tokio::test]
+    async fn claim_work_without_scopes_shows_the_shape_with_an_example() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "claim_work",
+            json!({ "agent_id": "agt_1", "intent_id": "int_1" }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.starts_with(
+                "INVALID_INPUT: claim_work arguments rejected: missing required field `scopes`, an array of at least 1, each an object with kind (one of \"symbol\", \"api\","
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(r#"and key (a string), for example [{"kind":"symbol","key":"..."}]"#),
+            "{error}"
+        );
+        assert!(
+            error.contains("Load the claim_work tool schema again"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_enum_value_names_the_value_and_the_allowed_ones() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files.",
+                "action": "proceed"
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.contains(
+                "`action` is \"proceed\", which is not one of \"proceeding\", \"rescoping\", \"waiting\", \"abandoning\""
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_and_mistyped_fields_are_named_by_their_path() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let cases = [
+            (
+                json!([{ "key": "src/mcp.rs" }]),
+                "missing required field `scopes[0].kind`, one of \"symbol\"",
+            ),
+            (
+                json!([{ "kind": "file" }]),
+                "missing required field `scopes[0].key`, a string (The name within that kind",
+            ),
+            (
+                json!("src/mcp.rs"),
+                "`scopes` must be an array of at least 1, each an object with kind",
+            ),
+        ];
+        for (scopes, expected) in cases {
+            let result = tools_call_result(
+                &service,
+                "claim_work",
+                json!({ "agent_id": "agt_1", "intent_id": "int_1", "scopes": scopes }),
+            )
+            .await;
+            let error = tool_error(&result);
+            assert!(error.contains(expected), "{scopes}: {error}");
+            assert!(error.ends_with("do not guess the arguments."), "{error}");
+        }
+
+        // Scope kinds are checked by the service, which names them already;
+        // the operation is a serde enum behind a flattened struct, where
+        // serde's own message names neither the field nor its position.
+        let result = tools_call_result(
+            &service,
+            "publish_intent",
+            json!({
+                "agent_id": "agt_1",
+                "task": "t",
+                "summary": "s",
+                "scopes": [
+                    { "kind": "file", "key": "src/a.rs", "operation": "modify" },
+                    { "kind": "file", "key": "src/b.rs", "operation": "edit" }
+                ]
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.contains(
+                "`scopes[1].operation` is \"edit\", which is not one of \"add\", \"extend\", \"modify\""
+            ),
+            "{error}"
+        );
+    }
+
+    /// A misnamed field is the usual reason a required one is missing, so the
+    /// refusal names it alongside the fields the tool does take.
+    #[tokio::test]
+    async fn a_misnamed_field_is_pointed_out_next_to_the_missing_one() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files.",
+                "next_action": "proceeding"
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(error.contains("missing required field `action`"), "{error}");
+        assert!(
+            error.contains("`next_action` is not in the schema, which takes "),
+            "{error}"
+        );
+    }
+
+    /// The explanation never turns a refusal into an acceptance: the same call
+    /// with the field supplied reaches the service, and the refused one stored
+    /// nothing.
+    #[tokio::test]
+    async fn explaining_a_refusal_does_not_loosen_validation() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = tools_call_result(&service, "register_agent", json!({ "name": "a" })).await
+            ["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let intent = tools_call_result(
+            &service,
+            "publish_intent",
+            json!({
+                "agent_id": agent,
+                "task": "t",
+                "summary": "Change the billing module",
+                "scopes": [{ "kind": "file", "key": "src/billing.rs", "operation": "modify" }]
+            }),
+        )
+        .await["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let refused = tools_call_result(
+            &service,
+            "claim_work",
+            json!({ "agent_id": agent, "intent_id": intent }),
+        )
+        .await;
+        assert!(tool_error(&refused).starts_with("INVALID_INPUT: claim_work"));
+        let unchanged = tools_call_result(&service, "get_intent", json!({ "id": intent })).await;
+        assert_eq!(
+            unchanged["structuredContent"]["intent"]["status"], "INTENT",
+            "{unchanged}"
+        );
+
+        let claimed = tools_call_result(
+            &service,
+            "claim_work",
+            json!({
+                "agent_id": agent,
+                "intent_id": intent,
+                "scopes": [{ "kind": "file", "key": "src/billing.rs" }]
+            }),
+        )
+        .await;
+        assert_eq!(claimed["isError"], false, "{claimed}");
+    }
+
+    /// Every tool that takes required arguments explains an empty call in its
+    /// own name, field by field. This also catches a call site that passes the
+    /// wrong tool name to `parse`.
+    #[tokio::test]
+    async fn every_tool_explains_its_missing_required_fields() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        for tool in tool_catalog() {
+            let name = tool["name"].as_str().unwrap();
+            let required: Vec<&str> = tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if required.is_empty() {
+                continue;
+            }
+            let result = tools_call_result(&service, name, json!({})).await;
+            let error = tool_error(&result);
+            assert!(
+                error.starts_with(&format!("INVALID_INPUT: {name} arguments rejected: ")),
+                "{name}: {error}"
+            );
+            for field in required {
+                assert!(
+                    error.contains(&format!("missing required field `{field}`")),
+                    "{name} does not name {field}: {error}"
+                );
+            }
+            assert!(
+                error.contains(&format!("Load the {name} tool schema again")),
+                "{name}: {error}"
             );
         }
     }

@@ -63,6 +63,12 @@ Setup refuses to replace differing skill or MCP entries unless the human explici
 6. Claim the scopes. Claims are leased advice, never locks.
 7. Start the claimed work before implementation.
 
+Load Foremerge's tool schemas before the first call, and again after a context
+summary: tools/list, or your client's tool search. Do not rebuild arguments from
+memory. `record_assessment` requires `action` and `claim_work` requires `scopes`,
+and a guessed call is refused with `INVALID_INPUT`. That error names each field
+and what it takes; send what it names instead of guessing again.
+
 This applies before creating or changing any file meant to land in the
 repository, not only code: new files included, build and test output excluded.
 Plans, specs, runbooks, and other documents get the same steps, with `file:`
