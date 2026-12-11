@@ -304,6 +304,87 @@ fn publish_test_intent(
         .to_string()
 }
 
+/// Codex review of I-068: a retry is the same request, and whether an
+/// operation was declared or inferred is part of it. Republishing a plan with
+/// `=replace` written out used to return the earlier intent, still inferred,
+/// so its collision with another agent's declared extension stayed MEDIUM and
+/// could be accepted. Now it is new work with an asserted HIGH finding, while
+/// an identical inferred retry still returns the first intent.
+#[test]
+fn an_explicit_operation_is_not_a_retry_of_an_inferred_one() {
+    let repo = create_repo();
+    let extender = register_test_agent(&repo.root, "extender");
+    publish_test_intent(
+        &repo.root,
+        &extender,
+        "paypal",
+        "Add PayPal support to PaymentService",
+        "symbol:PaymentService=extend",
+    );
+    let replacer = register_test_agent(&repo.root, "replacer");
+    let summary = "Replace PaymentService with a Stripe client";
+    let publish = |scope: &str| {
+        cli_success(
+            &repo.root,
+            None,
+            [
+                "intent",
+                "publish",
+                "--agent",
+                replacer.as_str(),
+                "--task",
+                "stripe",
+                "--summary",
+                summary,
+                "--scope",
+                scope,
+            ],
+        )
+    };
+    let inferred = publish("symbol:PaymentService");
+    let first = inferred["data"]["intent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        inferred["data"]["intent"]["scopes"][0]["inferred"], true,
+        "{inferred}"
+    );
+    assert!(
+        inferred["data"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|conflict| conflict["severity"] != "HIGH"),
+        "an inferred operation never asserts: {inferred}"
+    );
+
+    // Control: the identical inferred request is a retry.
+    let retried = publish("symbol:PaymentService");
+    assert_eq!(retried["data"]["intent"]["id"], first.as_str(), "{retried}");
+
+    let explicit = publish("symbol:PaymentService=replace");
+    let second = explicit["data"]["intent"]["id"].as_str().unwrap();
+    assert_ne!(
+        second, first,
+        "a declared operation is new evidence: {explicit}"
+    );
+    assert!(
+        explicit["data"]["intent"]["scopes"][0]
+            .get("inferred")
+            .is_none(),
+        "{explicit}"
+    );
+    let high = explicit["data"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|conflict| conflict["severity"] == "HIGH")
+        .cloned()
+        .unwrap_or_else(|| panic!("the declared replacement asserts HIGH: {explicit}"));
+    assert_eq!(high["evidence"]["asserted"], true, "{high}");
+}
+
 fn claim_test_scope(cwd: &Path, agent_id: &str, intent_id: &str, scope: &str) -> Value {
     cli_success(
         cwd,
