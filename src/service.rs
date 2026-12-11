@@ -1603,11 +1603,17 @@ impl Foremerge {
             .or_else(|| agent.worktree.clone())
             .map(PathBuf::from)
             .unwrap_or(std::env::current_dir()?);
-        let snapshot = git::snapshot(&worktree).with_context(|| {
-            format!(
+        let snapshot = git::snapshot(&worktree).map_err(|error| {
+            let context = format!(
                 "snapshot worktree {}; ChangeSets require a Git worktree",
                 worktree.display()
-            )
+            );
+            // A path that is not a worktree is the caller's to fix, so its
+            // code stays in front where agents and the CLI read it.
+            match format!("{error:#}").strip_prefix("INVALID_INPUT: ") {
+                Some(cause) => anyhow::anyhow!("INVALID_INPUT: {context}: {cause}"),
+                None => error.context(context),
+            }
         })?;
         worktree = canonical_path(&snapshot.root);
         if let Some(registered_worktree) = agent.worktree.as_deref() {

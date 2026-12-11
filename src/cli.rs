@@ -878,8 +878,12 @@ pub fn run() {
                     &error,
                 );
                 if json_mode && !mcp_mode {
-                    let mut body =
-                        json!({ "code": error_code(&error), "message": format!("{error:#}") });
+                    // A confirmed defect has one code on every surface.
+                    let code = match &report {
+                        Some(report) if report.confirmed() => mcp::INTERNAL_ERROR.to_string(),
+                        _ => error_code(&error),
+                    };
+                    let mut body = json!({ "code": code, "message": format!("{error:#}") });
                     if let Some(report) = &report {
                         body["defect_report"] = report.to_json();
                     }

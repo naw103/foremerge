@@ -6642,6 +6642,7 @@ fn checked_defect_report<'a>(error: &'a Value, secrets: &[&str]) -> &'a str {
         .unwrap_or_else(|| panic!("no defect_report in {error}"));
     let hint = report["hint"].as_str().expect("a hint");
     assert!(hint.contains("do not file it yourself"), "{hint}");
+    assert_eq!(report["confirmed"], true, "{report}");
     let url = report["url"].as_str().expect("a url");
     assert!(url.starts_with(ISSUE_LINK), "{url}");
     assert!(url.contains("INTERNAL_ERROR"), "{url}");
@@ -6752,6 +6753,8 @@ fn an_internal_failure_offers_a_defect_report_with_nothing_from_the_ledger() {
     );
     assert!(!output.status.success());
     let failed = parse_cli_json(&output);
+    // A confirmed defect has one code on every surface.
+    assert_eq!(failed["error"]["code"], "INTERNAL_ERROR", "{failed}");
     let url = checked_defect_report(&failed["error"], &secrets);
     assert!(url.contains("intent%20publish"), "{url}");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6759,6 +6762,82 @@ fn an_internal_failure_offers_a_defect_report_with_nothing_from_the_ledger() {
 
     let refused = cli_failure(&repo.root, None, ["intent", "show", "int_missing"]);
     assert!(refused["error"].get("defect_report").is_none(), "{refused}");
+}
+
+/// Codex review of I-107: a ChangeSet pointed at a directory that is not a Git
+/// worktree is the caller's input to fix, not a defect. It is refused with
+/// `INVALID_INPUT` and no report, over MCP and the CLI, while the positive
+/// fixture above still gets one.
+#[test]
+fn a_changeset_outside_a_worktree_is_invalid_input_without_a_defect_report() {
+    let repo = create_repo();
+    let (agent, intent) = start_work_with_summary(
+        &repo.root,
+        "plain-directory-agent",
+        "Change Ledger",
+        &["symbol:Ledger=modify"],
+    );
+    let plain = tempfile::tempdir().expect("create a directory outside any repository");
+    let plain_path = plain.path().to_string_lossy().into_owned();
+
+    let responses = mcp_exchange(
+        &repo.root,
+        None,
+        &[
+            initialize_with(json!("2025-11-25")),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "publish_changeset",
+                    "arguments": {
+                        "agent_id": agent,
+                        "intent_id": intent,
+                        "summary": "Change Ledger",
+                        "worktree": plain_path
+                    }
+                }
+            }),
+        ],
+    );
+    let refused = &responses[1]["result"];
+    assert_eq!(refused["isError"], true, "{refused}");
+    let error = &refused["structuredContent"];
+    let message = error["error"].as_str().expect("error text");
+    assert!(
+        message.starts_with("INVALID_INPUT:") && message.contains("is not inside a Git worktree"),
+        "{error}"
+    );
+    assert!(error.get("defect_report").is_none(), "{error}");
+    assert!(error.get("code").is_none(), "{error}");
+    let text = refused["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    assert!(!text.contains(ISSUE_LINK), "{text}");
+
+    let output = cli_output(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "publish",
+            "--agent",
+            agent.as_str(),
+            "--intent",
+            intent.as_str(),
+            "--summary",
+            "Change Ledger",
+            "--worktree",
+            plain_path.as_str(),
+        ],
+    );
+    assert!(!output.status.success());
+    let failed = parse_cli_json(&output);
+    assert_eq!(failed["error"]["code"], "INVALID_INPUT", "{failed}");
+    assert!(failed["error"].get("defect_report").is_none(), "{failed}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(ISSUE_LINK), "{stderr}");
 }
 
 #[test]
@@ -6799,6 +6878,8 @@ fn a_store_that_fails_to_open_through_a_defect_offers_a_defect_report() {
         "{instructions}"
     );
     let failed = &responses[1]["result"]["structuredContent"];
+    // A confirmed defect has one code on every surface, here too.
+    assert_eq!(failed["code"], "INTERNAL_ERROR", "{failed}");
     let url = checked_defect_report(failed, &secrets);
     assert!(url.contains("CLI%20command%3A%20mcp%0A"), "{url}");
     assert!(instructions.ends_with(url), "{instructions}");

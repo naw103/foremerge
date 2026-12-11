@@ -115,9 +115,10 @@ pub struct StoreUnavailable {
     /// [`run_stdio_recovering`] does and [`run_stdio_unavailable`] does not.
     /// It changes what the instructions and the remedy promise.
     recovers: bool,
-    /// Set when the store failed to open for a reason that is Foremerge's own
-    /// defect rather than the operator's to fix.
-    defect_report: Option<DefectReport>,
+    /// Set when the store failed to open for a reason that is, or may be,
+    /// Foremerge's own defect rather than the operator's to fix. Boxed, so the
+    /// error every open returns stays small.
+    defect_report: Option<Box<DefectReport>>,
 }
 
 impl StoreUnavailable {
@@ -140,7 +141,17 @@ impl StoreUnavailable {
     /// opened, is Foremerge's own failure. Operator states such as
     /// `MIGRATION_REQUIRED` and a locked or unreadable ledger get none.
     pub fn with_defect_report(mut self, error: &anyhow::Error) -> Self {
-        self.defect_report = DefectReport::for_error(ReportSurface::CliCommand, "mcp", error);
+        self.defect_report =
+            DefectReport::for_error(ReportSurface::CliCommand, "mcp", error).map(Box::new);
+        // A confirmed defect has one code on every surface.
+        if self
+            .defect_report
+            .as_ref()
+            .is_some_and(|report| report.confirmed())
+        {
+            self.code = INTERNAL_ERROR.to_string();
+            self.remedy = remedy(&self.code, self.recovers);
+        }
         self
     }
 
@@ -370,8 +381,13 @@ pub(crate) const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
 /// Where a defect report opens a new issue.
 const ISSUE_TRACKER: &str = "https://github.com/naw103/foremerge/issues/new";
 
-/// What a defect report tells whoever meets the failure, agent or person.
+/// What a defect report tells whoever meets a confirmed failure of
+/// Foremerge, agent or person.
 pub(crate) const DEFECT_REPORT_HINT: &str = "This is a defect in Foremerge, not a refusal: tell the user and offer them this prefilled issue link, which holds only the version, error code, command, OS and architecture; do not file it yourself.";
+
+/// What a report tells them about an error nothing anticipated, which may be
+/// Foremerge's or may come from input or a machine state no code names yet.
+pub(crate) const POSSIBLE_DEFECT_HINT: &str = "Foremerge did not expect this error. If the input and the machine look right, it may be a defect in Foremerge: tell the user and offer them this prefilled issue link, which holds only the version, command, OS and architecture; do not file it yourself.";
 
 /// Where a defect was met, which the report names beside the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +408,10 @@ pub(crate) enum ReportSurface {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DefectReport {
     url: String,
+    /// True for a confirmed failure of Foremerge, reported as
+    /// [`INTERNAL_ERROR`]. False for an error nothing anticipated, which may
+    /// be Foremerge's: the hint says so instead of asserting a defect.
+    confirmed: bool,
 }
 
 impl DefectReport {
@@ -402,10 +422,10 @@ impl DefectReport {
         command: &str,
         error: &anyhow::Error,
     ) -> Option<Self> {
-        is_defect(error).then(|| Self::new(surface, command, INTERNAL_ERROR))
+        fault(error).map(|fault| Self::new(surface, command, fault == Fault::Confirmed))
     }
 
-    fn new(surface: ReportSurface, command: &str, code: &str) -> Self {
+    fn new(surface: ReportSurface, command: &str, confirmed: bool) -> Self {
         let version = crate::db::build_label();
         // Callers pass a tool or subcommand name, never input. Anything else is
         // replaced whole rather than cleaned, so no part of it reaches the link.
@@ -423,9 +443,21 @@ impl DefectReport {
         };
         let os = std::env::consts::OS;
         let arch = std::env::consts::ARCH;
-        let title = format!("{code} in {command} (Foremerge {version})");
+        let (title, failed, code) = if confirmed {
+            (
+                format!("{INTERNAL_ERROR} in {command} (Foremerge {version})"),
+                "Foremerge failed with an internal error.",
+                INTERNAL_ERROR,
+            )
+        } else {
+            (
+                format!("Unexpected error in {command} (Foremerge {version})"),
+                "Foremerge failed with an error it did not expect. It may be a defect.",
+                "none",
+            )
+        };
         let body = format!(
-            "Foremerge failed with an internal error.\n\n\
+            "{failed}\n\n\
              - Version: {version}\n\
              - Error code: {code}\n\
              - {label}: {command}\n\
@@ -439,46 +471,73 @@ impl DefectReport {
                 percent_encode(&title),
                 percent_encode(&body)
             ),
+            confirmed,
         }
     }
 
-    /// The report as a JSON field value: the hint and the link.
+    /// Whether the failure is confirmed as Foremerge's own.
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    fn hint(&self) -> &'static str {
+        if self.confirmed {
+            DEFECT_REPORT_HINT
+        } else {
+            POSSIBLE_DEFECT_HINT
+        }
+    }
+
+    /// The report as a JSON field value: the hint, the link and whether the
+    /// defect is confirmed.
     pub(crate) fn to_json(&self) -> Value {
-        json!({ "hint": DEFECT_REPORT_HINT, "url": self.url })
+        json!({ "hint": self.hint(), "url": self.url, "confirmed": self.confirmed })
     }
 
     /// The report as one line of prose for a log or the MCP instructions.
     pub(crate) fn text(&self) -> String {
-        format!("{DEFECT_REPORT_HINT} {}", self.url)
+        format!("{} {}", self.hint(), self.url)
     }
 }
 
-/// Whether `error` is Foremerge's own failure.
+/// How sure Foremerge is that a failure is its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// An [`INTERNAL_ERROR`], or a statement SQLite refused for a reason that
+    /// is not the database file or the machine.
+    Confirmed,
+    /// An error no code anticipated and no recognized cause explains. It may
+    /// be Foremerge's, or input or a machine state nothing names yet.
+    Possible,
+}
+
+/// Whether `error` is Foremerge's own failure, and how sure that is.
 ///
 /// Every refusal and operator state carries a typed code, such as
 /// `INVALID_INPUT` or `MIGRATION_REQUIRED`, and none of them is a defect; only
-/// [`INTERNAL_ERROR`] is. An error with no typed code is one nothing
-/// anticipated, so it is a defect too, unless its cause is the machine (a file
-/// or a program that could not be used, a locked, read-only, full or damaged
-/// database, an unreachable daemon) or input that did not parse. The first
-/// cause recognized along the chain decides.
-fn is_defect(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}");
-    if let Some(code) = typed_code(&message) {
-        return code == INTERNAL_ERROR;
-    }
+/// [`INTERNAL_ERROR`] is. A code counts at any layer of the chain, so context
+/// added around a refusal does not turn it into a defect. A failure whose
+/// cause is the machine (a file or a program that could not be used, a
+/// locked, read-only, full or damaged database, an unreachable daemon) or input
+/// that did not parse is none either. The first layer recognized decides. What
+/// is left is possible, never confirmed: nothing anticipated it, which does not
+/// prove whose it is.
+fn fault(error: &anyhow::Error) -> Option<Fault> {
     for cause in error.chain() {
+        if let Some(code) = typed_code(&cause.to_string()) {
+            return (code == INTERNAL_ERROR).then_some(Fault::Confirmed);
+        }
         if let Some(sqlite) = cause.downcast_ref::<rusqlite::Error>() {
-            return !sqlite_environment(sqlite);
+            return (!sqlite_environment(sqlite)).then_some(Fault::Confirmed);
         }
         if cause.is::<std::io::Error>()
             || cause.is::<serde_json::Error>()
             || cause.is::<reqwest::Error>()
         {
-            return false;
+            return None;
         }
     }
-    true
+    Some(Fault::Possible)
 }
 
 /// The typed code an error message starts with, as the CLI and the JSON API
@@ -538,12 +597,15 @@ fn percent_encode(text: &str) -> String {
     encoded
 }
 
-/// A failed tool call's result: the error, and for Foremerge's own failures
-/// the code and a defect report.
+/// A failed tool call's result: the error, and for a failure that is or may
+/// be Foremerge's own a defect report, with [`INTERNAL_ERROR`] as the code
+/// when it is confirmed.
 fn tool_error(tool: &str, error: &anyhow::Error) -> Value {
     let mut body = json!({ "error": format!("{error:#}") });
     if let Some(report) = DefectReport::for_error(ReportSurface::McpTool, tool, error) {
-        body["code"] = json!(INTERNAL_ERROR);
+        if report.confirmed() {
+            body["code"] = json!(INTERNAL_ERROR);
+        }
         body["defect_report"] = report.to_json();
     }
     body
@@ -686,13 +748,16 @@ impl Recovery {
     ) -> Option<Foremerge> {
         self.opening = None;
         let (finished_at, outcome) = joined.unwrap_or_else(|error| {
+            // An attempt that panicked is Foremerge's own failure.
+            let panicked = error.is_panic();
             let stopped = StoreUnavailable {
-                code: "ERROR".to_string(),
+                code: if panicked { INTERNAL_ERROR } else { "ERROR" }.to_string(),
                 message: format!("the attempt to open the coordination ledger stopped: {error}"),
                 database: self.failure.database.clone(),
                 remedy: String::new(),
                 recovers: false,
-                defect_report: None,
+                defect_report: panicked
+                    .then(|| Box::new(DefectReport::new(ReportSurface::CliCommand, "mcp", true))),
             };
             (Instant::now(), Err(stopped))
         });
@@ -1633,7 +1698,13 @@ where
 {
     tokio::task::spawn_blocking(operation)
         .await
-        .map_err(|error| anyhow::anyhow!("blocking coordinator operation failed: {error}"))?
+        .map_err(|error| {
+            if error.is_panic() {
+                anyhow::anyhow!("INTERNAL_ERROR: blocking coordinator operation panicked: {error}")
+            } else {
+                anyhow::anyhow!("blocking coordinator operation failed: {error}")
+            }
+        })?
 }
 
 /// Deserializes a tool's arguments, and when they are refused, says what to
@@ -3972,7 +4043,7 @@ mod tests {
 
     #[test]
     fn a_defect_report_holds_only_the_version_code_command_and_platform() {
-        let report = DefectReport::new(ReportSurface::McpTool, "publish_intent", INTERNAL_ERROR);
+        let report = DefectReport::new(ReportSurface::McpTool, "publish_intent", true);
         let (title, body) = report_fields(&report);
         let version = crate::db::build_label();
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -3994,7 +4065,7 @@ mod tests {
             )
         );
 
-        let cli = DefectReport::new(ReportSurface::CliCommand, "intent publish", INTERNAL_ERROR);
+        let cli = DefectReport::new(ReportSurface::CliCommand, "intent publish", true);
         let (title, body) = report_fields(&cli);
         assert!(title.contains("in intent publish"), "{title}");
         assert!(body.contains("- CLI command: intent publish\n"), "{body}");
@@ -4005,7 +4076,24 @@ mod tests {
         assert!(!text.contains('\u{2014}'), "{text}");
         assert_eq!(
             cli.to_json(),
-            json!({ "hint": DEFECT_REPORT_HINT, "url": cli.url })
+            json!({ "hint": DEFECT_REPORT_HINT, "url": cli.url, "confirmed": true })
+        );
+
+        // Codex review of I-107: an error nothing anticipated is reported as
+        // possible, never as a confirmed defect, and names no code.
+        let possible = DefectReport::new(ReportSurface::McpTool, "publish_changeset", false);
+        let (title, body) = report_fields(&possible);
+        assert_eq!(
+            title,
+            format!("Unexpected error in publish_changeset (Foremerge {version})")
+        );
+        assert!(body.contains("It may be a defect.") && body.contains("- Error code: none\n"));
+        assert!(!body.contains("INTERNAL_ERROR"), "{body}");
+        assert!(possible.text().starts_with(POSSIBLE_DEFECT_HINT));
+        assert!(!POSSIBLE_DEFECT_HINT.contains("This is a defect"));
+        assert_eq!(
+            possible.to_json(),
+            json!({ "hint": POSSIBLE_DEFECT_HINT, "url": possible.url, "confirmed": false })
         );
     }
 
@@ -4118,17 +4206,43 @@ mod tests {
 
         // Foremerge's own failures.
         assert!(is_reported(&anyhow::anyhow!("INTERNAL_ERROR: broken")));
-        assert!(is_reported(&anyhow::anyhow!(
-            "blocking coordinator operation failed: task 7 panicked"
-        )));
-        assert!(is_reported(
-            &sqlite_failure(rusqlite::ffi::SQLITE_ERROR, "no such column: precise_scope")
-                .context("query intents")
-        ));
-        assert!(is_reported(&sqlite_failure(
-            rusqlite::ffi::SQLITE_CONSTRAINT,
-            "FOREIGN KEY constraint failed"
-        )));
+        assert_eq!(
+            fault(&anyhow::anyhow!(
+                "INTERNAL_ERROR: blocking coordinator operation panicked: task 7 panicked"
+            )),
+            Some(Fault::Confirmed)
+        );
+        assert_eq!(
+            fault(
+                &sqlite_failure(rusqlite::ffi::SQLITE_ERROR, "no such column: precise_scope")
+                    .context("query intents")
+            ),
+            Some(Fault::Confirmed)
+        );
+        assert_eq!(
+            fault(&sqlite_failure(
+                rusqlite::ffi::SQLITE_CONSTRAINT,
+                "FOREIGN KEY constraint failed"
+            )),
+            Some(Fault::Confirmed)
+        );
+
+        // Codex review of I-107: what nothing anticipated is possible, not
+        // confirmed, and a typed refusal wrapped in untyped context is still a
+        // refusal.
+        assert_eq!(
+            fault(&anyhow::anyhow!("git status failed with status 128")),
+            Some(Fault::Possible)
+        );
+        let wrapped = anyhow::anyhow!("INVALID_INPUT: /tmp/plain is not inside a Git worktree")
+            .context("snapshot worktree /tmp/plain");
+        assert_eq!(fault(&wrapped), None);
+        let wrapped_defect =
+            anyhow::anyhow!("INTERNAL_ERROR: broken").context("publish the ChangeSet");
+        assert_eq!(fault(&wrapped_defect), Some(Fault::Confirmed));
+        let not_a_worktree = crate::git::discover(tempfile::tempdir().unwrap().path())
+            .expect_err("an empty directory is not a worktree");
+        assert_eq!(fault(&not_a_worktree), None, "{not_a_worktree:#}");
     }
 
     #[tokio::test]

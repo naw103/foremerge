@@ -161,8 +161,12 @@ pub fn repository_marker_exists(start: impl AsRef<Path>) -> bool {
 
 pub fn discover(start: impl AsRef<Path>) -> Result<RepoContext> {
     let start = start.as_ref();
-    let root = git_output(start, &["rev-parse", "--show-toplevel"])
-        .context("not inside a Git worktree")?;
+    let root = git_output(start, &["rev-parse", "--show-toplevel"]).with_context(|| {
+        format!(
+            "INVALID_INPUT: {} is not inside a Git worktree",
+            start.display()
+        )
+    })?;
     let common = git_output(
         start,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

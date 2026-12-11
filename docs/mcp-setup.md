@@ -730,20 +730,37 @@ a server that recovered from an unavailable start, too.
 
 ### An error carries `defect_report`
 
-Foremerge itself failed: the error has no typed code and does not trace back to
-the machine (a file or permission, a locked, read-only or damaged database, an
-unreachable daemon) or to arguments that did not parse. Such a tool result
-carries `"code": "INTERNAL_ERROR"` and `defect_report`, a `--json` CLI error
-carries `defect_report` in `error`, and a server that could not open its store
-for such a reason adds `defect_report` to every tool result and the report to
-its instructions. `defect_report`
-holds a `hint` and a `url`, which the CLI also prints to stderr: the `url` opens
-a prefilled `naw103/foremerge` issue whose title and body name only the
-Foremerge version, the code, the MCP tool or CLI command name, and the OS and
-architecture. The error message, paths, repository names,
-ids, scope keys, summaries and everything else from the ledger stay out of it.
-Nothing is sent unless you open the link and submit the issue, and the skill
-tells agents to offer you the link rather than file it.
+Foremerge failed, or may have. A tool result carries `defect_report`, a
+`--json` CLI error carries it in `error`, and a server that could not open its
+store for such a reason adds it to every tool result and its report to its
+instructions. `defect_report` holds a `hint`, a `url` and `confirmed`; the CLI
+also prints the hint and link to stderr.
+
+- `confirmed: true` is Foremerge's own failure: an `INTERNAL_ERROR`, a panic,
+  or a SQL statement SQLite refused for a reason that is not the database file
+  or the machine. Its code is `INTERNAL_ERROR` in the tool result, the CLI
+  error and the unavailable server alike.
+- `confirmed: false` is an error with no typed code that does not trace back
+  to the machine (a file or permission, a locked, read-only or damaged
+  database, an unreachable daemon) or to arguments that did not parse. Nothing
+  anticipated it, which does not prove it is Foremerge's, so check the input
+  and the machine first.
+
+A refusal with a typed code, such as `INVALID_INPUT` for a path that is not
+inside a Git worktree, never carries a report.
+
+The `url` opens a prefilled `naw103/foremerge` issue whose title and body name
+only the Foremerge version, the code (none for an unconfirmed report), the MCP
+tool or CLI command name, and the OS and architecture. The error message,
+paths, repository names, ids, scope keys, summaries and everything else from
+the ledger stay out of it. Opening the link sends those fields to GitHub in
+its address, and submitting the issue publishes it; the skill tells agents to
+offer you the link rather than file it. The error text itself is not cleaned
+and can name paths and ledger content, so read it before pasting any of it
+into a public issue.
+
+HTTP API errors (`500` with `INTERNAL_ERROR`), findings `doctor` returns as
+data, and a panic outside a coordinator task do not carry a report.
 
 ### Agents cannot see each other's work
 
