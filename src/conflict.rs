@@ -933,17 +933,54 @@ fn severity_for(overlap: &DeclaredOverlap) -> &'static str {
     }
 }
 
+/// How strongly one overlap should be reported, for choosing between overlaps
+/// that share a scope pair: a HIGH it would store first, then whether it is
+/// asserted, then its severity and score. The direction of the pair breaks a
+/// tie, so the choice never depends on input order.
+fn overlap_strength(overlap: &DeclaredOverlap) -> (u8, bool, u8, u64, String, String) {
+    let rank = |severity: &str| match severity {
+        "HIGH" => 2,
+        "MEDIUM" => 1,
+        _ => 0,
+    };
+    let severity = severity_for(overlap);
+    (
+        u8::from(severity == "HIGH"),
+        overlap.asserted,
+        rank(severity),
+        (overlap.score.clamp(0.0, 1.0) * 1_000_000.0).round() as u64,
+        overlap.source.scope.precise(),
+        overlap.target.scope.precise(),
+    )
+}
+
 pub fn detect_pair(source: &IntentCandidate, target: &IntentCandidate) -> Vec<Conflict> {
     let mut results = Vec::new();
     let overlaps = declared_overlaps(&source.scopes, &target.scopes);
 
     // Report the strongest interaction per canonical scope pair, so an intent
     // declaring several related scopes does not produce a wall of findings.
-    let mut reported: HashSet<(String, String)> = HashSet::new();
+    // The strongest, not the first: two containment overlaps seen from
+    // opposite sides (this intent's class over the other's method, and the
+    // other's class over this one's method) share a pair key, and only one may
+    // be asserted. Taking the first made the stored severity, and so
+    // acceptance, depend on the order the scopes were listed in.
+    let mut kept: Vec<&DeclaredOverlap> = Vec::new();
+    let mut kept_at: HashMap<(String, String), usize> = HashMap::new();
     for overlap in &overlaps {
-        if !reported.insert(overlap.pair_key()) {
-            continue;
+        match kept_at.get(&overlap.pair_key()) {
+            None => {
+                kept_at.insert(overlap.pair_key(), kept.len());
+                kept.push(overlap);
+            }
+            Some(&index) => {
+                if overlap_strength(overlap) > overlap_strength(kept[index]) {
+                    kept[index] = overlap;
+                }
+            }
         }
+    }
+    for overlap in kept {
         let rule = match overlap.interaction {
             Interaction::DestructiveVsAdditive => "FM-C001",
             Interaction::DivergentRewrite => "FM-C002",
@@ -1972,6 +2009,88 @@ mod tests {
         assert_eq!(on_post[0].severity, "HIGH");
         assert_eq!(on_post[0].evidence["asserted"], true);
         assert_eq!(on_post[1].severity, "MEDIUM");
+    }
+
+    /// Two containment overlaps seen from opposite sides, A's class over B's
+    /// method and B's class over A's method, share one scope pair. When only
+    /// the second is asserted, it must win whatever order either intent listed
+    /// its scopes in, and whichever intent publishes first: picking by order
+    /// once stored MEDIUM for one permutation and let acceptance through.
+    #[test]
+    fn an_asserted_containment_survives_every_scope_order() {
+        let a_scopes = [
+            ScopeClaim::inferred(scope("symbol:Ledger"), Operation::Modify),
+            claim("symbol:Ledger::post", Operation::Modify),
+        ];
+        let b_scopes = [
+            ScopeClaim::inferred(scope("symbol:Ledger::post"), Operation::Modify),
+            claim("symbol:Ledger", Operation::Remove),
+        ];
+        let orders = |scopes: &[ScopeClaim; 2]| {
+            [
+                vec![scopes[0].clone(), scopes[1].clone()],
+                vec![scopes[1].clone(), scopes[0].clone()],
+            ]
+        };
+        for a_order in orders(&a_scopes) {
+            for b_order in orders(&b_scopes) {
+                let a = candidate("a", "Post entries", a_order.clone());
+                let b = candidate("b", "Retire the old type", b_order.clone());
+                for (source, target) in [(&a, &b), (&b, &a)] {
+                    let conflicts = detect_pair(source, target);
+                    let first_on_post = conflicts
+                        .iter()
+                        .find(|conflict| {
+                            conflict.kind == "destructive_vs_additive"
+                                && conflict.scope.as_ref().map(Scope::precise)
+                                    == Some("symbol:ledger::post".to_string())
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "no destructive finding on the method for {} then {}: {conflicts:?}",
+                                source.id, target.id
+                            )
+                        });
+                    assert_eq!(
+                        (
+                            first_on_post.severity.as_str(),
+                            &first_on_post.evidence["asserted"]
+                        ),
+                        ("HIGH", &json!(true)),
+                        "{} then {}, scopes {a_order:?} / {b_order:?}",
+                        source.id,
+                        target.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Control: the same shapes against an unrelated class never reach HIGH,
+    /// in any order.
+    #[test]
+    fn an_unrelated_class_stays_below_high_in_every_scope_order() {
+        let a_scopes = [
+            ScopeClaim::inferred(scope("symbol:Ledger"), Operation::Modify),
+            claim("symbol:Ledger::post", Operation::Modify),
+        ];
+        let b_scopes = [
+            ScopeClaim::inferred(scope("symbol:Journal::post"), Operation::Modify),
+            claim("symbol:Journal", Operation::Remove),
+        ];
+        for a_order in [a_scopes.to_vec(), a_scopes.iter().rev().cloned().collect()] {
+            for b_order in [b_scopes.to_vec(), b_scopes.iter().rev().cloned().collect()] {
+                let a = candidate("a", "Post entries", a_order.clone());
+                let b = candidate("b", "Retire the old type", b_order);
+                for (source, target) in [(&a, &b), (&b, &a)] {
+                    let conflicts = detect_pair(source, target);
+                    assert!(
+                        conflicts.iter().all(|conflict| conflict.severity != "HIGH"),
+                        "{conflicts:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// I-095: one shared file against five copies of it is one view, the

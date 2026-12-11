@@ -642,6 +642,10 @@ components:
       properties:
         scope:
           $ref: '#/components/schemas/Scope'
+          description: >
+            Your declared scope. For a containment match it is the scope
+            inside the container (the class member, or the file), whichever
+            intent declared it.
         your_operation:
           $ref: '#/components/schemas/Operation'
         their_operation:
@@ -650,6 +654,15 @@ components:
           $ref: '#/components/schemas/Interaction'
         asserted:
           type: boolean
+          description: >
+            False when either operation was inferred from prose, when the
+            scopes matched only loosely, or when a containment match's
+            container is not being destroyed.
+        contained_in:
+          $ref: '#/components/schemas/Scope'
+          description: >
+            Present only for a containment match: the declared class or
+            directory that contains scope. Either intent may have declared it.
     RelatedWork:
       type: object
       description: >
