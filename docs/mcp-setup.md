@@ -596,10 +596,14 @@ the session is not coordinated with other agents.
 
 Most fixes need no restart. While the store is unavailable, the server tries it
 again when a Foremerge tool is called, at most once a second, the same way it
-tried at startup, and the first call that finds it open is served normally, as
-is every call after it. The stderr log records the recovery. A retry never
-creates the store and never migrates it, so it only finds what `foremerge
-init` or `foremerge ledger migrate --yes` has left there. Each refusal carries
+tried at startup, and the first eligible call that finds it open is served
+normally, as is every call after it; a call within a second of the last attempt
+still gets that attempt's answer. The stderr log records the recovery. A retry
+never migrates the store, and never creates the repository's default ledger: it
+is opened only if it exists, so one moved or deleted while the server looks at
+it is refused, never recreated empty, and the server only finds what
+`foremerge init` or `foremerge ledger migrate --yes` has left there. A server
+started with an explicit `--database` opens that path as other commands do. Each refusal carries
 the reason from the newest attempt, so the code can change as the cause does.
 An attempt queued behind another process's write lock can wait up to ten
 seconds; a call waits for it at most two, then answers `ERROR` with a message
