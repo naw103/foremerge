@@ -1,15 +1,22 @@
 use crate::checks;
+use crate::cloud::{self, CloudEnqueueRequest, CloudMutationAttempt, RoutedMutationAttempt};
 use crate::conflict::{self, IntentCandidate};
 use crate::db::Store;
 use crate::git;
 use crate::model::*;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use foremerge_core::{
+    MAX_COORDINATION_MESSAGE_IDS, conflict_resolution_proposal_digest, normalize_publish_scopes,
+    plan_conflict_coordination, plan_conflict_lifecycle, plan_conflict_resolution,
+    plan_conflict_resolution_approval,
+};
+use foremerge_protocol::sync::Command as CloudCommand;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -219,10 +226,26 @@ impl Foremerge {
     }
 
     pub fn register_agent(&self, request: RegisterAgentRequest) -> Result<RegisterAgentOutcome> {
+        Ok(self.register_agent_attempt(request, false)?.local)
+    }
+
+    pub(crate) fn register_agent_publish_through(
+        &self,
+        request: RegisterAgentRequest,
+    ) -> Result<CloudMutationAttempt<RegisterAgentOutcome>> {
+        self.register_agent_attempt(request, true)
+    }
+
+    fn register_agent_attempt(
+        &self,
+        mut request: RegisterAgentRequest,
+        publish_through: bool,
+    ) -> Result<CloudMutationAttempt<RegisterAgentOutcome>> {
         let name = request.name.trim();
         if name.is_empty() {
             bail!("INVALID_INPUT: agent name cannot be empty");
         }
+        let agent_id = entity_id(request.agent_id.take(), "agt", "agent_id")?;
         let worktree = request.worktree.as_deref().map(PathBuf::from);
         let repo = worktree
             .as_deref()
@@ -240,16 +263,17 @@ impl Foremerge {
             .map(|value| canonical_path(&value.root).to_string_lossy().into_owned());
         let now = Utc::now().to_rfc3339();
         let agent = Agent {
-            id: id("agt"),
+            id: agent_id,
             name: name.to_string(),
-            model: request.model,
-            capabilities: request.capabilities,
-            worktree: normalized_worktree,
+            model: request.model.clone(),
+            capabilities: request.capabilities.clone(),
+            worktree: normalized_worktree.clone(),
             git_branch: repo.as_ref().and_then(|value| value.branch.clone()),
             git_head: repo.as_ref().and_then(|value| value.head.clone()),
             status: "ACTIVE".to_string(),
             registered_at: now.clone(),
         };
+        let command_request = cloud_register_agent_request(&agent);
 
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
@@ -316,20 +340,53 @@ impl Foremerge {
             Some(&agent.id),
             &serde_json::to_value(&agent)?,
         )?;
+        let enqueued = if publish_through {
+            cloud::enqueue_linked_command_tx(
+                &tx,
+                CloudEnqueueRequest {
+                    command: CloudCommand::RegisterAgent(command_request),
+                    correlation_id: None,
+                    causation_id: None,
+                },
+            )?
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(RegisterAgentOutcome { agent, warnings })
+        Ok(CloudMutationAttempt {
+            local: RegisterAgentOutcome { agent, warnings },
+            enqueued,
+        })
     }
 
-    pub fn publish_intent(
+    pub fn publish_intent(&self, request: PublishIntentRequest) -> Result<PublishIntentOutcome> {
+        Ok(self.publish_intent_attempt(request, false)?.local)
+    }
+
+    pub(crate) fn publish_intent_publish_through(
+        &self,
+        request: PublishIntentRequest,
+    ) -> Result<CloudMutationAttempt<PublishIntentOutcome>> {
+        self.publish_intent_attempt(request, true)
+    }
+
+    fn publish_intent_attempt(
         &self,
         mut request: PublishIntentRequest,
-    ) -> Result<PublishIntentOutcome> {
+        publish_through: bool,
+    ) -> Result<CloudMutationAttempt<PublishIntentOutcome>> {
         if request.task.trim().is_empty() || request.summary.trim().is_empty() {
             bail!("INVALID_INPUT: task and summary are required");
         }
         if !request.metadata.is_object() {
             bail!("INVALID_INPUT: intent metadata must be a JSON object");
         }
+        let intent_id = entity_id(request.intent_id.take(), "int", "intent_id")?;
+        let requested_task_id = request
+            .task_id
+            .take()
+            .map(|value| entity_id(Some(value), "tsk", "task_id"))
+            .transpose()?;
         request.scopes = normalize_scopes(request.scopes)?;
         request.depends_on = normalize_dependencies(request.depends_on);
         // Read before the store lock is taken, because it runs Git.
@@ -355,9 +412,19 @@ impl Foremerge {
             None => None,
         };
         let task_id = match existing_task_id {
-            Some(value) => value,
+            Some(value) => {
+                if requested_task_id
+                    .as_deref()
+                    .is_some_and(|requested| requested != value)
+                {
+                    bail!(
+                        "INVALID_INPUT: task_id does not match the existing task with the same title"
+                    );
+                }
+                value
+            }
             None => {
-                let value = id("tsk");
+                let value = requested_task_id.unwrap_or_else(|| id("tsk"));
                 tx.execute(
                     "INSERT INTO tasks(id, task_key, title, created_by_agent_id, created_at)
                      VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -379,8 +446,12 @@ impl Foremerge {
                 );
                 existing
             }
-            None => insert_intent(&tx, &agent, &task_id, request, base_commit, &now)?,
+            None => insert_intent(&tx, &agent, &task_id, intent_id, request, base_commit, &now)?,
         };
+        // A retry returns the stored intent, which was already enqueued.
+        let command_request = repeat
+            .is_none()
+            .then(|| cloud_publish_intent_request(&intent));
 
         let source = IntentCandidate {
             id: intent.id.clone(),
@@ -488,6 +559,17 @@ impl Foremerge {
         warnings.extend(operation_in_key_warnings(
             intent.scopes.iter().map(|claim| &claim.scope),
         ));
+        let enqueued = match command_request {
+            Some(command_request) if publish_through => cloud::enqueue_linked_command_tx(
+                &tx,
+                CloudEnqueueRequest {
+                    command: CloudCommand::PublishIntent(command_request),
+                    correlation_id: Some(intent.id.clone()),
+                    causation_id: None,
+                },
+            )?,
+            _ => None,
+        };
         tx.commit()?;
         let stopped = set_aside.len();
         let assessment_required = related_work.len() > stopped;
@@ -516,13 +598,16 @@ impl Foremerge {
             );
         }
         let next = (!steps.is_empty()).then(|| steps.join(" "));
-        Ok(PublishIntentOutcome {
-            intent,
-            conflicts,
-            related_work,
-            assessment_required,
-            next,
-            warnings,
+        Ok(CloudMutationAttempt {
+            local: PublishIntentOutcome {
+                intent,
+                conflicts,
+                related_work,
+                assessment_required,
+                next,
+                warnings,
+            },
+            enqueued,
         })
     }
 
@@ -582,6 +667,14 @@ impl Foremerge {
         let lost = adoption_from(&tx, intent_id, &agent.id)?
             .map(|adoption| format!(" {}", adoption.sentence()))
             .unwrap_or_default();
+        // Cloud records an intent's owner, and has no operation yet for
+        // handing one over; changed here, the owner would no longer match the
+        // copy Cloud holds or the publication still queued for it.
+        if intent_shared_through_cloud(&tx, intent_id)? {
+            bail!(
+                "CLOUD_SHARED_INTENT: intent {intent_id} is shared through Foremerge Cloud, which cannot hand an intent to another agent yet; discard it and publish the work again under the new agent"
+            );
+        }
         // `INTENT` is adoptable even though `status` never calls it stranded.
         // The two answer different questions: `stranded` flags work that reads
         // as in progress while nothing holds it, which an unclaimed intent
@@ -2541,6 +2634,37 @@ impl Foremerge {
         let now = Utc::now().to_rfc3339();
         if high > 0 && request.allow_high_conflicts {
             if let Some(reason) = request.override_reason.as_deref() {
+                let projected_conflict: Option<String> = tx
+                    .query_row(
+                        "SELECT alias.local_conflict_id
+                         FROM cloud_conflict_aliases alias
+                         JOIN conflicts conflict ON conflict.id = alias.local_conflict_id
+                         WHERE conflict.severity = 'HIGH'
+                           AND conflict.status IN ('OPEN', 'COORDINATING')
+                           AND (conflict.source_intent_id = ?1
+                                OR conflict.target_intent_id = ?1)
+                         ORDER BY alias.local_conflict_id LIMIT 1",
+                        [&changeset.intent_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(conflict_id) = projected_conflict {
+                    bail!(
+                        "CLOUD_UNSUPPORTED_CONFLICT_LIFECYCLE: conflict {conflict_id} is cloud-authoritative; hosted override replay is not implemented"
+                    );
+                }
+                let mut pending_statement = tx.prepare(
+                    "SELECT id FROM conflicts WHERE severity = 'HIGH'
+                     AND status IN ('OPEN', 'COORDINATING')
+                     AND (source_intent_id = ?1 OR target_intent_id = ?1)",
+                )?;
+                let overridable = pending_statement
+                    .query_map([&changeset.intent_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(pending_statement);
+                for conflict_id in &overridable {
+                    ensure_not_awaiting_cloud_conflict(&tx, &conflict_by_id(&tx, conflict_id)?)?;
+                }
                 let decision_id = id("dec");
                 tx.execute(
                     "INSERT INTO decisions(id, changeset_id, intent_id, title, rationale,
@@ -2993,6 +3117,8 @@ impl Foremerge {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(conflict_statement);
         for conflict_id in conflict_ids {
+            ensure_conflict_lifecycle_locally_mutable(&tx, &conflict_id, "dismiss")?;
+            ensure_not_awaiting_cloud_conflict(&tx, &conflict_by_id(&tx, &conflict_id)?)?;
             tx.execute(
                 "UPDATE conflicts SET status = 'DISMISSED' WHERE id = ?1",
                 [&conflict_id],
@@ -3034,6 +3160,12 @@ impl Foremerge {
         self.get_intent(intent_id)
     }
 
+    /// Send a directed message, optionally linked to a conflict or ChangeSet.
+    ///
+    /// A local conflict keeps the 1.0 rules: any registered agent may send a
+    /// message linked to it, and the first one moves it from OPEN to
+    /// COORDINATING. A conflict Cloud is authoritative for is refused here;
+    /// its messages go through Cloud, whose rules allow only its parties.
     pub fn coordinate_with_agent(&self, request: CoordinateRequest) -> Result<CoordinationMessage> {
         if request.message.trim().is_empty() {
             bail!("INVALID_INPUT: coordination message cannot be empty");
@@ -3044,14 +3176,9 @@ impl Foremerge {
         touch_agent(&tx, &request.from_agent_id)?;
         agent_by_id(&tx, &request.to_agent_id)?;
         if let Some(conflict_id) = request.conflict_id.as_deref() {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM conflicts WHERE id = ?1)",
-                [conflict_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                bail!("NOT_FOUND: conflict {conflict_id}");
-            }
+            let conflict = conflict_by_id(&tx, conflict_id)?;
+            ensure_conflict_lifecycle_locally_mutable(&tx, conflict_id, "coordinate")?;
+            ensure_not_awaiting_cloud_conflict(&tx, &conflict)?;
             tx.execute(
                 "UPDATE conflicts SET status = 'COORDINATING' WHERE id = ?1 AND status = 'OPEN'",
                 [conflict_id],
@@ -3104,6 +3231,73 @@ impl Foremerge {
         Ok(message)
     }
 
+    /// Route a conflict-linked message to the canonical coordinator when the
+    /// conflict came from Cloud. Standalone and ChangeSet-only messages retain
+    /// the existing local transaction.
+    pub(crate) fn coordinate_with_agent_publish_through(
+        &self,
+        request: CoordinateRequest,
+    ) -> Result<RoutedMutationAttempt<CoordinationMessage>> {
+        let Some(local_conflict_id) = request.conflict_id.as_deref() else {
+            return Ok(RoutedMutationAttempt::Local(
+                self.coordinate_with_agent(request)?,
+            ));
+        };
+        let route = {
+            let conn = self.store.lock()?;
+            cloud_conflict_route(&conn, local_conflict_id)?
+        };
+        let Some(route) = route else {
+            return Ok(RoutedMutationAttempt::Local(
+                self.coordinate_with_agent(request)?,
+            ));
+        };
+        if request.changeset_id.is_some() {
+            bail!(
+                "INVALID_INPUT: a hosted conflict coordination message cannot also reference a local ChangeSet"
+            );
+        }
+
+        let message_id = id("msg");
+        let mut command_request = CoordinateConflictRequest {
+            message_id: message_id.clone(),
+            conflict_id: route.cloud_conflict_id.clone(),
+            from_agent_id: request.from_agent_id,
+            to_agent_id: request.to_agent_id,
+            message: request.message,
+        };
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        agent_by_id(&tx, &command_request.from_agent_id)?;
+        agent_by_id(&tx, &command_request.to_agent_id)?;
+        let facts =
+            cloud_conflict_lifecycle_facts(&tx, local_conflict_id, &route.cloud_conflict_id)?;
+        if let ConflictLifecyclePlan::Apply { plan } =
+            plan_conflict_coordination(&facts, command_request.clone())
+                .map_err(local_conflict_plan_error)?
+        {
+            command_request = CoordinateConflictRequest {
+                message_id: plan.message_id,
+                conflict_id: plan.conflict_id,
+                from_agent_id: plan.from_agent_id,
+                to_agent_id: plan.to_agent_id,
+                message: plan.message,
+            };
+        }
+        let enqueued = enqueue_cloud_conflict_command(
+            &tx,
+            &route,
+            CloudCommand::CoordinateConflict(command_request),
+        )?;
+        tx.commit()?;
+        Ok(RoutedMutationAttempt::Cloud {
+            enqueued: Box::new(enqueued),
+            local_reference: format!(
+                "coordination message {message_id} for cloud-authoritative conflict {local_conflict_id}"
+            ),
+        })
+    }
+
     pub fn resolve_conflict(
         &self,
         conflict_id: &str,
@@ -3112,12 +3306,325 @@ impl Foremerge {
         self.resolve_conflict_checked(conflict_id, request, false)
     }
 
-    /// Resolve a conflict only if the resolving agent owns one of its intents.
-    ///
-    /// Less trusted surfaces (MCP) use this. The party check runs inside the
-    /// write transaction because ownership can change between a separate read
-    /// and the write: an agent whose intent was adopted in that gap would
-    /// otherwise still clear a conflict it is no longer a party to.
+    /// Record explicit assent by one conflict party to the exact normalized
+    /// resolution and rationale. Conversation messages never create approval.
+    pub fn approve_conflict_resolution(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+    ) -> Result<ConflictResolutionApproval> {
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        agent_by_id(&tx, &request.agent_id)?;
+        touch_agent(&tx, &request.agent_id)?;
+        let conflict = conflict_by_id(&tx, conflict_id)?;
+        ensure_conflict_lifecycle_locally_mutable(&tx, conflict_id, "approve resolution for")?;
+        ensure_not_awaiting_cloud_conflict(&tx, &conflict)?;
+        let facts = conflict_lifecycle_facts(&tx, conflict_id)?;
+        let decision = plan_conflict_resolution_approval(
+            &facts,
+            ApproveConflictResolutionRequest {
+                approval_id: id("apr"),
+                conflict_id: conflict_id.to_string(),
+                agent_id: request.agent_id,
+                resolution: request.resolution,
+                rationale: request.rationale,
+            },
+        )
+        .map_err(local_conflict_plan_error)?;
+        let plan = require_local_conflict_plan(decision, &facts)?;
+        let approval = ConflictResolutionApproval {
+            approval_id: plan.approval_id,
+            conflict_id: plan.conflict_id,
+            approver_agent_id: plan.approver_agent_id,
+            resolution: plan.resolution,
+            rationale: plan.rationale,
+            proposal_digest: plan.proposal_digest,
+            approved_at: Utc::now().to_rfc3339(),
+        };
+        tx.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                approval.approval_id,
+                approval.conflict_id,
+                approval.approver_agent_id,
+                approval.resolution,
+                approval.rationale,
+                approval.proposal_digest,
+                approval.approved_at,
+            ],
+        )?;
+        apply_local_conflict_transition(&tx, conflict_id, plan.transition)?;
+        Store::append_event(
+            &tx,
+            "conflict.resolution_approved",
+            "ConflictResolutionApproval",
+            &approval.approval_id,
+            Some(&approval.approver_agent_id),
+            &json!({
+                "approval": approval,
+                "transition": plan.transition,
+            }),
+        )?;
+        tx.commit()?;
+        Ok(approval)
+    }
+
+    /// Route proposal assent for a projected Cloud conflict without
+    /// fabricating a local approval from the request or HTTP receipt.
+    pub(crate) fn approve_conflict_resolution_publish_through(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+    ) -> Result<RoutedMutationAttempt<ConflictResolutionApproval>> {
+        let route = {
+            let conn = self.store.lock()?;
+            cloud_conflict_route(&conn, conflict_id)?
+        };
+        let Some(route) = route else {
+            return Ok(RoutedMutationAttempt::Local(
+                self.approve_conflict_resolution(conflict_id, request)?,
+            ));
+        };
+
+        let approval_id = id("apr");
+        let mut command_request = ApproveConflictResolutionRequest {
+            approval_id: approval_id.clone(),
+            conflict_id: route.cloud_conflict_id.clone(),
+            agent_id: request.agent_id,
+            resolution: request.resolution,
+            rationale: request.rationale,
+        };
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        agent_by_id(&tx, &command_request.agent_id)?;
+        let facts = cloud_conflict_lifecycle_facts(&tx, conflict_id, &route.cloud_conflict_id)?;
+        if let ConflictLifecyclePlan::Apply { plan } =
+            plan_conflict_resolution_approval(&facts, command_request.clone())
+                .map_err(local_conflict_plan_error)?
+        {
+            command_request = ApproveConflictResolutionRequest {
+                approval_id: plan.approval_id,
+                conflict_id: plan.conflict_id,
+                agent_id: plan.approver_agent_id,
+                resolution: plan.resolution,
+                rationale: plan.rationale,
+            };
+        }
+        let enqueued = enqueue_cloud_conflict_command(
+            &tx,
+            &route,
+            CloudCommand::ApproveConflictResolution(command_request),
+        )?;
+        tx.commit()?;
+        Ok(RoutedMutationAttempt::Cloud {
+            enqueued: Box::new(enqueued),
+            local_reference: format!(
+                "resolution approval {approval_id} for cloud-authoritative conflict {conflict_id}"
+            ),
+        })
+    }
+
+    /// List immutable proposal approvals for one conflict in creation order.
+    pub fn conflict_resolution_approvals(
+        &self,
+        conflict_id: &str,
+    ) -> Result<Vec<ConflictResolutionApproval>> {
+        let conn = self.store.lock()?;
+        conflict_by_id(&conn, conflict_id)?;
+        let mut statement = conn.prepare(
+            "SELECT approval_id, conflict_id, approver_agent_id, resolution, rationale,
+                    proposal_digest, approved_at
+             FROM conflict_resolution_approvals
+             WHERE conflict_id = ?1 ORDER BY approved_at, approval_id",
+        )?;
+        let approvals = statement
+            .query_map([conflict_id], conflict_resolution_approval_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut by_id = approvals
+            .into_iter()
+            .map(|approval| (approval.approval_id.clone(), approval))
+            .collect::<BTreeMap<_, _>>();
+        let cloud_conflict_id: Option<String> = conn
+            .query_row(
+                "SELECT cloud_conflict_id FROM cloud_conflict_aliases
+                 WHERE local_conflict_id = ?1",
+                [conflict_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(cloud_conflict_id) = cloud_conflict_id {
+            let mut cloud_statement = conn.prepare(
+                "SELECT canonical_json FROM cloud_conflict_lifecycle_entities
+                 WHERE entity_type = 'RESOLUTION_APPROVAL'
+                   AND cloud_conflict_id = ?1
+                 ORDER BY entity_id",
+            )?;
+            let canonical = cloud_statement
+                .query_map([cloud_conflict_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(cloud_statement);
+            for canonical_json in canonical {
+                let approval: ConflictResolutionApproval = serde_json::from_str(&canonical_json)
+                    .context("CORRUPT_STORE: cloud resolution approval is invalid")?;
+                validate_stored_conflict_resolution_approval(&approval)?;
+                if let Some(existing) = by_id.get(&approval.approval_id) {
+                    if serde_json::to_value(existing)? != serde_json::to_value(&approval)? {
+                        bail!(
+                            "CORRUPT_STORE: cloud approval {} collides with a local row",
+                            approval.approval_id
+                        );
+                    }
+                } else {
+                    by_id.insert(approval.approval_id.clone(), approval);
+                }
+            }
+        }
+        let mut approvals = by_id.into_values().collect::<Vec<_>>();
+        approvals.sort_by(|left, right| {
+            left.approved_at
+                .cmp(&right.approved_at)
+                .then_with(|| left.approval_id.cmp(&right.approval_id))
+        });
+        for approval in &approvals {
+            validate_stored_conflict_resolution_approval(approval)?;
+        }
+        Ok(approvals)
+    }
+
+    /// Compatibility name for callers already updated to explicit message
+    /// evidence before proposal-bound approvals were introduced.
+    pub fn resolve_conflict_with_coordination(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+        coordination_message_ids: Vec<String>,
+    ) -> Result<Conflict> {
+        self.resolve_conflict_with_evidence(
+            conflict_id,
+            request,
+            coordination_message_ids,
+            Vec::new(),
+        )
+    }
+
+    /// Resolve a local conflict citing evidence, as a trusted surface (CLI or
+    /// HTTP) would: any registered agent may resolve, and the cited messages
+    /// and approval are checked and kept as provenance. A conflict Cloud is
+    /// authoritative for is refused; it is resolved through Cloud.
+    pub fn resolve_conflict_with_evidence(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+        coordination_message_ids: Vec<String>,
+        approval_ids: Vec<String>,
+    ) -> Result<Conflict> {
+        self.resolve_conflict_local(
+            conflict_id,
+            request,
+            false,
+            coordination_message_ids,
+            approval_ids,
+        )
+    }
+
+    /// Route resolution of a projected Cloud conflict through the immutable
+    /// outbox. Only canonical Cloud messages and approvals may be cited; local
+    /// conversation or approval rows are not visible to the hosted authority.
+    pub(crate) fn resolve_conflict_publish_through(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+        coordination_message_ids: Vec<String>,
+        approval_ids: Vec<String>,
+        parties_only: bool,
+    ) -> Result<RoutedMutationAttempt<Conflict>> {
+        let route = {
+            let conn = self.store.lock()?;
+            cloud_conflict_route(&conn, conflict_id)?
+        };
+        let Some(route) = route else {
+            // A local conflict keeps the 1.0 rules whatever evidence is
+            // cited: a party may resolve it over MCP, and a trusted surface
+            // (CLI or HTTP) any registered agent, with no approval required.
+            // Cited messages and approvals are checked and kept as provenance;
+            // they never change who may resolve.
+            return Ok(RoutedMutationAttempt::Local(self.resolve_conflict_local(
+                conflict_id,
+                request,
+                parties_only,
+                coordination_message_ids,
+                approval_ids,
+            )?));
+        };
+
+        let mut command_request = ResolveConflictSyncRequest {
+            conflict_id: route.cloud_conflict_id.clone(),
+            agent_id: request.agent_id,
+            resolution: request.resolution,
+            rationale: request.rationale,
+            coordination_message_ids,
+            approval_ids,
+        };
+        let mut conn = self.store.lock()?;
+        let tx = Store::immediate_tx(&mut conn)?;
+        agent_by_id(&tx, &command_request.agent_id)?;
+        let facts = cloud_conflict_lifecycle_facts(&tx, conflict_id, &route.cloud_conflict_id)?;
+        let messages = cloud_coordination_message_facts(
+            &tx,
+            &route,
+            command_request
+                .coordination_message_ids
+                .iter()
+                .take(MAX_COORDINATION_MESSAGE_IDS + 1)
+                .map(String::as_str),
+        )?;
+        let approvals = cloud_resolution_approval_facts(
+            &tx,
+            &route,
+            command_request
+                .approval_ids
+                .iter()
+                .take(2)
+                .map(String::as_str),
+        )?;
+        if let ConflictLifecyclePlan::Apply { plan } =
+            plan_conflict_resolution(&facts, command_request.clone(), &messages, &approvals)
+                .map_err(local_conflict_plan_error)?
+        {
+            command_request = ResolveConflictSyncRequest {
+                conflict_id: plan.conflict_id,
+                agent_id: plan.resolver_agent_id,
+                resolution: plan.resolution,
+                rationale: plan.rationale,
+                coordination_message_ids: plan.coordination_message_ids,
+                approval_ids: plan.approval_ids,
+            };
+        }
+        let proposal_digest = conflict_resolution_proposal_digest(
+            &command_request.conflict_id,
+            &command_request.resolution,
+            &command_request.rationale,
+        )
+        .map_err(local_conflict_plan_error)?;
+        let enqueued = enqueue_cloud_conflict_command(
+            &tx,
+            &route,
+            CloudCommand::ResolveConflict(command_request),
+        )?;
+        tx.commit()?;
+        Ok(RoutedMutationAttempt::Cloud {
+            enqueued: Box::new(enqueued),
+            local_reference: format!(
+                "resolution {proposal_digest} for cloud-authoritative conflict {conflict_id}"
+            ),
+        })
+    }
+
     pub fn resolve_conflict_as_party(
         &self,
         conflict_id: &str,
@@ -3132,9 +3639,24 @@ impl Foremerge {
         request: ResolveConflictRequest,
         parties_only: bool,
     ) -> Result<Conflict> {
+        self.resolve_conflict_local(conflict_id, request, parties_only, Vec::new(), Vec::new())
+    }
+
+    fn resolve_conflict_local(
+        &self,
+        conflict_id: &str,
+        request: ResolveConflictRequest,
+        parties_only: bool,
+        coordination_message_ids: Vec<String>,
+        approval_ids: Vec<String>,
+    ) -> Result<Conflict> {
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let mut conflict = conflict_by_id(&tx, conflict_id)?;
+        // A conflict Cloud is authoritative for is settled through Cloud,
+        // never by a local write that the other machines would not see.
+        ensure_conflict_lifecycle_locally_mutable(&tx, conflict_id, "resolve")?;
+        ensure_not_awaiting_cloud_conflict(&tx, &conflict)?;
         if parties_only && !conflict_party_agents(&tx, &conflict)?.contains(&request.agent_id) {
             // An agent whose side of the conflict was adopted was a party
             // until then, so it is told why it no longer is.
@@ -3168,6 +3690,13 @@ impl Foremerge {
         if request.resolution.trim().is_empty() || request.rationale.trim().is_empty() {
             bail!("INVALID_INPUT: resolution and rationale are required");
         }
+        let evidence = local_resolution_evidence(
+            &tx,
+            conflict_id,
+            &request,
+            coordination_message_ids,
+            approval_ids,
+        )?;
         let decision_id = id("dec");
         let intent_id = conflict
             .source_intent_id
@@ -3182,7 +3711,14 @@ impl Foremerge {
                 intent_id,
                 request.resolution,
                 request.rationale,
-                to_json(&json!({ "agent_id": request.agent_id, "conflict_id": conflict_id }))?,
+                to_json(&{
+                    let mut provenance =
+                        json!({ "agent_id": request.agent_id, "conflict_id": conflict_id });
+                    if let (Some(fields), Some(evidence)) = (provenance.as_object_mut(), evidence) {
+                        fields.extend(evidence);
+                    }
+                    provenance
+                })?,
                 Utc::now().to_rfc3339(),
             ],
         )?;
@@ -3235,9 +3771,49 @@ impl Foremerge {
             "SELECT id, from_agent_id, to_agent_id, message, conflict_id, changeset_id, status,
              created_at FROM coordination_messages WHERE to_agent_id = ?1 ORDER BY created_at",
         )?;
-        Ok(statement
+        let local = statement
             .query_map([agent_id], message_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut by_id = local
+            .into_iter()
+            .map(|message| (message.id.clone(), message))
+            .collect::<BTreeMap<_, _>>();
+        let mut cloud_statement = conn.prepare(
+            "SELECT lifecycle.canonical_json, lifecycle.local_conflict_id
+             FROM cloud_conflict_lifecycle_entities lifecycle
+             WHERE lifecycle.entity_type = 'COORDINATION_MESSAGE'
+               AND lifecycle.recipient_agent_id = ?1
+             ORDER BY lifecycle.entity_id",
+        )?;
+        let cloud_messages = cloud_statement
+            .query_map([agent_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(cloud_statement);
+        for (canonical_json, local_conflict_id) in cloud_messages {
+            let mut message: CoordinationMessage = serde_json::from_str(&canonical_json)
+                .context("CORRUPT_STORE: cloud coordination message is invalid")?;
+            message.conflict_id = Some(local_conflict_id);
+            if let Some(existing) = by_id.get(&message.id) {
+                if serde_json::to_value(existing)? != serde_json::to_value(&message)? {
+                    bail!(
+                        "CORRUPT_STORE: cloud coordination message {} collides with a local row",
+                        message.id
+                    );
+                }
+            } else {
+                by_id.insert(message.id.clone(), message);
+            }
+        }
+        let mut messages = by_id.into_values().collect::<Vec<_>>();
+        messages.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(messages)
     }
 
     pub fn get_intent(&self, intent_id: &str) -> Result<Intent> {
@@ -4217,36 +4793,32 @@ fn persist_conflict(
     conflict: &Conflict,
     agent_id: Option<&str>,
 ) -> Result<Conflict> {
+    let planned = plan_conflict_lifecycle(ConflictFinding {
+        kind: conflict.kind.clone(),
+        severity: conflict.severity.clone(),
+        score: conflict.score,
+        source_intent_id: conflict.source_intent_id.clone(),
+        target_intent_id: conflict.target_intent_id.clone(),
+        scope: conflict.scope.clone(),
+        explanation: conflict.explanation.clone(),
+        suggestion: conflict.suggestion.clone(),
+        evidence: conflict.evidence.clone(),
+    });
     let mut normalized = conflict.clone();
-    if let Some(source) = normalized.source_intent_id.as_mut() {
-        if source.as_str() > normalized.target_intent_id.as_str() {
-            std::mem::swap(source, &mut normalized.target_intent_id);
-            if let Some(evidence) = normalized.evidence.as_object_mut() {
-                for (source_key, target_key) in [
-                    ("source_operation", "target_operation"),
-                    ("source_destination", "target_destination"),
-                ] {
-                    let source_value = evidence.remove(source_key);
-                    let target_value = evidence.remove(target_key);
-                    if let Some(value) = target_value {
-                        evidence.insert(source_key.to_string(), value);
-                    }
-                    if let Some(value) = source_value {
-                        evidence.insert(target_key.to_string(), value);
-                    }
-                }
-            }
-        }
-    }
+    normalized.kind = planned.finding.kind;
+    normalized.severity = planned.finding.severity;
+    normalized.score = planned.finding.score;
+    normalized.source_intent_id = planned.finding.source_intent_id;
+    normalized.target_intent_id = planned.finding.target_intent_id;
+    normalized.scope = planned.finding.scope;
+    normalized.explanation = planned.finding.explanation;
+    normalized.suggestion = planned.finding.suggestion;
+    normalized.evidence = planned.finding.evidence;
     let scope_json = to_json(&normalized.scope)?;
     // The conflict row's identity is the precise scope, matching `pair_key`.
     // On the canonical alias two distinct overlaps would share one row, and the
     // second would fold into the first as a mere redetection.
-    let scope_identity = normalized
-        .scope
-        .as_ref()
-        .map(Scope::precise)
-        .unwrap_or_else(|| "<none>".to_string());
+    let scope_identity = planned.identity.scope_identity;
     // The conflict row is a stable lifecycle identity. A fresh observation of
     // the same identity must never rewrite its original evidence or silently
     // reopen a settled decision; observations are appended separately below.
@@ -4502,31 +5074,7 @@ fn require_state(current: &str, expected: &[&str], action: &str) -> Result<()> {
 /// operations on one scope are a contradiction the caller has to resolve,
 /// because Foremerge cannot know which one it meant.
 fn normalize_scopes(scopes: Vec<ScopeClaim>) -> Result<Vec<ScopeClaim>> {
-    let mut folded: Vec<ScopeClaim> = Vec::new();
-    for claim in scopes {
-        let claim = claim.normalized()?;
-        let identity = claim.scope.precise();
-        match folded
-            .iter_mut()
-            .find(|existing| existing.scope.precise() == identity)
-        {
-            Some(existing) if existing.operation == claim.operation => {
-                // A declared operation is better evidence than an inferred one,
-                // so the declared spelling wins when both name one scope.
-                if existing.inferred && !claim.inferred {
-                    *existing = claim;
-                }
-            }
-            Some(existing) => bail!(
-                "INVALID_INPUT: scope '{}' is declared twice with different operations ({} and {}); it names one scope, so declare it once",
-                claim.scope.key,
-                existing.operation.as_str(),
-                claim.operation.as_str()
-            ),
-            None => folded.push(claim),
-        }
-    }
-    Ok(folded)
+    normalize_publish_scopes(scopes).map_err(Into::into)
 }
 
 /// Claims name a scope without restating what the intent does to it, because
@@ -4635,6 +5183,7 @@ fn insert_intent(
     tx: &Transaction<'_>,
     agent: &Agent,
     task_id: &str,
+    intent_id: String,
     request: PublishIntentRequest,
     base_commit: Option<String>,
     now: &str,
@@ -4646,7 +5195,7 @@ fn insert_intent(
             .or_insert(Value::String(commit));
     }
     let intent = Intent {
-        id: id("int"),
+        id: intent_id,
         agent_id: agent.id.clone(),
         task_id: task_id.to_string(),
         task: request.task.trim().to_string(),
@@ -4969,6 +5518,40 @@ fn related_work_view(
         owner_stopped_since,
         waiting_on_human,
     })
+}
+
+/// Explicit minimal-data boundary for cloud agent registration.
+///
+/// A local worktree path is useful local evidence but can disclose usernames,
+/// repository layout, and host details, so it never enters the envelope.
+fn cloud_register_agent_request(agent: &Agent) -> RegisterAgentRequest {
+    RegisterAgentRequest {
+        agent_id: Some(agent.id.clone()),
+        name: agent.name.clone(),
+        model: agent.model.clone(),
+        capabilities: agent.capabilities.clone(),
+        worktree: None,
+    }
+}
+
+/// Explicit minimal-data boundary for cloud intent publication.
+///
+/// Free-form rationale and metadata can contain prompts, chain-of-thought,
+/// secrets, environment details, source/diffs, or full command output. They
+/// remain in the local attempted record; the coordinator receives only stable
+/// identities and structured coordination facts needed for shared planning.
+fn cloud_publish_intent_request(intent: &Intent) -> PublishIntentRequest {
+    PublishIntentRequest {
+        intent_id: Some(intent.id.clone()),
+        task_id: Some(intent.task_id.clone()),
+        agent_id: intent.agent_id.clone(),
+        task: intent.task.clone(),
+        summary: intent.summary.clone(),
+        rationale: None,
+        scopes: intent.scopes.clone(),
+        depends_on: intent.depends_on.clone(),
+        metadata: json!({}),
+    }
 }
 
 fn canonical_path(path: &std::path::Path) -> PathBuf {
@@ -5737,6 +6320,484 @@ fn conflict_by_id(conn: &Connection, id: &str) -> Result<Conflict> {
     .ok_or_else(|| anyhow::anyhow!("NOT_FOUND: conflict {id}"))
 }
 
+fn conflict_lifecycle_facts(
+    conn: &Connection,
+    conflict_id: &str,
+) -> Result<ConflictLifecycleFacts> {
+    let stored = conn
+        .query_row(
+            "SELECT conflict.source_intent_id, conflict.target_intent_id, conflict.status,
+                    source.agent_id, target.agent_id
+             FROM conflicts conflict
+             LEFT JOIN intents source ON source.id = conflict.source_intent_id
+             LEFT JOIN intents target ON target.id = conflict.target_intent_id
+             WHERE conflict.id = ?1",
+            [conflict_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("NOT_FOUND: conflict {conflict_id}"))?;
+    if stored.0.is_some() != stored.3.is_some() {
+        bail!(
+            "CORRUPT_STORE: conflict {conflict_id} has inconsistent source intent lifecycle facts"
+        );
+    }
+    let target_agent_id = stored.4.ok_or_else(|| {
+        anyhow::anyhow!(
+            "CORRUPT_STORE: conflict {conflict_id} references missing target intent {}",
+            stored.1
+        )
+    })?;
+    Ok(ConflictLifecycleFacts {
+        conflict_id: conflict_id.to_string(),
+        source_intent_id: stored.0,
+        target_intent_id: stored.1,
+        source_agent_id: stored.3,
+        target_agent_id,
+        status: conflict_lifecycle_status(&stored.2).with_context(|| {
+            format!("CORRUPT_STORE: conflict {conflict_id} has unsupported lifecycle state")
+        })?,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudConflictRoute {
+    tenant_id: String,
+    project_id: String,
+    cloud_conflict_id: String,
+}
+
+fn cloud_conflict_route(
+    conn: &Connection,
+    local_conflict_id: &str,
+) -> Result<Option<CloudConflictRoute>> {
+    conn.query_row(
+        "SELECT tenant_id, project_id, cloud_conflict_id
+         FROM cloud_conflict_aliases WHERE local_conflict_id = ?1",
+        [local_conflict_id],
+        |row| {
+            Ok(CloudConflictRoute {
+                tenant_id: row.get(0)?,
+                project_id: row.get(1)?,
+                cloud_conflict_id: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .context("load cloud conflict route")
+}
+
+fn cloud_conflict_lifecycle_facts(
+    conn: &Connection,
+    local_conflict_id: &str,
+    cloud_conflict_id: &str,
+) -> Result<ConflictLifecycleFacts> {
+    let mut facts = conflict_lifecycle_facts(conn, local_conflict_id)?;
+    if facts.source_intent_id.is_none() || facts.source_agent_id.is_none() {
+        bail!(
+            "CORRUPT_STORE: cloud-authoritative conflict {local_conflict_id} has no canonical source endpoint"
+        );
+    }
+    facts.conflict_id = cloud_conflict_id.to_string();
+    Ok(facts)
+}
+
+fn enqueue_cloud_conflict_command(
+    tx: &Transaction<'_>,
+    route: &CloudConflictRoute,
+    command: CloudCommand,
+) -> Result<cloud::CloudEnqueueOutcome> {
+    let enqueued = cloud::enqueue_linked_command_tx(
+        tx,
+        CloudEnqueueRequest {
+            command,
+            correlation_id: None,
+            causation_id: None,
+        },
+    )?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "CLOUD_LINK_REQUIRED: cloud-authoritative conflict {} cannot be mutated without its active linked project",
+            route.cloud_conflict_id
+        )
+    })?;
+    if enqueued.tenant_id != route.tenant_id || enqueued.project_id != route.project_id {
+        bail!(
+            "CLOUD_LINK_CHANGED: cloud-authoritative conflict {} belongs to tenant/project {}/{}, but the active link targets {}/{}",
+            route.cloud_conflict_id,
+            route.tenant_id,
+            route.project_id,
+            enqueued.tenant_id,
+            enqueued.project_id
+        );
+    }
+    Ok(enqueued)
+}
+
+fn cloud_coordination_message_facts<'a>(
+    conn: &Connection,
+    route: &CloudConflictRoute,
+    message_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<LinkedCoordinationMessageFact>> {
+    let message_ids = message_ids.into_iter().collect::<BTreeSet<_>>();
+    let mut facts = Vec::with_capacity(message_ids.len());
+    for message_id in message_ids {
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT cloud_conflict_id, canonical_json
+                 FROM cloud_conflict_lifecycle_entities
+                 WHERE tenant_id = ?1 AND project_id = ?2
+                   AND entity_type = 'COORDINATION_MESSAGE' AND entity_id = ?3",
+                params![route.tenant_id, route.project_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored_conflict_id, canonical_json)) = stored else {
+            continue;
+        };
+        let message: CoordinationMessage = serde_json::from_str(&canonical_json)
+            .context("CORRUPT_STORE: cloud coordination message is invalid")?;
+        let canonical_conflict_id = message.conflict_id.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "CORRUPT_STORE: cloud coordination message {} has no conflict",
+                message.id
+            )
+        })?;
+        if message.id != message_id
+            || canonical_conflict_id != stored_conflict_id
+            || message.changeset_id.is_some()
+            || message.status != "UNREAD"
+        {
+            bail!(
+                "CORRUPT_STORE: cloud coordination message {message_id} disagrees with its canonical lifecycle index"
+            );
+        }
+        facts.push(LinkedCoordinationMessageFact {
+            message_id: message.id,
+            conflict_id: canonical_conflict_id,
+            author_agent_id: message.from_agent_id,
+            recipient_agent_id: message.to_agent_id,
+        });
+    }
+    Ok(facts)
+}
+
+fn cloud_resolution_approval_facts<'a>(
+    conn: &Connection,
+    route: &CloudConflictRoute,
+    approval_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<ConflictResolutionApprovalFact>> {
+    let approval_ids = approval_ids.into_iter().collect::<BTreeSet<_>>();
+    let mut facts = Vec::with_capacity(approval_ids.len());
+    for approval_id in approval_ids {
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT cloud_conflict_id, canonical_json
+                 FROM cloud_conflict_lifecycle_entities
+                 WHERE tenant_id = ?1 AND project_id = ?2
+                   AND entity_type = 'RESOLUTION_APPROVAL' AND entity_id = ?3",
+                params![route.tenant_id, route.project_id, approval_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((stored_conflict_id, canonical_json)) = stored else {
+            continue;
+        };
+        let approval: ConflictResolutionApproval = serde_json::from_str(&canonical_json)
+            .context("CORRUPT_STORE: cloud resolution approval is invalid")?;
+        validate_stored_conflict_resolution_approval(&approval)?;
+        if approval.approval_id != approval_id || approval.conflict_id != stored_conflict_id {
+            bail!(
+                "CORRUPT_STORE: cloud resolution approval {approval_id} disagrees with its canonical lifecycle index"
+            );
+        }
+        facts.push(ConflictResolutionApprovalFact {
+            approval_id: approval.approval_id,
+            conflict_id: approval.conflict_id,
+            approver_agent_id: approval.approver_agent_id,
+            proposal_digest: approval.proposal_digest,
+        });
+    }
+    Ok(facts)
+}
+
+fn conflict_resolution_approval_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ConflictResolutionApproval> {
+    Ok(ConflictResolutionApproval {
+        approval_id: row.get(0)?,
+        conflict_id: row.get(1)?,
+        approver_agent_id: row.get(2)?,
+        resolution: row.get(3)?,
+        rationale: row.get(4)?,
+        proposal_digest: row.get(5)?,
+        approved_at: row.get(6)?,
+    })
+}
+
+fn validate_stored_conflict_resolution_approval(
+    approval: &ConflictResolutionApproval,
+) -> Result<()> {
+    if approval.resolution.trim() != approval.resolution
+        || approval.rationale.trim() != approval.rationale
+        || approval.resolution.contains('\r')
+        || approval.rationale.contains('\r')
+    {
+        bail!(
+            "CORRUPT_STORE: approval {} proposal terms are not normalized",
+            approval.approval_id
+        );
+    }
+    let expected = conflict_resolution_proposal_digest(
+        &approval.conflict_id,
+        &approval.resolution,
+        &approval.rationale,
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "CORRUPT_STORE: approval {} contains invalid normalized proposal terms ({})",
+            approval.approval_id,
+            error.message()
+        )
+    })?;
+    if expected != approval.proposal_digest {
+        bail!(
+            "CORRUPT_STORE: approval {} proposal digest does not match its stored terms",
+            approval.approval_id
+        );
+    }
+    Ok(())
+}
+
+fn conflict_lifecycle_status(status: &str) -> Result<ConflictLifecycleStatus> {
+    match status {
+        "OPEN" => Ok(ConflictLifecycleStatus::Open),
+        "COORDINATING" => Ok(ConflictLifecycleStatus::Coordinating),
+        "RESOLVED" => Ok(ConflictLifecycleStatus::Resolved),
+        "DISMISSED" => Ok(ConflictLifecycleStatus::Dismissed),
+        "OVERRIDDEN" => Ok(ConflictLifecycleStatus::Overridden),
+        _ => bail!("unsupported conflict status {status}"),
+    }
+}
+
+fn conflict_lifecycle_status_str(status: ConflictLifecycleStatus) -> &'static str {
+    match status {
+        ConflictLifecycleStatus::Open => "OPEN",
+        ConflictLifecycleStatus::Coordinating => "COORDINATING",
+        ConflictLifecycleStatus::Resolved => "RESOLVED",
+        ConflictLifecycleStatus::Dismissed => "DISMISSED",
+        ConflictLifecycleStatus::Overridden => "OVERRIDDEN",
+    }
+}
+
+fn require_local_conflict_plan<T>(
+    decision: ConflictLifecyclePlan<T>,
+    facts: &ConflictLifecycleFacts,
+) -> Result<T> {
+    match decision {
+        ConflictLifecyclePlan::Apply { plan } => Ok(plan),
+        ConflictLifecyclePlan::NoOp { .. } => bail!(
+            "INVALID_TRANSITION: conflict is already {}",
+            conflict_lifecycle_status_str(facts.status)
+        ),
+    }
+}
+
+fn local_conflict_plan_error(error: foremerge_core::ConflictLifecyclePlanError) -> anyhow::Error {
+    if error.kind() == foremerge_core::ConflictLifecyclePlanErrorKind::InvalidCanonicalFacts {
+        anyhow::anyhow!("CORRUPT_STORE: {}", error.message())
+    } else {
+        anyhow::Error::new(error)
+    }
+}
+
+fn apply_local_conflict_transition(
+    tx: &Transaction<'_>,
+    conflict_id: &str,
+    transition: ConflictStatusTransition,
+) -> Result<()> {
+    if transition.from == transition.to {
+        return Ok(());
+    }
+    let changed = tx.execute(
+        "UPDATE conflicts SET status = ?2 WHERE id = ?1 AND status = ?3",
+        params![
+            conflict_id,
+            conflict_lifecycle_status_str(transition.to),
+            conflict_lifecycle_status_str(transition.from),
+        ],
+    )?;
+    if changed != 1 {
+        bail!(
+            "STATE_RACE: conflict {conflict_id} is no longer {}",
+            conflict_lifecycle_status_str(transition.from)
+        );
+    }
+    refresh_conflict_node(tx, conflict_id)?;
+    Ok(())
+}
+
+/// Check the messages and approvals cited when resolving a local conflict,
+/// and return them for the decision's provenance. They are evidence only:
+/// a message must be linked to this conflict, and an approval must approve
+/// these exact terms for this conflict, but neither is required and neither
+/// changes who may resolve.
+fn local_resolution_evidence(
+    conn: &Connection,
+    conflict_id: &str,
+    request: &ResolveConflictRequest,
+    coordination_message_ids: Vec<String>,
+    approval_ids: Vec<String>,
+) -> Result<Option<serde_json::Map<String, Value>>> {
+    if coordination_message_ids.is_empty() && approval_ids.is_empty() {
+        return Ok(None);
+    }
+    if coordination_message_ids.len() > MAX_COORDINATION_MESSAGE_IDS {
+        bail!("INVALID_INPUT: cite at most {MAX_COORDINATION_MESSAGE_IDS} coordination messages");
+    }
+    if approval_ids.len() > 1 {
+        bail!("INVALID_INPUT: cite at most one approval");
+    }
+    for message_id in &coordination_message_ids {
+        let linked: Option<Option<String>> = conn
+            .query_row(
+                "SELECT conflict_id FROM coordination_messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match linked {
+            None => bail!("NOT_FOUND: coordination message {message_id}"),
+            Some(linked) if linked.as_deref() != Some(conflict_id) => bail!(
+                "INVALID_INPUT: coordination message {message_id} is not linked to conflict {conflict_id}"
+            ),
+            Some(_) => {}
+        }
+    }
+    if let Some(approval_id) = approval_ids.first() {
+        let expected = conflict_resolution_proposal_digest(
+            conflict_id,
+            &request.resolution,
+            &request.rationale,
+        )
+        .map_err(|error| anyhow::anyhow!("INVALID_INPUT: {}", error.message()))?;
+        let approved: Option<(String, String)> = conn
+            .query_row(
+                "SELECT conflict_id, proposal_digest FROM conflict_resolution_approvals
+                 WHERE approval_id = ?1",
+                [approval_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match approved {
+            None => bail!("NOT_FOUND: approval {approval_id}"),
+            Some((approved_conflict, _)) if approved_conflict != conflict_id => {
+                bail!("INVALID_INPUT: approval {approval_id} is for another conflict")
+            }
+            Some((_, digest)) if digest != expected => bail!(
+                "APPROVAL_MISMATCH: approval {approval_id} approves different terms; resolve with the resolution and rationale it approved"
+            ),
+            Some(_) => {}
+        }
+    }
+    let mut evidence = serde_json::Map::new();
+    if !coordination_message_ids.is_empty() {
+        evidence.insert(
+            "coordination_message_ids".to_string(),
+            json!(coordination_message_ids),
+        );
+    }
+    if !approval_ids.is_empty() {
+        evidence.insert("approval_ids".to_string(), json!(approval_ids));
+    }
+    Ok(Some(evidence))
+}
+
+/// The Foremerge Cloud project an intent is shared through, if any: the
+/// project it was projected from, or the one this machine published it to.
+fn intent_cloud_project(conn: &Connection, intent_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT project_id FROM cloud_projection_entities
+             WHERE entity_type = 'Intent' AND entity_id = ?1
+             UNION ALL
+             SELECT project_id FROM cloud_outbox
+             WHERE json_extract(envelope_json, '$.correlation_id') = ?1
+               AND state <> 'FAILED'
+             LIMIT 1",
+            [intent_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether an intent is shared through Foremerge Cloud.
+fn intent_shared_through_cloud(conn: &Connection, intent_id: &str) -> Result<bool> {
+    Ok(intent_cloud_project(conn, intent_id)?.is_some())
+}
+
+/// Refuse a local write to a conflict between two Cloud-shared intents while
+/// Cloud's copy of that conflict has not arrived.
+///
+/// Both sides detect such a conflict. Written locally first, a message would
+/// never reach the other machine, and a local status would no longer match
+/// the copy Cloud sends, which sync then cannot reconcile. Once the copy has
+/// arrived the conflict is Cloud-authoritative and these writes go through
+/// Cloud.
+fn ensure_not_awaiting_cloud_conflict(conn: &Connection, conflict: &Conflict) -> Result<()> {
+    let Some(source) = conflict.source_intent_id.as_deref() else {
+        return Ok(());
+    };
+    // Claims are not published to Cloud, so Cloud never detects a claim
+    // overlap; such a conflict stays local.
+    if conflict.kind == "overlapping_claim" {
+        return Ok(());
+    }
+    if cloud_conflict_route(conn, &conflict.id)?.is_some() {
+        return Ok(());
+    }
+    // Only one coordinator can produce the conflict: both intents must be
+    // shared through the same Cloud project.
+    let source_project = intent_cloud_project(conn, source)?;
+    if source_project.is_some()
+        && source_project == intent_cloud_project(conn, &conflict.target_intent_id)?
+    {
+        bail!(
+            "CLOUD_SYNC_PENDING: conflict {} is between intents shared through Foremerge Cloud, and Cloud's copy of it has not arrived yet; run foremerge cloud sync, then retry, so the other machine sees this",
+            conflict.id
+        );
+    }
+    Ok(())
+}
+
+fn ensure_conflict_lifecycle_locally_mutable(
+    conn: &Connection,
+    conflict_id: &str,
+    action: &str,
+) -> Result<()> {
+    let projected: bool = conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM cloud_conflict_aliases WHERE local_conflict_id = ?1
+         )",
+        [conflict_id],
+        |row| row.get(0),
+    )?;
+    if projected {
+        bail!(
+            "CLOUD_AUTHORITATIVE_CONFLICT: cannot {action} cloud-authoritative conflict {conflict_id} through the local-only library method; use the CLI, loopback API, or MCP linked lifecycle surface"
+        );
+    }
+    Ok(())
+}
+
 fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoordinationMessage> {
     Ok(CoordinationMessage {
         id: row.get(0)?,
@@ -5752,6 +6813,25 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CoordinationMes
 
 fn id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+fn entity_id(requested: Option<String>, prefix: &str, label: &str) -> Result<String> {
+    let Some(value) = requested else {
+        return Ok(id(prefix));
+    };
+    let required_prefix = format!("{prefix}_");
+    if value.len() <= required_prefix.len()
+        || value.len() > 128
+        || !value.starts_with(&required_prefix)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        bail!(
+            "INVALID_INPUT: {label} must start with '{required_prefix}' and contain 1-128 ASCII letters, digits, dots, underscores, or hyphens"
+        );
+    }
+    Ok(value)
 }
 
 fn digest(value: &str) -> String {
@@ -5799,6 +6879,986 @@ async fn read_bounded_tail(mut input: impl AsyncRead + Unpin) -> std::io::Result
 
 #[cfg(test)]
 mod tests {
+    fn conflict_fixture_with_store(
+        store: Store,
+        single_owner: bool,
+    ) -> (Foremerge, Agent, Agent, Conflict) {
+        let service = Foremerge::new(store);
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+        };
+        let first = register("lifecycle-first");
+        let second = if single_owner {
+            first.clone()
+        } else {
+            register("lifecycle-second")
+        };
+        let publish = |agent: &Agent, task: &str, operation: Operation| {
+            service
+                .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
+                    agent_id: agent.id.clone(),
+                    task: task.into(),
+                    summary: format!("{operation:?} LifecycleService"),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", "LifecycleService"),
+                        operation,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+        };
+        publish(&first, "replace lifecycle service", Operation::Replace);
+        let conflict = publish(&second, "extend lifecycle service", Operation::Extend)
+            .conflicts
+            .remove(0);
+        (service, first, second, conflict)
+    }
+
+    fn conflict_fixture(single_owner: bool) -> (Foremerge, Agent, Agent, Conflict) {
+        conflict_fixture_with_store(Store::in_memory().unwrap(), single_owner)
+    }
+
+    fn outsider(service: &Foremerge, name: &str) -> Agent {
+        service
+            .register_agent(RegisterAgentRequest {
+                agent_id: None,
+                name: name.into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap()
+            .agent
+    }
+
+    fn resolve_locally(
+        service: &Foremerge,
+        conflict: &Conflict,
+        agent: &Agent,
+        messages: Vec<String>,
+        approvals: Vec<String>,
+        parties_only: bool,
+    ) -> Result<Conflict> {
+        match service.resolve_conflict_publish_through(
+            &conflict.id,
+            ResolveConflictRequest {
+                agent_id: agent.id.clone(),
+                resolution: "sequence".into(),
+                rationale: "replacement lands first".into(),
+            },
+            messages,
+            approvals,
+            parties_only,
+        )? {
+            RoutedMutationAttempt::Local(resolved) => Ok(resolved),
+            _ => panic!("a local conflict resolves locally"),
+        }
+    }
+
+    fn conflict_status(service: &Foremerge, conflict: &Conflict) -> String {
+        service
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM conflicts WHERE id = ?1",
+                [&conflict.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Citing a message is provenance. It must not change who may resolve a
+    /// local conflict: before, a cited message sent a two-owner conflict down
+    /// the Cloud planner, which then demanded an approval from a party and
+    /// refused a human operator outright.
+    #[test]
+    fn citing_evidence_never_changes_who_may_resolve_a_local_conflict() {
+        let (service, first, second, conflict) = conflict_fixture(false);
+        let message = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: second.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "agreed: replacement first".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .unwrap();
+        let resolved = resolve_locally(
+            &service,
+            &conflict,
+            &second,
+            vec![message.id.clone()],
+            vec![],
+            true,
+        )
+        .expect("a party resolves over MCP citing a message, with no approval");
+        assert_eq!(resolved.status, "RESOLVED");
+        let provenance: String = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT provenance_json FROM decisions WHERE json_extract(provenance_json, '$.conflict_id') = ?1",
+                [&conflict.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let provenance: Value = serde_json::from_str(&provenance).unwrap();
+        assert_eq!(provenance["coordination_message_ids"], json!([message.id]));
+
+        // A trusted surface (CLI or HTTP) may resolve as any registered agent,
+        // with evidence or without.
+        let (service, first, _second, conflict) = conflict_fixture(false);
+        let operator = outsider(&service, "operator");
+        let message = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: operator.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "settling this as the operator".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_locally(
+                &service,
+                &conflict,
+                &operator,
+                vec![message.id],
+                vec![],
+                false
+            )
+            .expect("an operator resolves citing a message")
+            .status,
+            "RESOLVED"
+        );
+
+        // Over MCP a non-party is refused whatever it cites, and the refusal
+        // changes nothing.
+        let (service, first, _second, conflict) = conflict_fixture(false);
+        let stranger = outsider(&service, "stranger");
+        let message = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: stranger.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "I would like to settle this".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .unwrap();
+        let refused = resolve_locally(
+            &service,
+            &conflict,
+            &stranger,
+            vec![message.id],
+            vec![],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("FORBIDDEN:"),
+            "{refused:#}"
+        );
+        assert_eq!(conflict_status(&service, &conflict), "COORDINATING");
+    }
+
+    /// Cited evidence must be real evidence for this resolution, and a bad
+    /// citation is refused without settling anything.
+    #[test]
+    fn cited_evidence_must_belong_to_the_conflict_and_its_terms() {
+        let (service, first, second, conflict) = conflict_fixture(false);
+        let unlinked = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: second.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "not about the conflict".into(),
+                conflict_id: None,
+                changeset_id: None,
+            })
+            .unwrap();
+        let refused = resolve_locally(
+            &service,
+            &conflict,
+            &second,
+            vec![unlinked.id],
+            vec![],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("INVALID_INPUT:"),
+            "{refused:#}"
+        );
+        let missing = resolve_locally(
+            &service,
+            &conflict,
+            &second,
+            vec![],
+            vec!["apr_missing".into()],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{missing:#}").starts_with("NOT_FOUND:"),
+            "{missing:#}"
+        );
+        let other_terms = service
+            .approve_conflict_resolution(
+                &conflict.id,
+                ResolveConflictRequest {
+                    agent_id: first.id.clone(),
+                    resolution: "split scopes".into(),
+                    rationale: "different plan".into(),
+                },
+            )
+            .unwrap();
+        let mismatch = resolve_locally(
+            &service,
+            &conflict,
+            &second,
+            vec![],
+            vec![other_terms.approval_id.clone()],
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{mismatch:#}").starts_with("APPROVAL_MISMATCH:"),
+            "{mismatch:#}"
+        );
+        // Approving moved it to COORDINATING; no refused citation settled it.
+        assert_eq!(conflict_status(&service, &conflict), "COORDINATING");
+
+        let matching = service
+            .approve_conflict_resolution(
+                &conflict.id,
+                ResolveConflictRequest {
+                    agent_id: first.id.clone(),
+                    resolution: "sequence".into(),
+                    rationale: "replacement lands first".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_locally(
+                &service,
+                &conflict,
+                &second,
+                vec![],
+                vec![matching.approval_id],
+                true
+            )
+            .expect("a matching approval is accepted as evidence")
+            .status,
+            "RESOLVED"
+        );
+    }
+
+    fn share_through_cloud(service: &Foremerge, intent_id: &str, project: &str) {
+        let conn = service.store.lock().unwrap();
+        let _guard = service.store.permit_cloud_projection_writes().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO cloud_replication_state(project_id, updated_at)
+             VALUES(?1, '2026-12-11T00:00:00Z')",
+            [project],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO cloud_projection_state(project_id, updated_at)
+             VALUES(?1, '2026-12-11T00:00:00Z')",
+            [project],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cloud_projection_entities(
+               project_id, tenant_id, entity_type, entity_id, provenance,
+               first_applied_seq, last_applied_seq, source_kind, canonical_json,
+               first_applied_at, last_applied_at
+             ) VALUES(?1, 'ten_test', 'Intent', ?2, 'LOCAL_RECONCILED',
+                      1, 1, 'EVENT', '{}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+            params![project, intent_id],
+        )
+        .unwrap();
+    }
+
+    /// Only a conflict one Cloud coordinator can produce is held for Cloud's
+    /// copy: not one between intents of two Cloud projects, and not a claim
+    /// overlap, since claims are not published to Cloud. Discarding work does
+    /// not dismiss a conflict that is held.
+    #[test]
+    fn only_a_conflict_cloud_will_send_is_held_for_its_copy() {
+        let (service, first, second, conflict) = conflict_fixture(false);
+        share_through_cloud(
+            &service,
+            conflict.source_intent_id.as_deref().unwrap(),
+            "prj_one",
+        );
+        share_through_cloud(&service, &conflict.target_intent_id, "prj_two");
+        service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: second.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "two projects".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .expect("intents of two Cloud projects meet only locally");
+
+        let (service, _first, second, conflict) = conflict_fixture(false);
+        share_through_cloud(
+            &service,
+            conflict.source_intent_id.as_deref().unwrap(),
+            "prj_one",
+        );
+        share_through_cloud(&service, &conflict.target_intent_id, "prj_one");
+        let mut claim_overlap = conflict.clone();
+        claim_overlap.kind = "overlapping_claim".into();
+        {
+            let conn = service.store.lock().unwrap();
+            ensure_not_awaiting_cloud_conflict(&conn, &claim_overlap)
+                .expect("a claim overlap is never sent by Cloud");
+            let held = ensure_not_awaiting_cloud_conflict(&conn, &conflict).unwrap_err();
+            assert!(
+                format!("{held:#}").starts_with("CLOUD_SYNC_PENDING:"),
+                "{held:#}"
+            );
+        }
+        let target_owner: String = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT agent_id FROM intents WHERE id = ?1",
+                [&conflict.target_intent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let owned_by_second = if target_owner == second.id {
+            conflict.target_intent_id.clone()
+        } else {
+            conflict.source_intent_id.clone().unwrap()
+        };
+        let refused = service
+            .discard_work(&second.id, &owned_by_second, "dropping it")
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("CLOUD_SYNC_PENDING:"),
+            "{refused:#}"
+        );
+        assert_eq!(conflict_status(&service, &conflict), "OPEN");
+    }
+
+    /// Cloud has no operation for handing an intent to another agent, so a
+    /// Cloud-shared intent is not adopted locally.
+    #[test]
+    fn a_cloud_shared_intent_is_not_adopted_locally() {
+        let (service, first, second, conflict) = conflict_fixture(false);
+        let target_owner: String = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT agent_id FROM intents WHERE id = ?1",
+                [&conflict.target_intent_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let adopter = if target_owner == first.id {
+            &second
+        } else {
+            &first
+        };
+        share_through_cloud(&service, &conflict.target_intent_id, "prj_one");
+        let refused = service
+            .adopt_intent(&adopter.id, &conflict.target_intent_id, "its owner stopped")
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("CLOUD_SHARED_INTENT:"),
+            "{refused:#}"
+        );
+    }
+
+    /// The public evidence method is a trusted-surface call on a local
+    /// conflict: no approval is required and any registered agent may resolve.
+    #[test]
+    fn resolving_with_evidence_keeps_the_local_rules() {
+        let (service, _first, second, conflict) = conflict_fixture(false);
+        let resolved = service
+            .resolve_conflict_with_evidence(
+                &conflict.id,
+                ResolveConflictRequest {
+                    agent_id: second.id.clone(),
+                    resolution: "sequence".into(),
+                    rationale: "replacement lands first".into(),
+                },
+                vec![],
+                vec![],
+            )
+            .expect("a party resolves a local two-owner conflict without approval");
+        assert_eq!(resolved.status, "RESOLVED");
+        let (service, _first, _second, conflict) = conflict_fixture(false);
+        let operator = outsider(&service, "evidence-operator");
+        assert_eq!(
+            service
+                .resolve_conflict_with_evidence(
+                    &conflict.id,
+                    ResolveConflictRequest {
+                        agent_id: operator.id,
+                        resolution: "sequence".into(),
+                        rationale: "settled by the operator".into(),
+                    },
+                    vec![],
+                    vec![],
+                )
+                .expect("a trusted caller resolves as any registered agent")
+                .status,
+            "RESOLVED"
+        );
+    }
+
+    /// A local conflict keeps 1.0's messaging rules: any registered agent may
+    /// send a message linked to it, as a reviewer or integrator joining the
+    /// conversation does, and the first message moves it to COORDINATING.
+    #[test]
+    fn any_registered_agent_may_message_about_a_local_conflict() {
+        let (service, first, _second, conflict) = conflict_fixture(false);
+        let reviewer = outsider(&service, "reviewer");
+        service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: reviewer.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "both of these touch LifecycleService".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .expect("a non-party may message about a local conflict");
+        assert_eq!(conflict_status(&service, &conflict), "COORDINATING");
+    }
+
+    /// The Cloud coordinator plans publications with foremerge-core's
+    /// planner while this service stores its own findings, and a conflict
+    /// one side records and the other does not can never be reconciled. So
+    /// the two must store the same conflicts, across the rules that decide
+    /// which: accepted work is still compared, one agent's two intents on one
+    /// task are one plan, and stopped work only gets a blocking finding.
+    #[test]
+    fn local_publication_stores_exactly_what_the_shared_planner_plans() {
+        use foremerge_core::{
+            PublishIntentCandidateFact, PublishIntentSource, plan_publish_intent,
+        };
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| outsider(&service, name);
+        let publish = |agent: &Agent, task: &str, operation: Operation, summary: &str| {
+            service
+                .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
+                    agent_id: agent.id.clone(),
+                    task: task.into(),
+                    summary: summary.into(),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", "ParityService"),
+                        operation,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+                .intent
+        };
+        let publisher = register("parity-publisher");
+        let accepted_owner = register("parity-accepted");
+        let stopped_owner = register("parity-stopped");
+        let live_owner = register("parity-live");
+        let own_earlier = publish(
+            &publisher,
+            "parity task",
+            Operation::Extend,
+            "Extend ParityService",
+        );
+        let accepted = publish(
+            &accepted_owner,
+            "accepted",
+            Operation::Extend,
+            "Extend ParityService",
+        );
+        let stopped = publish(
+            &stopped_owner,
+            "stopped",
+            Operation::Extend,
+            "Extend ParityService",
+        );
+        let live = publish(
+            &live_owner,
+            "live",
+            Operation::Modify,
+            "Modify ParityService",
+        );
+        {
+            let conn = service.store.lock().unwrap();
+            conn.execute(
+                "UPDATE intents SET status = 'ACCEPTED' WHERE id = ?1",
+                [&accepted.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE intents SET status = 'IN_PROGRESS', updated_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                [&stopped.id],
+            )
+            .unwrap();
+            assert!(owner_stopped_since(&conn, &stopped.id).unwrap().is_some());
+        }
+
+        // Plan from the ledger as it stands, then publish for real.
+        let (planned, newest) = {
+            let conn = service.store.lock().unwrap();
+            let facts = [&own_earlier, &accepted, &stopped, &live]
+                .into_iter()
+                .map(|intent| {
+                    let stored = intent_by_id(&conn, &intent.id).unwrap();
+                    PublishIntentCandidateFact {
+                        candidate: IntentCandidate {
+                            id: stored.id.clone(),
+                            summary: stored.summary.clone(),
+                            scopes: stored.scopes.clone(),
+                        },
+                        status: stored.status.clone(),
+                        agent_id: stored.agent_id.clone(),
+                        task_id: stored.task_id.clone(),
+                        owner_stopped: owner_stopped_since(&conn, &stored.id).unwrap().is_some(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            (facts, own_earlier.task_id.clone())
+        };
+        let outcome = service
+            .publish_intent(PublishIntentRequest {
+                intent_id: Some("int_zz_parity_new".into()),
+                task_id: None,
+                agent_id: publisher.id.clone(),
+                task: "parity task".into(),
+                summary: "Replace ParityService".into(),
+                rationale: None,
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("symbol", "ParityService"),
+                    Operation::Replace,
+                )],
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap();
+        let plan = plan_publish_intent(
+            &PublishIntentSource {
+                candidate: IntentCandidate {
+                    id: outcome.intent.id.clone(),
+                    summary: outcome.intent.summary.clone(),
+                    scopes: outcome.intent.scopes.clone(),
+                },
+                agent_id: publisher.id.clone(),
+                task_id: newest,
+            },
+            &planned,
+        );
+
+        let mut stored = outcome
+            .conflicts
+            .iter()
+            .map(plan_conflict_lifecycle_identity)
+            .collect::<Vec<_>>();
+        stored.sort();
+        let mut expected = plan
+            .conflicts
+            .iter()
+            .map(|planned| planned.identity.clone())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(stored, expected);
+        assert_eq!(
+            plan.same_plan_candidate_ids,
+            std::slice::from_ref(&own_earlier.id)
+        );
+        let involved = |id: &str| {
+            expected.iter().any(|identity| {
+                identity.source_intent_id.as_deref() == Some(id) || identity.target_intent_id == id
+            })
+        };
+        assert!(
+            !involved(&own_earlier.id),
+            "no conflict against the same plan"
+        );
+        assert!(involved(&accepted.id), "accepted work is still compared");
+        assert!(involved(&live.id));
+        assert!(
+            outcome
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.target_intent_id == stopped.id
+                    || conflict.source_intent_id.as_deref() == Some(stopped.id.as_str()))
+                .all(|conflict| conflict.severity == "HIGH"),
+            "only a blocking finding is stored against stopped work"
+        );
+    }
+
+    fn plan_conflict_lifecycle_identity(conflict: &Conflict) -> ConflictLifecycleIdentity {
+        plan_conflict_lifecycle(ConflictFinding {
+            kind: conflict.kind.clone(),
+            severity: conflict.severity.clone(),
+            score: conflict.score,
+            source_intent_id: conflict.source_intent_id.clone(),
+            target_intent_id: conflict.target_intent_id.clone(),
+            scope: conflict.scope.clone(),
+            explanation: conflict.explanation.clone(),
+            suggestion: conflict.suggestion.clone(),
+            evidence: conflict.evidence.clone(),
+        })
+        .identity
+    }
+
+    /// A conflict between two Cloud-shared intents, detected here before
+    /// Cloud's copy arrives, is refused for every local write: a message would
+    /// not reach the other machine, and a local status would no longer match
+    /// the copy sync later brings. With only one intent shared, the conflict is
+    /// local and keeps the 1.0 rules.
+    #[test]
+    fn a_conflict_awaiting_its_cloud_copy_refuses_local_writes() {
+        let (service, first, second, conflict) = conflict_fixture(false);
+        let share = |intent_id: &str| {
+            let conn = service.store.lock().unwrap();
+            let _guard = service.store.permit_cloud_projection_writes().unwrap();
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO cloud_replication_state(project_id, updated_at)
+                   VALUES('prj_test', '2026-12-11T00:00:00Z');
+                 INSERT OR IGNORE INTO cloud_projection_state(project_id, updated_at)
+                   VALUES('prj_test', '2026-12-11T00:00:00Z');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cloud_projection_entities(
+                   project_id, tenant_id, entity_type, entity_id, provenance,
+                   first_applied_seq, last_applied_seq, source_kind, canonical_json,
+                   first_applied_at, last_applied_at
+                 ) VALUES('prj_test', 'ten_test', 'Intent', ?1, 'LOCAL_RECONCILED',
+                          1, 1, 'EVENT', '{}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+                [intent_id],
+            )
+            .unwrap();
+        };
+        share(&conflict.target_intent_id);
+        // One shared intent: still a local conflict.
+        assert_eq!(
+            conflict_status(&service, &conflict),
+            "OPEN",
+            "sharing one intent changes nothing"
+        );
+        service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: second.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "one side is shared".into(),
+                conflict_id: Some(conflict.id.clone()),
+                changeset_id: None,
+            })
+            .expect("a conflict with one shared intent stays local");
+
+        let (service, first, second, conflict) = conflict_fixture(false);
+        let share = |intent_id: &str| {
+            let conn = service.store.lock().unwrap();
+            let _guard = service.store.permit_cloud_projection_writes().unwrap();
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO cloud_replication_state(project_id, updated_at)
+                   VALUES('prj_test', '2026-12-11T00:00:00Z');
+                 INSERT OR IGNORE INTO cloud_projection_state(project_id, updated_at)
+                   VALUES('prj_test', '2026-12-11T00:00:00Z');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cloud_projection_entities(
+                   project_id, tenant_id, entity_type, entity_id, provenance,
+                   first_applied_seq, last_applied_seq, source_kind, canonical_json,
+                   first_applied_at, last_applied_at
+                 ) VALUES('prj_test', 'ten_test', 'Intent', ?1, 'LOCAL_RECONCILED',
+                          1, 1, 'EVENT', '{}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z')",
+                [intent_id],
+            )
+            .unwrap();
+        };
+        share(conflict.source_intent_id.as_deref().unwrap());
+        share(&conflict.target_intent_id);
+        let pending = |error: anyhow::Error| {
+            assert!(
+                format!("{error:#}").starts_with("CLOUD_SYNC_PENDING:"),
+                "{error:#}"
+            );
+        };
+        pending(
+            service
+                .coordinate_with_agent(CoordinateRequest {
+                    from_agent_id: second.id.clone(),
+                    to_agent_id: first.id.clone(),
+                    message: "agreed?".into(),
+                    conflict_id: Some(conflict.id.clone()),
+                    changeset_id: None,
+                })
+                .unwrap_err(),
+        );
+        pending(resolve_locally(&service, &conflict, &second, vec![], vec![], false).unwrap_err());
+        pending(
+            service
+                .approve_conflict_resolution(
+                    &conflict.id,
+                    ResolveConflictRequest {
+                        agent_id: first.id.clone(),
+                        resolution: "sequence".into(),
+                        rationale: "replacement lands first".into(),
+                    },
+                )
+                .unwrap_err(),
+        );
+        assert_eq!(conflict_status(&service, &conflict), "OPEN");
+        let messages: i64 = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM coordination_messages", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(messages, 0, "a refused message is not stored");
+    }
+
+    #[test]
+    fn resolution_rolls_back_every_projection_when_a_late_event_write_fails() {
+        let (service, approver, resolver, conflict) = conflict_fixture(false);
+        let approval = service
+            .approve_conflict_resolution(
+                &conflict.id,
+                ResolveConflictRequest {
+                    agent_id: approver.id,
+                    resolution: "sequence".into(),
+                    rationale: "preserve both changes".into(),
+                },
+            )
+            .unwrap();
+        service
+            .store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_test_resolution_event
+                 BEFORE INSERT ON events
+                 WHEN NEW.event_type = 'conflict.resolved'
+                 BEGIN SELECT RAISE(ABORT, 'injected resolution event failure'); END;",
+            )
+            .unwrap();
+        let generic_decisions_before: i64 = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM decisions", [], |row| row.get(0))
+            .unwrap();
+
+        let error = service
+            .resolve_conflict_with_evidence(
+                &conflict.id,
+                ResolveConflictRequest {
+                    agent_id: resolver.id,
+                    resolution: "sequence".into(),
+                    rationale: "preserve both changes".into(),
+                },
+                vec![],
+                vec![approval.approval_id],
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected resolution event failure"));
+
+        let conn = service.store.lock().unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM conflicts WHERE id = ?1",
+                [&conflict.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let projections: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM conflict_resolution_decisions
+                 WHERE conflict_id = ?1",
+                [&conflict.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let resolution_events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE event_type = 'conflict.resolved' AND entity_id = ?1",
+                [&conflict.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let generic_decisions_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM decisions", [], |row| row.get(0))
+            .unwrap();
+        let resolved_by_edges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE kind = 'RESOLVED_BY'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "COORDINATING");
+        assert_eq!((projections, resolution_events), (0, 0));
+        assert_eq!(generic_decisions_after, generic_decisions_before);
+        assert_eq!(resolved_by_edges, 0);
+    }
+
+    #[test]
+    fn client_chosen_ids_are_honored_and_strictly_prefix_validated() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = service
+            .register_agent(RegisterAgentRequest {
+                agent_id: Some("agt_client_01".into()),
+                name: "client agent".into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap()
+            .agent;
+        assert_eq!(agent.id, "agt_client_01");
+
+        let intent = service
+            .publish_intent(PublishIntentRequest {
+                intent_id: Some("int_client_01".into()),
+                task_id: Some("tsk_client_01".into()),
+                agent_id: agent.id,
+                task: "stable task".into(),
+                summary: "stable intent".into(),
+                rationale: None,
+                scopes: vec![],
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent;
+        assert_eq!(intent.id, "int_client_01");
+        assert_eq!(intent.task_id, "tsk_client_01");
+
+        let error = service
+            .register_agent(RegisterAgentRequest {
+                agent_id: Some("int_wrong_prefix".into()),
+                name: "invalid".into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("agent_id must start with 'agt_'"));
+    }
+
+    #[test]
+    fn cloud_command_builders_enforce_the_minimal_data_boundary() {
+        let agent = Agent {
+            id: "agt_private_01".into(),
+            name: "privacy-agent".into(),
+            model: Some("test-model".into()),
+            capabilities: vec!["testing".into()],
+            worktree: Some("/Users/private/secret-repository".into()),
+            git_branch: Some("secret-branch".into()),
+            git_head: Some("secret-head".into()),
+            status: "ACTIVE".into(),
+            registered_at: "2026-08-28T00:00:00Z".into(),
+        };
+        let register = serde_json::to_value(cloud_register_agent_request(&agent)).unwrap();
+        assert_eq!(
+            register,
+            json!({
+                "agent_id": "agt_private_01",
+                "name": "privacy-agent",
+                "model": "test-model",
+                "capabilities": ["testing"],
+                "worktree": null
+            })
+        );
+        let register_text = register.to_string();
+        for private in ["/Users/private", "secret-branch", "secret-head"] {
+            assert!(!register_text.contains(private));
+        }
+
+        let intent = Intent {
+            id: "int_private_01".into(),
+            agent_id: agent.id,
+            task_id: "tsk_private_01".into(),
+            task: "coordinate privacy boundary".into(),
+            summary: "Publish only structured coordination facts".into(),
+            rationale: Some("private prompt and chain-of-thought".into()),
+            scopes: vec![ScopeClaim::new(
+                Scope::new("component", "privacy-boundary"),
+                Operation::Modify,
+            )],
+            depends_on: vec!["int_dependency_01".into()],
+            metadata: json!({
+                "source": "private source",
+                "diff": "private diff",
+                "prompt": "private prompt",
+                "reasoning": "private reasoning",
+                "secret": "private secret",
+                "env": "private environment",
+                "stdout": "private stdout",
+                "stderr": "private stderr"
+            }),
+            status: "INTENT".into(),
+            created_at: "2026-08-28T00:00:00Z".into(),
+            updated_at: "2026-08-28T00:00:00Z".into(),
+            open_conflicts: None,
+        };
+        let publish = serde_json::to_value(cloud_publish_intent_request(&intent)).unwrap();
+        assert_eq!(
+            publish,
+            json!({
+                "intent_id": "int_private_01",
+                "task_id": "tsk_private_01",
+                "agent_id": "agt_private_01",
+                "task": "coordinate privacy boundary",
+                "summary": "Publish only structured coordination facts",
+                "rationale": null,
+                "scopes": [{
+                    "kind": "component",
+                    "key": "privacy-boundary",
+                    "operation": "modify"
+                }],
+                "depends_on": ["int_dependency_01"],
+                "metadata": {}
+            })
+        );
+        let publish_text = publish.to_string();
+        for private in [
+            "chain-of-thought",
+            "private source",
+            "private diff",
+            "private prompt",
+            "private reasoning",
+            "private secret",
+            "private environment",
+            "private stdout",
+            "private stderr",
+        ] {
+            assert!(!publish_text.contains(private));
+        }
+    }
 
     /// Adoption has to actually rescue the work. The refusal paths are tested
     /// elsewhere; this is the success path, and it asserts the state the
@@ -5810,6 +7870,7 @@ mod tests {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let owner = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "owner".into(),
                 model: None,
                 capabilities: vec![],
@@ -5819,6 +7880,7 @@ mod tests {
             .agent;
         let rescuer = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "rescuer".into(),
                 model: None,
                 capabilities: vec![],
@@ -5828,6 +7890,8 @@ mod tests {
             .agent;
         let intent = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: owner.id.clone(),
                 task: "rescue".into(),
                 summary: "Add a greeting helper".into(),
@@ -5908,6 +7972,8 @@ mod tests {
         let publish = |agent: &Agent, summary: &str, scope: Scope, operation: Operation| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: "status-size".into(),
                     summary: summary.into(),
@@ -6104,6 +8170,8 @@ mod tests {
         for agent in [&first, &second] {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: "status-size".into(),
                     summary: "Edit the shared module".into(),
@@ -6161,6 +8229,7 @@ mod tests {
     fn register(service: &Foremerge, name: &str) -> Agent {
         service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: name.into(),
                 model: None,
                 capabilities: vec![],
@@ -6235,6 +8304,8 @@ mod tests {
         let rescuer = register(&service, "rescuer");
         let intent = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: owner.id.clone(),
                 task: "greet".into(),
                 summary: "Add a greeting helper".into(),
@@ -6326,6 +8397,8 @@ mod tests {
         let publish = |agent: &Agent| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: "payments".into(),
                     summary: format!("{} edits payments", agent.name),
@@ -6575,6 +8648,7 @@ mod tests {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let first = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "stripe-agent".into(),
                 model: Some("test".into()),
                 capabilities: vec![],
@@ -6584,6 +8658,7 @@ mod tests {
             .agent;
         let second = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "paypal-agent".into(),
                 model: Some("test".into()),
                 capabilities: vec![],
@@ -6594,6 +8669,8 @@ mod tests {
         let make_intent = |agent: &Agent, summary: &str| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{} task", agent.name),
                     summary: summary.into(),
@@ -6644,6 +8721,7 @@ mod tests {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let agent = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "scope-agent".into(),
                 model: None,
                 capabilities: vec![],
@@ -6654,6 +8732,8 @@ mod tests {
 
         let error = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: "invalid scope".into(),
                 summary: "Exercise the typed API boundary".into(),
@@ -6671,6 +8751,8 @@ mod tests {
 
         let error = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: "scalar metadata".into(),
                 summary: "Reject scalar metadata".into(),
@@ -6712,6 +8794,7 @@ mod tests {
         let register = |name: &str| {
             service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -6724,6 +8807,8 @@ mod tests {
         let publish = |agent: &Agent, scope: Scope| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{} task", agent.name),
                     summary: "search".into(),
@@ -6771,6 +8856,7 @@ mod tests {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let agent = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "config-agent".into(),
                 model: None,
                 capabilities: vec![],
@@ -6781,6 +8867,8 @@ mod tests {
         let declared = Scope::new("config", "MERGE_MODE=replace");
         let intent = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: "merge defaults".into(),
                 summary: "Change the default merge mode".into(),
@@ -6837,6 +8925,7 @@ mod tests {
         let register = |name: &str| {
             service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -6848,6 +8937,8 @@ mod tests {
         let publish = |agent: &Agent, operation: Operation| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{} task", agent.name),
                     summary: "Change PaymentService".into(),
@@ -6952,6 +9043,7 @@ mod tests {
         for name in ["first-agent", "second-agent"] {
             let agent = service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -6961,6 +9053,8 @@ mod tests {
                 .agent;
             let intent = service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{name} task"),
                     summary: "Adjust search and its feature flag".into(),
@@ -7023,6 +9117,7 @@ mod tests {
         let register = |name: &str| {
             service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -7036,6 +9131,8 @@ mod tests {
         let publish = |agent: &Agent, scope: Scope| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{} task", agent.name),
                     summary: format!("{} intent", agent.name),
@@ -7100,6 +9197,7 @@ mod tests {
         let register = |name: &str| {
             service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -7113,6 +9211,8 @@ mod tests {
         let publish = |agent: &Agent, scope: Scope| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: format!("{} task", agent.name),
                     summary: format!("{} intent", agent.name),
@@ -7150,14 +9250,44 @@ mod tests {
         )
         .warnings
         .remove(0);
+        let first_message = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: first.id.clone(),
+                to_agent_id: second.id.clone(),
+                message: "Keep the shared semantic scope stable".into(),
+                conflict_id: Some(initial.id.clone()),
+                changeset_id: None,
+            })
+            .unwrap();
+        let second_message = service
+            .coordinate_with_agent(CoordinateRequest {
+                from_agent_id: second.id.clone(),
+                to_agent_id: first.id.clone(),
+                message: "Agreed; sequence edits behind that scope".into(),
+                conflict_id: Some(initial.id.clone()),
+                changeset_id: None,
+            })
+            .unwrap();
+        let approval = service
+            .approve_conflict_resolution(
+                &initial.id,
+                ResolveConflictRequest {
+                    agent_id: first.id.clone(),
+                    resolution: "share the semantic scope".into(),
+                    rationale: "agents agreed to sequence edits".into(),
+                },
+            )
+            .unwrap();
         service
-            .resolve_conflict(
+            .resolve_conflict_with_evidence(
                 &initial.id,
                 ResolveConflictRequest {
                     agent_id: second.id.clone(),
                     resolution: "share the semantic scope".into(),
                     rationale: "agents agreed to sequence edits".into(),
                 },
+                vec![first_message.id, second_message.id],
+                vec![approval.approval_id],
             )
             .unwrap();
 
@@ -7221,6 +9351,7 @@ mod tests {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let agent = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: "query-agent".into(),
                 model: None,
                 capabilities: vec![],
@@ -7231,6 +9362,8 @@ mod tests {
         let publish = |task: String, scope: Scope| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     summary: task.clone(),
                     task,
@@ -7332,6 +9465,7 @@ mod tests {
     fn quickwin_agent(service: &Foremerge, name: &str) -> Agent {
         service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: name.into(),
                 model: None,
                 capabilities: vec![],
@@ -7349,6 +9483,8 @@ mod tests {
     ) -> PublishIntentOutcome {
         service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: format!("{summary} task"),
                 summary: summary.into(),
@@ -7769,6 +9905,7 @@ mod tests {
     fn stopped_work_agent(service: &Foremerge, name: &str) -> Agent {
         service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: name.into(),
                 model: None,
                 capabilities: vec![],
@@ -7787,6 +9924,8 @@ mod tests {
     ) -> PublishIntentOutcome {
         service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: summary.into(),
                 summary: summary.into(),
@@ -8557,6 +10696,7 @@ mod publish_hygiene_tests {
     fn agent(service: &Foremerge, name: &str) -> Agent {
         service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: name.into(),
                 model: None,
                 capabilities: vec![],
@@ -8570,6 +10710,8 @@ mod publish_hygiene_tests {
     /// it are a divergent rewrite, and a file both copies modify.
     fn plan(agent: &Agent, task: &str, summary: &str) -> PublishIntentRequest {
         PublishIntentRequest {
+            intent_id: None,
+            task_id: None,
             agent_id: agent.id.clone(),
             task: task.into(),
             summary: summary.into(),

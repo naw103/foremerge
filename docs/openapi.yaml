@@ -463,6 +463,42 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/conflicts/{id}/approvals:
+    get:
+      operationId: listConflictApprovals
+      summary: Read the resolution approvals recorded for a conflict
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: approveConflictResolution
+      summary: Approve an exact resolution and rationale as one of the conflict's parties
+      description: >-
+        The approval is immutable and bound to the conflict and the normalized
+        terms. The other party cites its apr_ id in approval_ids when it
+        resolves. A conflict shared through Foremerge Cloud whose two intents
+        have different owners can only be resolved with one.
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveConflictResolutionRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/conflicts/{id}/resolve:
     post:
       operationId: resolveConflict
@@ -964,6 +1000,41 @@ components:
         rationale:
           type: string
           minLength: 1
+        coordination_message_ids:
+          type: array
+          maxItems: 32
+          default: []
+          description: >-
+            msg_ ids linked to this conflict where the parties agreed, kept as
+            provenance. On a local conflict they never change who may resolve.
+          items:
+            type: string
+            pattern: "^msg_"
+        approval_ids:
+          type: array
+          maxItems: 1
+          default: []
+          description: >-
+            The other party's apr_ approval of these exact terms. Required for
+            a conflict shared through Foremerge Cloud whose two intents have
+            different owners; optional evidence on a local conflict.
+          items:
+            type: string
+            pattern: "^apr_"
+    ApproveConflictResolutionRequest:
+      type: object
+      required: [agent_id, resolution, rationale]
+      properties:
+        agent_id:
+          type: string
+        resolution:
+          type: string
+          minLength: 1
+          maxLength: 256
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 4096
     TestEvidence:
       type: object
       required: [command, status]

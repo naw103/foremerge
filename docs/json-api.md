@@ -71,7 +71,9 @@ The machine-readable form of this contract is
 | `POST` | `/v1/intents` | Publish an intent and detect conflicts |
 | `POST` | `/v1/claims` | Make advisory semantic claims |
 | `POST` | `/v1/conflicts/check` | Preflight or recheck intent conflicts |
-| `POST` | `/v1/conflicts/{id}/resolve` | Resolve a persisted conflict with rationale |
+| `POST` | `/v1/conflicts/{id}/resolve` | Resolve a persisted conflict with rationale, optionally citing `coordination_message_ids` and `approval_ids` |
+| `GET` | `/v1/conflicts/{id}/approvals` | Read the resolution approvals recorded for a conflict |
+| `POST` | `/v1/conflicts/{id}/approvals` | Approve an exact resolution and rationale as one of the conflict's parties |
 | `POST` | `/v1/changesets` | Publish implementation and provenance |
 | `POST` | `/v1/changesets/{id}/validate` | Execute validation for one fingerprint |
 | `POST` | `/v1/changesets/{id}/accept` | Apply the verification/conflict acceptance gate |

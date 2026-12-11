@@ -1952,6 +1952,7 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
         vec![
             "accept_changeset",
             "adopt_work",
+            "approve_conflict_resolution",
             "check_conflicts",
             "claim_work",
             "coordinate_with_agent",
@@ -1959,6 +1960,7 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
             "get_changeset",
             "get_intent",
             "list_agents",
+            "list_conflict_approvals",
             "mark_waiting",
             "publish_changeset",
             "publish_intent",
@@ -3710,6 +3712,55 @@ fn repeated_claim_overlap_warnings_use_the_persisted_conflict_and_graph_resoluti
     assert_eq!(before_nodes[0]["key"], conflict_id);
     assert_eq!(before_nodes[0]["data"]["status"], "OPEN");
 
+    let first_message = cli_success(
+        &repo.root,
+        None,
+        vec![
+            "coordinate".to_string(),
+            "send".to_string(),
+            "--from".to_string(),
+            first_agent.clone(),
+            "--to".to_string(),
+            second_agent.clone(),
+            "--message".to_string(),
+            "I will keep the shared ledger interface stable".to_string(),
+            "--conflict".to_string(),
+            conflict_id.clone(),
+        ],
+    );
+    let second_message = cli_success(
+        &repo.root,
+        None,
+        vec![
+            "coordinate".to_string(),
+            "send".to_string(),
+            "--from".to_string(),
+            second_agent.clone(),
+            "--to".to_string(),
+            first_agent.clone(),
+            "--message".to_string(),
+            "Agreed; instrumentation will preserve that interface".to_string(),
+            "--conflict".to_string(),
+            conflict_id.clone(),
+        ],
+    );
+
+    let approval = cli_success(
+        &repo.root,
+        None,
+        vec![
+            "conflicts".to_string(),
+            "approve".to_string(),
+            conflict_id.clone(),
+            "--agent".to_string(),
+            first_agent,
+            "--resolution".to_string(),
+            "Share the stable ledger contract".to_string(),
+            "--rationale".to_string(),
+            "Both agents can work behind a stable interface".to_string(),
+        ],
+    );
+
     let resolved = cli_success(
         &repo.root,
         None,
@@ -3723,6 +3774,15 @@ fn repeated_claim_overlap_warnings_use_the_persisted_conflict_and_graph_resoluti
             "Share the stable ledger contract".to_string(),
             "--rationale".to_string(),
             "Both agents can work behind a stable interface".to_string(),
+            "--coordination-message-id".to_string(),
+            first_message["data"]["id"].as_str().unwrap().to_string(),
+            "--coordination-message-id".to_string(),
+            second_message["data"]["id"].as_str().unwrap().to_string(),
+            "--approval-id".to_string(),
+            approval["data"]["approval_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
         ],
     );
     assert_eq!(resolved["data"]["id"], conflict_id);

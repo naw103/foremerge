@@ -461,6 +461,30 @@ fn validate_staged_schema(staged: &Path) -> Result<()> {
         conn.execute("ATTACH DATABASE ?1 AS backup", [staged.to_string_lossy()])?;
         let tables = names(&conn, "table")?;
         conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM main.meta;")?;
+        // The triggers guard live writes: append-only tables, Cloud aliases
+        // that must match a conflict already present, evidence that must
+        // arrive while its conflict is still open. A restore copies a whole
+        // ledger at once, in no order those checks expect, so they are lifted
+        // for the copy and put back, inside this transaction, before anything
+        // commits. The foreign key and integrity checks below still run on
+        // the result.
+        let triggers = {
+            let mut statement = conn.prepare(
+                "SELECT name, sql FROM main.sqlite_master
+                 WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (name, _) in &triggers {
+            conn.execute_batch(&format!(
+                "DROP TRIGGER main.\"{}\";",
+                name.replace('"', "\"\"")
+            ))?;
+        }
         for table in &tables {
             let columns = table_columns(&conn, table)?
                 .into_iter()
@@ -484,6 +508,9 @@ fn validate_staged_schema(staged: &Path) -> Result<()> {
             if count("main")? != count("backup")? {
                 bail!("INVALID_INPUT: not every {table} row of the backup could be restored");
             }
+        }
+        for (_, sql) in &triggers {
+            conn.execute_batch(sql)?;
         }
         conn.execute_batch("COMMIT;")?;
         conn.execute_batch("DETACH DATABASE backup;")?;
@@ -1259,5 +1286,94 @@ mod tests {
             let distinct: std::collections::BTreeSet<_> = reserved.iter().collect();
             assert_eq!(distinct.len(), CALLERS, "{reserved:?}");
         }
+    }
+
+    /// A backup from a Cloud-linked repository restores. Its rows are copied
+    /// in no particular order, and the triggers that guard live writes (a
+    /// Cloud alias must match a conflict already present) would refuse rows
+    /// that are fine once the copy is complete; they are reinstalled after.
+    #[test]
+    fn a_backup_with_cloud_links_restores_and_keeps_its_guards() {
+        use crate::Foremerge;
+        use crate::db::Store;
+        use crate::model::*;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let backup = temp.path().join("backup").join("state.sqlite3");
+        {
+            let store = Store::open(&backup).expect("create backup ledger");
+            let service = Foremerge::new(store.clone());
+            let register = |name: &str| {
+                service
+                    .register_agent(RegisterAgentRequest {
+                        agent_id: None,
+                        name: name.into(),
+                        model: None,
+                        capabilities: vec![],
+                        worktree: None,
+                    })
+                    .unwrap()
+                    .agent
+            };
+            let publish = |agent: &Agent, operation: Operation| {
+                service
+                    .publish_intent(PublishIntentRequest {
+                        intent_id: None,
+                        task_id: None,
+                        agent_id: agent.id.clone(),
+                        task: format!("{operation:?} restore"),
+                        summary: format!("{operation:?} RestoreService"),
+                        rationale: None,
+                        scopes: vec![ScopeClaim::new(
+                            Scope::new("symbol", "RestoreService"),
+                            operation,
+                        )],
+                        depends_on: vec![],
+                        metadata: serde_json::json!({}),
+                    })
+                    .unwrap()
+            };
+            publish(&register("restore-first"), Operation::Replace);
+            let conflict = publish(&register("restore-second"), Operation::Extend)
+                .conflicts
+                .remove(0);
+            let conn = store.lock().expect("lock");
+            let _guard = store.permit_cloud_projection_writes().expect("guard");
+            conn.execute_batch(
+                "INSERT INTO cloud_replication_state(project_id, tenant_id, updated_at)
+                   VALUES('prj_restore', 'ten_restore', '2026-12-11T00:00:00Z');
+                 INSERT INTO cloud_projection_state(project_id, tenant_id, updated_at)
+                   VALUES('prj_restore', 'ten_restore', '2026-12-11T00:00:00Z');",
+            )
+            .expect("seed Cloud state");
+            conn.execute(
+                "INSERT INTO cloud_conflict_aliases(
+                   tenant_id, project_id, cloud_conflict_id, local_conflict_id, provenance,
+                   source_intent_id, target_intent_id, kind, scope_identity,
+                   first_applied_seq, last_applied_seq, source_kind, canonical_json,
+                   first_applied_at, last_applied_at
+                 ) SELECT 'ten_restore', 'prj_restore', 'cfl_cloud_restore', id,
+                          'LOCAL_RECONCILED', source_intent_id, target_intent_id, kind,
+                          scope_identity, 1, 1, 'EVENT', '{}',
+                          '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'
+                   FROM conflicts WHERE id = ?1",
+                [&conflict.id],
+            )
+            .expect("link the conflict to Cloud");
+        }
+        let target = temp.path().join("live").join("state.sqlite3");
+        drop(Store::open(&target).expect("create the ledger to reset"));
+        let restored = reset(&target, Some(&backup), true, None, true).expect("restore");
+        assert_eq!(restored["applied"], true, "{restored}");
+        let conn = Connection::open(&target).expect("open restored ledger");
+        let links: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cloud_conflict_aliases", [], |row| {
+                row.get(0)
+            })
+            .expect("count links");
+        assert_eq!(links, 1);
+        let guard = conn
+            .execute("DELETE FROM cloud_conflict_aliases", [])
+            .expect_err("the restored links keep their guard");
+        assert!(guard.to_string().contains("durable"), "{guard}");
     }
 }

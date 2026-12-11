@@ -85,6 +85,7 @@ async fn committed_benchmark_corpus_matches_executable_ground_truth() {
         for input in &scenario.agents {
             let agent = service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: input.label.clone(),
                     model: Some("benchmark-scripted".into()),
                     capabilities: vec![],
@@ -94,6 +95,8 @@ async fn committed_benchmark_corpus_matches_executable_ground_truth() {
                 .agent;
             latest_conflicts = service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id,
                     task: input.task.clone(),
                     summary: input.intent.clone(),
@@ -163,6 +166,7 @@ async fn run_validation_gate(scenario: &Scenario) {
     let input = &scenario.agents[0];
     let agent = service
         .register_agent(RegisterAgentRequest {
+            agent_id: None,
             name: input.label.clone(),
             model: Some("benchmark-scripted".into()),
             capabilities: vec![],
@@ -172,6 +176,8 @@ async fn run_validation_gate(scenario: &Scenario) {
         .agent;
     let intent = service
         .publish_intent(PublishIntentRequest {
+            intent_id: None,
+            task_id: None,
             agent_id: agent.id.clone(),
             task: input.task.clone(),
             summary: input.intent.clone(),
