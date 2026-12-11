@@ -379,11 +379,17 @@ enum WorkCommand {
         reason: String,
     },
     /// End a wait marked with `work wait`: you are working on the intent
-    /// again. Claiming its scopes does the same.
+    /// again. Claiming its scopes does the same where claiming is allowed;
+    /// once a ChangeSet is published, use this. With --human instead of
+    /// --agent, a person clears the wait of work whose owner will not return;
+    /// that records no activity, so untouched work then reads as stopped.
     Resume {
         intent_id: String,
-        #[arg(long = "agent")]
-        agent_id: String,
+        #[arg(long = "agent", required_unless_present = "human")]
+        agent_id: Option<String>,
+        /// Act as a person rather than as the owning agent.
+        #[arg(long, conflicts_with = "agent_id")]
+        human: bool,
     },
     /// Poll semantic events as they cross useful boundaries.
     Watch {
@@ -396,12 +402,16 @@ enum WorkCommand {
         once: bool,
     },
     /// Close work that will not continue, preserving its audit trail:
-    /// abandoned work, or with --landed, work that reached Git without going
-    /// through acceptance.
+    /// abandoned work, accepted work that a person rejected, or with
+    /// --landed, work that reached Git without going through acceptance.
+    /// With --human instead of --agent, a person closes anyone's work.
     Discard {
         intent_id: String,
-        #[arg(long = "agent")]
-        agent_id: String,
+        #[arg(long = "agent", required_unless_present = "human")]
+        agent_id: Option<String>,
+        /// Act as a person rather than as the owning agent.
+        #[arg(long, conflicts_with_all = ["agent_id", "landed"])]
+        human: bool,
         #[arg(long)]
         reason: String,
         /// The commit, branch or tag the work landed in. The intent still ends
@@ -1336,15 +1346,23 @@ async fn execute_service(
         Commands::Work(WorkCommand::Resume {
             intent_id,
             agent_id,
-        }) => serde_json::to_value(service.resume_work(&agent_id, &intent_id)?)?,
+            human: _,
+        }) => serde_json::to_value(match agent_id {
+            Some(agent_id) => service.resume_work(&agent_id, &intent_id)?,
+            None => service.clear_wait_as_human(&intent_id)?,
+        })?,
         Commands::Work(WorkCommand::Discard {
             intent_id,
             agent_id,
+            human: _,
             reason,
             landed,
-        }) => serde_json::to_value(match landed {
-            Some(landed) => service.close_landed_work(&agent_id, &intent_id, &reason, &landed)?,
-            None => service.discard_work(&agent_id, &intent_id, &reason)?,
+        }) => serde_json::to_value(match (agent_id, landed) {
+            (Some(agent_id), Some(landed)) => {
+                service.close_landed_work(&agent_id, &intent_id, &reason, &landed)?
+            }
+            (Some(agent_id), None) => service.discard_work(&agent_id, &intent_id, &reason)?,
+            (None, _) => service.discard_work_as_human(&intent_id, &reason)?,
         })?,
         Commands::Work(WorkCommand::Watch {
             mut after_seq,

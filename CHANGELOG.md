@@ -78,7 +78,27 @@ changes when they are called out here with a migration note.
   it. The wait ends when the intent is committed or discarded, or when its
   owner resumes it (`mark_waiting` with `waiting: false`; CLI:
   `foremerge work resume`; HTTP: `POST /v1/work/{id}/resume`; or a claim on
-  it). Nothing ends it on a timer.
+  it, before a ChangeSet is published). Nothing ends it on a timer. A person
+  can end a wait whose owner will not return with
+  `foremerge work resume INTENT_ID --human`; that records no activity, so
+  untouched work then reads as stopped. Every running Foremerge process on a
+  ledger, MCP servers and `serve` included, has to be upgraded and restarted
+  before relying on this: an older binary does not know the mark and can still
+  adopt marked work.
+- Accepted work that a person rejects can now be closed. It never lands, so it
+  used to wait on its commit for good and block every later candidate that
+  conflicted with it. `discard_work` (CLI: `foremerge work discard`; HTTP:
+  `POST /v1/work/{id}/discard`) now accepts an ACCEPTED intent with a reason,
+  from its owner, or from a person with `foremerge work discard INTENT_ID
+  --human --reason TEXT`. The intent becomes DISCARDED with the disposition
+  `rejected_after_acceptance` in its `work.discarded` event, its ChangeSet
+  keeps its ACCEPTED status and verification as history, and `record_commit`
+  refuses that ChangeSet from then on. `--landed` is refused for ACCEPTED work,
+  whose landing `record_commit` records.
+- A validation run now counts as activity on its intent when it starts, not
+  only when it finishes, so work under a running check is never stopped work
+  and cannot be adopted mid-run. The validation timeout cap (an hour) stays
+  below the two-hour stopped-work threshold.
 
 ### Changed
 

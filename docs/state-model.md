@@ -245,6 +245,21 @@ is derived the same way, from the intent's `updated_at`, its claims and its
 wait. Neither changes the intent's status, and reading either writes nothing.
 See [Conflict detection](conflict-detection.md#work-nobody-is-doing-any-more).
 
+A wait ends only when it is resumed: by its owner (`mark_waiting` with
+`waiting: false`, or `foremerge work resume --agent`), or by a person with
+`foremerge work resume INTENT_ID --human`, for work whose owner will not
+return. A person's resume records no activity, so untouched work then reads
+as stopped. A validation run counts as activity from the moment it starts, so
+work under a running check is never stopped work.
+
+An `ACCEPTED` intent that a person rejects never lands, so it would otherwise
+wait on its commit for good. Its owner closes it with `discard_work` and a
+reason, or a person with `foremerge work discard INTENT_ID --human --reason
+TEXT`. The intent becomes `DISCARDED`, its `work.discarded` event records the
+disposition `rejected_after_acceptance`, and its ChangeSet keeps its
+`ACCEPTED` status and verification as history; `record_commit` refuses that
+ChangeSet from then on. Nothing records it as landed.
+
 ## Validation freshness
 
 Conceptually, a validation key is:
