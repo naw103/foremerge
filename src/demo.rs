@@ -481,6 +481,7 @@ fn play(sandbox: &Path, options: Options) -> Result<Report> {
 fn register(service: &Foremerge, name: &str, worktree: &Path) -> Result<Agent> {
     Ok(service
         .register_agent(RegisterAgentRequest {
+            agent_id: None,
             name: name.to_string(),
             model: None,
             capabilities: Vec::new(),
@@ -496,7 +497,9 @@ fn intent_request(
     operation: Operation,
 ) -> PublishIntentRequest {
     PublishIntentRequest {
+        intent_id: None,
         agent_id: agent_id.to_string(),
+        task_id: None,
         task: task.to_string(),
         summary: summary.to_string(),
         rationale: None,
