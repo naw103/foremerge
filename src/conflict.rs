@@ -1614,6 +1614,11 @@ mod tests {
                 "symbol:app/billing/Invoice::total",
             ),
             ("symbol:INVOICE", "symbol:invoice::Total"),
+            // A dotted member reads as `::` (I-066), so its class contains it.
+            (
+                "symbol:CheckoutController",
+                "symbol:CheckoutController.checkout",
+            ),
         ] {
             assert_eq!(
                 nesting(&scope(container), &scope(inner)),
@@ -1631,10 +1636,10 @@ mod tests {
             ("symbol:Invoice::to", "symbol:Invoice::total"),
             // A namespace separator is not a containment boundary.
             ("symbol:App\\Billing", "symbol:App\\Billing\\Invoice"),
-            // A dotted member keeps reading as a namespace path (I-066).
+            // A dot before a capitalized member stays a namespace separator.
             (
                 "symbol:CheckoutController",
-                "symbol:CheckoutController.checkout",
+                "symbol:CheckoutController.Checkout",
             ),
             // Containment is strict and one way.
             ("symbol:Invoice::total", "symbol:Invoice"),
