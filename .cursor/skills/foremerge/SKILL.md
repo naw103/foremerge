@@ -106,7 +106,7 @@ Pick the kind by what the key names:
 - `symbol` is one code construct; `component` a larger unit by name; `domain` a feature area, never a ticket id; `infra` build, CI or deployment; `migration` an ordered data change.
 - The operation never goes in the key: `file:src/app.rs=modify`, not `file:src/app.rs:modify`.
 
-Write a method as `symbol:Class::method`. A dot reads as a namespace separator, so the matching alias of `symbol:Class.method` is `symbol:method`: its claims and work queries never meet `symbol:Class::method`.
+Write a method as `symbol:Class::method`. `symbol:Class.method` is read the same way only when the method name starts with a lowercase letter or `_`; otherwise the dot reads as a namespace separator, so `symbol:Class.Method` matches as `symbol:method` and loses its class.
 
 A durable `cfl_*` conflict can be linked to `coordinate_with_agent` and resolved with `resolve_conflict`. An `eph_*` preflight is intentionally not stored: publish/claim first to obtain a durable finding, or send an unlinked message.
 

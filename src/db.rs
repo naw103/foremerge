@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 9;
+pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 10;
 // Event hashing is versioned independently from the mutable SQLite projection
 // schema. A database migration must not silently change the hash material for
 // otherwise identical events.
@@ -75,7 +75,11 @@ const _: () = assert!(
 );
 
 /// Whether this build writes a ledger schema no published release can read.
-pub(crate) fn writes_unreleased_schema() -> bool {
+///
+/// True between a schema change and the release that ships it. Such a build
+/// refuses `ledger migrate` and `ledger reset` without
+/// `--allow-development-build`.
+pub fn writes_unreleased_schema() -> bool {
     DATABASE_SCHEMA_VERSION > LATEST_RELEASED_SCHEMA
 }
 
@@ -1153,6 +1157,55 @@ impl Store {
                    ON intent_scopes(canonical_scope, intent_id);",
             )?;
         }
+        // Schema 10 reads a symbol member written with a dot,
+        // `CheckoutController.checkout`, as `CheckoutController::checkout`
+        // in both `Scope::canonical` and `Scope::precise` (I-066, COR-1226).
+        // Every stored form of such a key was computed by the old rule, which
+        // reduced the alias to `checkout`, so rows that kept it would never
+        // meet rows this build writes: claims, the intent-scope projection and
+        // conflict identities are all recomputed. Each is derived from a
+        // scope that is stored as written, so nothing is lost.
+        if stored_version < 10 {
+            let mut statement = conn.prepare("SELECT id, scope_kind, scope_key FROM claims")?;
+            let claims = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(statement);
+            for (claim_id, kind, key) in claims {
+                let scope = Scope::new(&kind, &key);
+                conn.execute(
+                    "UPDATE claims SET canonical_scope = ?2, precise_scope = ?3 WHERE id = ?1",
+                    params![claim_id, scope.canonical(), scope.precise()],
+                )?;
+            }
+            // One intent may hold live claims on both spellings of one
+            // method, which are now one scope. Keep the longest-lived claim
+            // and release the rest, as the schema 5 recompute does, so the
+            // intent does not hold one scope twice. Expired, released and
+            // other intents' claims are untouched.
+            conn.execute(
+                "UPDATE claims SET status = 'RELEASED'
+                 WHERE status = 'ACTIVE' AND id NOT IN (
+                   SELECT id FROM claims c WHERE c.status = 'ACTIVE'
+                   AND c.lease_expires_at = (
+                     SELECT MAX(lease_expires_at) FROM claims d
+                     WHERE d.intent_id = c.intent_id
+                     AND d.precise_scope = c.precise_scope
+                     AND d.status = 'ACTIVE'
+                   )
+                   GROUP BY c.intent_id, c.precise_scope
+                 )",
+                [],
+            )?;
+            // Refilled from `intents.scopes_json` by the reprojection below.
+            conn.execute("DELETE FROM intent_scopes", [])?;
+        }
         let mut statement = if stored_version < 6 {
             conn.prepare("SELECT id, scopes_json FROM intents")?
         } else {
@@ -1170,7 +1223,7 @@ impl Store {
         for (intent_id, scopes_json) in intent_scopes {
             let claims: Vec<ScopeClaim> = serde_json::from_str(&scopes_json)
                 .with_context(|| format!("decode scopes for intent {intent_id}"))?;
-            for claim in claims {
+            for claim in fold_projected_scopes(claims) {
                 conn.execute(
                     "INSERT OR IGNORE INTO intent_scopes(
                      intent_id, scope_kind, scope_key, canonical_scope, precise_scope,
@@ -1238,8 +1291,11 @@ impl Store {
         // this defect: a store that already migrated to 5 or 6 ran the
         // blanks-only backfill and kept its stale identities, so re-running the
         // pass is the only thing that repairs it. Stores that never saw 5 are
-        // covered by the same gate.
-        if stored_version < 9 {
+        // covered by the same gate. Schema 10 changed `Scope::precise` for
+        // dotted members, so the gate moved to 10: a schema 9 identity for
+        // `CheckoutController.checkout` is stale in the same way, and two
+        // conflicts on its two spellings now fold into one.
+        if stored_version < 10 {
             // Recomputing row by row passes through intermediate states where
             // two rows momentarily share an identity, so the uniqueness index
             // cannot stand during the pass. It is recreated immediately below.
@@ -1636,6 +1692,37 @@ impl Store {
             "events": count("events")?,
         }))
     }
+}
+
+/// The declared scopes of one intent as the `intent_scopes` projection holds
+/// them: one row per precise scope.
+///
+/// Publishing refuses two spellings of one scope with different operations,
+/// but an intent stored before a canonicalization change can hold two keys
+/// that only now share a precise scope, such as `CheckoutController.checkout`
+/// and `CheckoutController::checkout` before schema 10. The projection keeps
+/// the destructive operation over an additive one, and a declared operation
+/// over an inferred one, so a migration never weakens what conflict detection
+/// sees. `intents.scopes_json` keeps every declared key either way.
+fn fold_projected_scopes(claims: Vec<ScopeClaim>) -> Vec<ScopeClaim> {
+    let mut folded: Vec<ScopeClaim> = Vec::new();
+    for claim in claims {
+        let identity = claim.scope.precise();
+        match folded
+            .iter_mut()
+            .find(|existing| existing.scope.precise() == identity)
+        {
+            Some(existing) => {
+                let stronger = (claim.operation.destructive(), !claim.inferred)
+                    > (existing.operation.destructive(), !existing.inferred);
+                if stronger {
+                    *existing = claim;
+                }
+            }
+            None => folded.push(claim),
+        }
+    }
+    folded
 }
 
 /// Fold conflicts that a canonicalization change has collapsed onto a single
@@ -2455,6 +2542,235 @@ mod schema_repair_tests {
             |row| row.get(0),
         )
         .expect("read identity")
+    }
+
+    fn seed_claim(conn: &Connection, id: &str, intent: &str, key: &str, lease: &str) {
+        // The forms a schema 9 build stored: a dot read as a namespace
+        // separator, so the alias lost the class.
+        let old_canonical = format!(
+            "symbol:{}",
+            key.rsplit(['.', ':']).next().unwrap().to_lowercase()
+        );
+        let old_precise = format!("symbol:{}", key.to_lowercase());
+        conn.execute(
+            "INSERT INTO claims(id, agent_id, intent_id, scope_kind, scope_key, canonical_scope,
+             precise_scope, status, reason, lease_expires_at, created_at)
+             VALUES(?1, 'agt_x', ?2, 'symbol', ?3, ?4, ?5, 'ACTIVE', NULL, ?6,
+                    '2026-01-01T00:00:00Z')",
+            params![id, intent, key, old_canonical, old_precise, lease],
+        )
+        .expect("seed claim");
+    }
+
+    fn claim_row(conn: &Connection, id: &str) -> (String, String, String) {
+        conn.query_row(
+            "SELECT canonical_scope, precise_scope, status FROM claims WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read claim")
+    }
+
+    /// Schema 10 (I-066, COR-1226). A schema 9 ledger stored
+    /// `CheckoutController.checkout` with the alias `symbol:checkout` and a
+    /// precise form that never equalled `CheckoutController::checkout`'s.
+    /// Upgrading has to recompute every stored form, fold what now names one
+    /// scope without weakening it, and leave keys that are not dotted members
+    /// exactly as they were.
+    #[test]
+    fn schema_10_recomputes_what_a_dotted_member_key_stored_under_schema_9() {
+        let store = Store::in_memory().expect("open store");
+        let conn = store.lock().expect("lock");
+        seed_intents(&conn);
+        // int_a declared the method under both spellings, which schema 9
+        // could store as two scopes because their precise forms differed.
+        let declared = serde_json::json!([
+            { "kind": "symbol", "key": "CheckoutController.checkout", "operation": "extend" },
+            { "kind": "symbol", "key": "CheckoutController::checkout", "operation": "replace" },
+            { "kind": "symbol", "key": "App.Services.Report", "operation": "modify" },
+        ])
+        .to_string();
+        conn.execute(
+            "UPDATE intents SET scopes_json = ?1 WHERE id = 'int_a'",
+            [&declared],
+        )
+        .expect("declare scopes");
+        for (key, canonical, precise, operation) in [
+            (
+                "CheckoutController.checkout",
+                "symbol:checkout",
+                "symbol:checkoutcontroller.checkout",
+                "extend",
+            ),
+            (
+                "CheckoutController::checkout",
+                "symbol:checkoutcontroller::checkout",
+                "symbol:checkoutcontroller::checkout",
+                "replace",
+            ),
+            (
+                "App.Services.Report",
+                "symbol:report",
+                "symbol:app.services.report",
+                "modify",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO intent_scopes(intent_id, scope_kind, scope_key, canonical_scope,
+                 precise_scope, operation, operation_inferred)
+                 VALUES('int_a', 'symbol', ?1, ?2, ?3, ?4, 0)",
+                params![key, canonical, precise, operation],
+            )
+            .expect("seed projection");
+        }
+        seed_claim(
+            &conn,
+            "clm_dot",
+            "int_a",
+            "CheckoutController.checkout",
+            "2026-03-01T00:00:00Z",
+        );
+        seed_claim(
+            &conn,
+            "clm_colons",
+            "int_a",
+            "CheckoutController::checkout",
+            "2026-02-01T00:00:00Z",
+        );
+        seed_claim(
+            &conn,
+            "clm_cart",
+            "int_b",
+            "Cart.checkout",
+            "2026-03-01T00:00:00Z",
+        );
+        seed_claim(
+            &conn,
+            "clm_namespace",
+            "int_b",
+            "App.Services.Report",
+            "2026-03-01T00:00:00Z",
+        );
+        seed_symbol_conflict(
+            &conn,
+            "cfl_dot",
+            "CheckoutController.checkout",
+            "symbol:checkoutcontroller.checkout",
+            "OPEN",
+            "2026-02-01T00:00:00Z",
+        );
+        seed_symbol_conflict(
+            &conn,
+            "cfl_colons",
+            "CheckoutController::checkout",
+            "symbol:checkoutcontroller::checkout",
+            "RESOLVED",
+            "2026-01-01T00:00:00Z",
+        );
+        seed_symbol_conflict(
+            &conn,
+            "cfl_namespace",
+            "App.Services.Report",
+            "symbol:app.services.report",
+            "OPEN",
+            "2026-01-01T00:00:00Z",
+        );
+        conn.execute(
+            "UPDATE meta SET value = '9' WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("pretend the store was written by a schema 9 release");
+        Store::migrate(&conn, Migration::Apply).expect("upgrade migration");
+
+        let method = Scope::new("symbol", "CheckoutController::checkout");
+        // Claims: recomputed, and the two spellings on one intent fold to the
+        // longest-lived claim. Another intent's claim and a namespace path
+        // keep what they had.
+        assert_eq!(
+            claim_row(&conn, "clm_dot"),
+            (method.canonical(), method.precise(), "ACTIVE".to_string())
+        );
+        assert_eq!(
+            claim_row(&conn, "clm_colons"),
+            (method.canonical(), method.precise(), "RELEASED".to_string())
+        );
+        assert_eq!(
+            claim_row(&conn, "clm_cart"),
+            (
+                "symbol:cart::checkout".to_string(),
+                "symbol:cart::checkout".to_string(),
+                "ACTIVE".to_string()
+            )
+        );
+        assert_eq!(
+            claim_row(&conn, "clm_namespace"),
+            (
+                "symbol:report".to_string(),
+                "symbol:app.services.report".to_string(),
+                "ACTIVE".to_string()
+            )
+        );
+
+        // The projection: one row for the method, keeping the destructive
+        // operation, and the namespace path unchanged.
+        let projected: Vec<(String, String, String)> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT canonical_scope, precise_scope, operation FROM intent_scopes
+                     WHERE intent_id = 'int_a' ORDER BY precise_scope",
+                )
+                .expect("prepare");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect")
+        };
+        assert_eq!(
+            projected,
+            vec![
+                (
+                    "symbol:report".to_string(),
+                    "symbol:app.services.report".to_string(),
+                    "modify".to_string()
+                ),
+                (method.canonical(), method.precise(), "replace".to_string()),
+            ]
+        );
+        // `scopes_json` is the source of truth and keeps both spellings.
+        let stored: String = conn
+            .query_row(
+                "SELECT scopes_json FROM intents WHERE id = 'int_a'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read scopes");
+        assert!(stored.contains("CheckoutController.checkout"), "{stored}");
+
+        // Conflicts: the two spellings fold onto the earliest row, which
+        // takes the open status rather than hiding it behind a settled twin.
+        let conflicts: Vec<(String, String, String)> = {
+            let mut statement = conn
+                .prepare("SELECT id, scope_identity, status FROM conflicts ORDER BY id")
+                .expect("prepare");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect")
+        };
+        assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+        assert_eq!(conflicts[0].0, "cfl_colons");
+        assert_eq!(conflicts[0].1, method.precise());
+        assert_eq!(conflicts[0].2, "OPEN", "{conflicts:?}");
+        assert_eq!(
+            conflicts[1],
+            (
+                "cfl_namespace".to_string(),
+                "symbol:app.services.report".to_string(),
+                "OPEN".to_string()
+            )
+        );
     }
 
     /// Schema 5 changed how a symbol scope canonicalizes. An identity written

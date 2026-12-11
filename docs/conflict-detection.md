@@ -129,17 +129,27 @@ apart from the names alone, so it asserts neither. Declare the fully qualified
 name on both sides to reach HIGH. Other scope kinds keep their whole key,
 lowercased, in both forms.
 
-A dot counts as a namespace separator in the alias, so the canonical alias of
-`symbol:CheckoutController.checkout` is `symbol:checkout`, although the key
-itself is stored as written. Claims and work queries compare that alias, so
-they meet `checkout` and `Cart.checkout` but never
-`symbol:CheckoutController::checkout`, and a collision between the two
-spellings can be surfaced as a candidate but never asserted. `publish_intent`
-and `claim_work` warn when a key has that shape (a member starting with a
-lowercase letter or `_` right after a name starting with an uppercase letter)
-and, if it names a class method, suggest the `Class::method` spelling. They
-neither refuse nor rewrite the key. A namespace path such as
-`App.Services.Report` does not warn.
+A dot usually counts as a namespace separator, so `App.Services.Report`,
+`app/services/Report` and `App\Services\Report` all have the alias
+`symbol:report`. A member written with a dot is the exception: when the last
+part of the key is a name starting with a lowercase letter or `_` right after
+a name starting with an uppercase letter, the dot is read as `::`. So
+`symbol:CheckoutController.checkout` has the alias
+`symbol:checkoutcontroller::checkout` and the same full name as
+`symbol:CheckoutController::checkout`: the two spellings are one scope, a
+collision between them can be asserted, and neither meets `Cart.checkout`.
+The key itself is stored as written. Python, JavaScript, TypeScript, Java and
+C# write members with a dot, which is why this case is handled.
+
+The two readings are told apart only by naming convention, so anything
+outside that shape keeps the namespace reading: `com.example.Report`, the
+all-lowercase `app.services.report`, a file name such as `Checkout.ts`, and a
+member that starts with a capital letter, as C# and Go methods do.
+`symbol:CheckoutController.Checkout` therefore still has the alias
+`symbol:checkout`. Write `Class::Method` for those. Because the reading
+follows the member's first letter, `Report.render` and a mis-cased
+`Report.Render` are not one scope: they meet only through the
+case-insensitive comparison below, which is never asserted.
 
 Tier 3 compares keys case-insensitively. Tier 5 splits CamelCase before token
 comparison.

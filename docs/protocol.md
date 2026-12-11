@@ -185,22 +185,18 @@ intents that touch this one, each overlapping scope carrying both declared
 operations and how they interact.
 
 The response also carries `warnings`, advisory notes about the intent
-itself, when there is something to say. Three are always checked:
+itself, when there is something to say. Two are always checked:
 
 - No scopes declared. No scope-based conflict can be detected for such an
   intent: it can be matched to other work only by summary similarity, which
   can raise a duplicate-work warning but never a HIGH finding, so its
   ChangeSet passes the conflict gate with nothing to compare.
   It is still published, because it may be a planning placeholder.
-- A `symbol:` key such as `CheckoutController.checkout`, whose class the
-  matching alias drops (see [Conflict detection](conflict-detection.md#scope-matching)).
-  The warning names the alias and, if the key names a class method, suggests
-  `CheckoutController::checkout`.
 - A key that ends with an operation, such as `file:src/app.rs:modify`, which
   never meets `file:src/app.rs`. The warning names that key and the operation
   to declare in its own field (see [Scope kinds](#scope-kinds)).
 
-A repository can opt in to a fourth, for a symbol that appears nowhere in the
+A repository can opt in to a third, for a symbol that appears nowhere in the
 agent's worktree. None of them refuses the publish.
 
 Foremerge states what overlaps. Whether that constitutes a conflict, a
@@ -290,10 +286,9 @@ reason, and lease duration:
 
 The result includes created claims, overlap warnings, and
 `"advisory_only": true`. Overlap never means ownership was acquired exclusively.
-A claimed `symbol:` key whose class the matching alias drops, or a claimed key
-that ends with an operation, adds a `scope_warnings` entry, the same text
-`publish_intent` returns; `warnings` holds conflicts, so these live in their
-own field.
+A claimed key that ends with an operation adds a `scope_warnings` entry, the
+same text `publish_intent` returns; `warnings` holds conflicts, so these live
+in their own field.
 
 ## Work queries
 
