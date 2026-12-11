@@ -4733,6 +4733,298 @@ fn a_validation_run_keeps_its_intent_live() {
     assert!(recorded > 0, "the finding against live work is recorded");
 }
 
+/// Codex review of I-092: accepted work that a person rejects never lands, and
+/// it used to wait on its commit for good, blocking every conflicting
+/// candidate. Its owner, or a person at the CLI, can now close it with a
+/// reason. It then stops blocking, its ChangeSet stays ACCEPTED as history,
+/// and nothing can record it as committed. A rival agent still cannot close
+/// it, and `--landed` stays refused for accepted work.
+#[test]
+fn rejected_accepted_work_can_be_closed_and_stops_blocking() {
+    for by_human in [false, true] {
+        let repo = create_repo();
+        let database = database_from_doctor(&repo.root);
+        let (owner, accepted) = create_active_test_work(&repo.root, "finished-owner", "finished");
+        let changeset = publish_test_revision(&repo.root, &owner, &accepted, "Finished work");
+        assert_eq!(
+            validate_with(&repo.root, &changeset, "true")["passed"],
+            true
+        );
+        let accept = cli_success(
+            &repo.root,
+            None,
+            ["changeset", "accept", changeset.as_str()],
+        );
+        assert_eq!(accept["data"]["status"], "ACCEPTED", "{accept}");
+
+        let (rival, replacing) = start_work_with_summary(
+            &repo.root,
+            "rival",
+            "Replace the race target",
+            &["symbol:RaceTarget=replace"],
+        );
+        let candidate = publish_test_revision(&repo.root, &rival, &replacing, "Replacement");
+        assert_eq!(
+            validate_with(&repo.root, &candidate, "true")["passed"],
+            true
+        );
+        let blocked = cli_failure(
+            &repo.root,
+            None,
+            ["changeset", "accept", candidate.as_str()],
+        );
+        assert_eq!(blocked["error"]["code"], "BLOCKING_CONFLICT", "{blocked}");
+
+        // Rejected paths: another agent's work, and a claimed landing.
+        let forbidden = cli_failure(
+            &repo.root,
+            None,
+            [
+                "work",
+                "discard",
+                accepted.as_str(),
+                "--agent",
+                rival.as_str(),
+                "--reason",
+                "not mine",
+            ],
+        );
+        assert_eq!(forbidden["error"]["code"], "FORBIDDEN", "{forbidden}");
+        let landed = cli_failure(
+            &repo.root,
+            None,
+            [
+                "work",
+                "discard",
+                accepted.as_str(),
+                "--agent",
+                owner.as_str(),
+                "--reason",
+                "landed",
+                "--landed",
+                "HEAD",
+            ],
+        );
+        assert_eq!(landed["error"]["code"], "INVALID_TRANSITION", "{landed}");
+
+        let mut args = vec!["work", "discard", accepted.as_str()];
+        if by_human {
+            args.push("--human");
+        } else {
+            args.extend(["--agent", owner.as_str()]);
+        }
+        args.extend(["--reason", "rejected in review"]);
+        let closed = cli_success(&repo.root, None, args);
+        assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+
+        let shown = cli_success(&repo.root, None, ["changeset", "show", changeset.as_str()]);
+        assert_eq!(
+            shown["data"]["status"], "ACCEPTED",
+            "the ChangeSet is history: {shown}"
+        );
+        let payload: String =
+            Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open ledger")
+                .query_row(
+                    "SELECT payload_json FROM events
+                 WHERE event_type = 'work.discarded' AND entity_id = ?1",
+                    [&accepted],
+                    |row| row.get(0),
+                )
+                .expect("the discard event");
+        let payload: Value = serde_json::from_str(&payload).expect("event payload");
+        assert_eq!(
+            payload["disposition"], "rejected_after_acceptance",
+            "{payload}"
+        );
+        assert_eq!(payload["changeset_id"], changeset.as_str(), "{payload}");
+        assert_eq!(payload["from"], "ACCEPTED", "{payload}");
+        assert_eq!(payload.get("by").is_some(), by_human, "{payload}");
+
+        let commit = cli_failure(
+            &repo.root,
+            None,
+            [
+                "changeset",
+                "commit",
+                changeset.as_str(),
+                "--git-ref",
+                "HEAD",
+            ],
+        );
+        assert_eq!(commit["error"]["code"], "INVALID_TRANSITION", "{commit}");
+
+        let accepted_later = cli_success(
+            &repo.root,
+            None,
+            ["changeset", "accept", candidate.as_str()],
+        );
+        assert_eq!(
+            accepted_later["data"]["status"], "ACCEPTED",
+            "{accepted_later}"
+        );
+    }
+}
+
+/// A person can end the wait of work whose owner will not come back, from the
+/// CLI. The owner's own resume is unchanged; the person's records no activity.
+#[test]
+fn a_person_can_clear_a_wait_from_the_cli() {
+    let repo = create_repo();
+    let (owner, waiting) = create_active_test_work(&repo.root, "waiting-owner", "waiting");
+    publish_test_revision(&repo.root, &owner, &waiting, "Finished, waiting on review");
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "work",
+            "wait",
+            waiting.as_str(),
+            "--agent",
+            owner.as_str(),
+            "--reason",
+            "review of the branch",
+        ],
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", waiting.as_str()]);
+    assert_eq!(
+        shown["data"]["waiting_on_human"]["source"], "marked",
+        "{shown}"
+    );
+    let updated_before = shown["data"]["intent"]["updated_at"].clone();
+
+    // Neither the owner nor a person: the CLI refuses to guess.
+    let output = cli_output(&repo.root, None, ["work", "resume", waiting.as_str()]);
+    assert!(!output.status.success());
+
+    cli_success(
+        &repo.root,
+        None,
+        ["work", "resume", waiting.as_str(), "--human"],
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", waiting.as_str()]);
+    assert!(shown["data"].get("waiting_on_human").is_none(), "{shown}");
+    assert_eq!(
+        shown["data"]["intent"]["updated_at"], updated_before,
+        "a person's resume is not activity on the intent: {shown}"
+    );
+    assert_eq!(shown["data"]["intent"]["agent_id"], owner.as_str());
+}
+
+/// Codex review of I-098: a check is activity from the moment it starts, not
+/// only once it finishes. A long run used to leave its aged intent looking
+/// stopped while it ran, and another agent adopted the work mid-run. An
+/// untouched intent beside it stays stopped and adoptable.
+#[cfg(unix)]
+#[test]
+fn a_running_validation_keeps_its_intent_from_being_adopted() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, checked) = create_active_test_work(&repo.root, "checking-owner", "checking");
+    let changeset = publish_test_revision(&repo.root, &owner, &checked, "Work under test");
+    let (_idle_owner, idle) = create_active_test_work(&repo.root, "idle-owner", "idle");
+    {
+        let long_ago = "2020-01-01T00:00:00+00:00";
+        let conn = Connection::open(&database).expect("open ledger");
+        for intent in [&checked, &idle] {
+            for sql in [
+                "UPDATE agents SET last_seen_at = ?1 WHERE id = (SELECT agent_id FROM intents WHERE id = ?2)",
+                "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+                "UPDATE claims SET created_at = ?1, lease_expires_at = ?1 WHERE intent_id = ?2",
+                "UPDATE changesets SET created_at = ?1 WHERE intent_id = ?2",
+            ] {
+                conn.execute(sql, params![long_ago, intent])
+                    .expect("backdate the intent's activity");
+            }
+        }
+    }
+    let marks = repo.root.parent().expect("the repository has a parent");
+    let started = marks.join("validation-started");
+    let release = marks.join("validation-release");
+    let script = format!(
+        "touch '{}'; while [ ! -f '{}' ]; do sleep 0.05; done",
+        started.display(),
+        release.display()
+    );
+    let running = cli_command(&repo.root, None)
+        .args([
+            "changeset",
+            "validate",
+            changeset.as_str(),
+            "--",
+            "sh",
+            "-c",
+        ])
+        .arg(&script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the validation");
+    // Let the check finish however this test ends, so a failed assertion
+    // cannot leave its loop running.
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "");
+        }
+    }
+    let release_guard = Release(release.clone());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the check never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let rival = register_test_agent(&repo.root, "rival");
+    let refused = cli_failure(
+        &repo.root,
+        None,
+        [
+            "work",
+            "adopt",
+            "--agent",
+            &rival,
+            "--reason",
+            "taking over",
+            &checked,
+        ],
+    );
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("has not stopped"),
+        "work under a running check is not stopped: {refused}"
+    );
+    // Control: the untouched intent is still stopped work.
+    let adopted = cli_success(
+        &repo.root,
+        None,
+        [
+            "work",
+            "adopt",
+            "--agent",
+            &rival,
+            "--reason",
+            "taking over idle work",
+            &idle,
+        ],
+    );
+    assert_eq!(adopted["data"]["agent_id"], rival.as_str(), "{adopted}");
+
+    drop(release_guard);
+    let finished = running.wait_with_output().expect("wait for the validation");
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", checked.as_str()]);
+    assert_eq!(
+        shown["data"]["intent"]["agent_id"],
+        owner.as_str(),
+        "{shown}"
+    );
+}
+
 /// Accepted work is finished and validated, and waits only for a person to
 /// land it and record the commit. Until that commit is recorded the code is
 /// not on the trunk, so a later agent working on the same scopes needs to see

@@ -1109,12 +1109,27 @@ impl Foremerge {
     /// same for an intent that can still be claimed. Accepted work cannot be
     /// resumed; its wait ends when the landing commit is recorded.
     pub fn resume_work(&self, agent_id: &str, intent_id: &str) -> Result<IntentDetail> {
+        self.end_wait(Some(agent_id), intent_id)
+    }
+
+    /// End a marked wait as a person at the CLI, for work whose owner will
+    /// not come back to resume it. Unlike the owner's resume this records no
+    /// activity: the intent is judged from what last happened on it, so work
+    /// nobody has touched for two hours becomes stopped work, which another
+    /// agent may adopt. The MCP and HTTP surfaces do not offer it.
+    pub fn clear_wait_as_human(&self, intent_id: &str) -> Result<IntentDetail> {
+        self.end_wait(None, intent_id)
+    }
+
+    fn end_wait(&self, actor: Option<&str>, intent_id: &str) -> Result<IntentDetail> {
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
-        let agent = agent_by_id(&tx, agent_id)?;
         let intent = intent_by_id(&tx, intent_id)?;
-        if intent.agent_id != agent.id {
-            bail!("FORBIDDEN: an agent may only resume its own intent");
+        if let Some(agent_id) = actor {
+            let agent = agent_by_id(&tx, agent_id)?;
+            if intent.agent_id != agent.id {
+                bail!("FORBIDDEN: an agent may only resume its own intent");
+            }
         }
         match waiting_on_human(&tx, intent_id)? {
             None => bail!(
@@ -1125,15 +1140,20 @@ impl Foremerge {
             ),
             Some(_) => {}
         }
-        touch_agent(&tx, &agent.id)?;
-        note_intent_activity(&tx, intent_id, &agent.id)?;
+        match actor {
+            Some(agent_id) => {
+                touch_agent(&tx, agent_id)?;
+                note_intent_activity(&tx, intent_id, agent_id)?;
+            }
+            None => refresh_intent_node(&tx, intent_id)?,
+        }
         Store::append_event(
             &tx,
             "intent.resumed",
             "Intent",
             intent_id,
-            Some(&agent.id),
-            &json!({ "by": "resume" }),
+            actor,
+            &json!({ "by": if actor.is_some() { "resume" } else { "human" } }),
         )?;
         let detail = intent_detail(&tx, intent_id)?;
         tx.commit()?;
@@ -1877,6 +1897,29 @@ impl Foremerge {
             );
         }
 
+        // A run is activity on its intent from the moment it starts, not only
+        // once it finishes. Counted only at the end, a long check left its
+        // intent looking stopped while it ran, and another agent could adopt
+        // the work mid-run. The timeout cap is shorter than the stopped-work
+        // threshold (checked at compile time below), so one refresh here
+        // covers the whole run. The lock is released before the command runs.
+        let activity_service = service.clone();
+        let activity_changeset = changeset.id.clone();
+        blocking(move || {
+            let mut conn = activity_service.store.lock()?;
+            let tx = Store::immediate_tx(&mut conn)?;
+            let (intent_id, owner): (String, String) = tx.query_row(
+                "SELECT i.id, i.agent_id FROM changesets c JOIN intents i ON i.id = c.intent_id
+                 WHERE c.id = ?1",
+                [&activity_changeset],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            note_intent_activity(&tx, &intent_id, &owner)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+
         let started = Instant::now();
         let mut command = Command::new(&request.command[0]);
         command
@@ -1887,7 +1930,11 @@ impl Foremerge {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        let timeout = Duration::from_secs(request.timeout_seconds.clamp(1, 3600));
+        let timeout = Duration::from_secs(
+            request
+                .timeout_seconds
+                .clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS),
+        );
         let (passed, exit_code, stdout, stderr) = match command.spawn() {
             Ok(mut child) => {
                 #[cfg(unix)]
@@ -1960,7 +2007,9 @@ impl Foremerge {
                             String::new(),
                             format!(
                                 "timed out after {} seconds",
-                                request.timeout_seconds.clamp(1, 3600)
+                                request
+                                    .timeout_seconds
+                                    .clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS)
                             ),
                         )
                     }
@@ -2504,6 +2553,17 @@ impl Foremerge {
             let conn = self.store.lock()?;
             changeset = changeset_by_id(&conn, changeset_id)?;
             require_state(&changeset.status, &["ACCEPTED"], "record commit")?;
+            let intent_status: String = conn.query_row(
+                "SELECT status FROM intents WHERE id = ?1",
+                [&changeset.intent_id],
+                |row| row.get(0),
+            )?;
+            if intent_status == "DISCARDED" {
+                bail!(
+                    "INVALID_TRANSITION: intent {} was discarded after this ChangeSet was accepted, so it cannot be committed",
+                    changeset.intent_id
+                );
+            }
             worktree = conn
                 .query_row(
                     "SELECT worktree FROM changesets WHERE id = ?1",
@@ -2622,8 +2682,21 @@ impl Foremerge {
         self.get_changeset(changeset_id)
     }
 
+    /// Close the agent's own work that will not continue. Allowed in every
+    /// state but COMMITTED and DISCARDED, ACCEPTED included: accepted work
+    /// that a person rejected never lands, and without this it would wait on
+    /// its commit, and block work that conflicts with it, for good. Its
+    /// ChangeSet keeps its ACCEPTED status and verification as history, and
+    /// `record_commit` refuses it from then on.
     pub fn discard_work(&self, agent_id: &str, intent_id: &str, reason: &str) -> Result<Intent> {
-        self.close_work(agent_id, intent_id, reason, None)
+        self.close_work(Some(agent_id), intent_id, reason, None)
+    }
+
+    /// [`Foremerge::discard_work`] for a person at the CLI rather than an
+    /// agent: any intent, owned by anyone, recorded as closed by a human with
+    /// the reason given. The MCP and HTTP surfaces do not offer it.
+    pub fn discard_work_as_human(&self, intent_id: &str, reason: &str) -> Result<Intent> {
+        self.close_work(None, intent_id, reason, None)
     }
 
     /// Close an intent whose work reached Git without going through
@@ -2736,7 +2809,7 @@ impl Foremerge {
             }
         };
         self.close_work(
-            agent_id,
+            Some(agent_id),
             intent_id,
             reason,
             Some(LandedWork {
@@ -2747,9 +2820,11 @@ impl Foremerge {
         )
     }
 
+    /// Close an intent. `actor` is the agent closing its own work, or `None`
+    /// for a person at the CLI, who may close anyone's.
     fn close_work(
         &self,
-        agent_id: &str,
+        actor: Option<&str>,
         intent_id: &str,
         reason: &str,
         landed: Option<LandedWork>,
@@ -2760,15 +2835,33 @@ impl Foremerge {
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let intent = intent_by_id(&tx, intent_id)?;
-        if intent.agent_id != agent_id {
-            bail!("FORBIDDEN: an agent may only discard its own work");
+        if let Some(agent_id) = actor {
+            if intent.agent_id != agent_id {
+                bail!("FORBIDDEN: an agent may only discard its own work");
+            }
         }
-        if TERMINAL_INTENT_STATES.contains(&intent.status.as_str()) {
+        let rejected_after_acceptance = intent.status == "ACCEPTED";
+        if rejected_after_acceptance && landed.is_some() {
+            bail!(
+                "INVALID_TRANSITION: intent {intent_id} is ACCEPTED, so its landing is recorded with record_commit; discard it without --landed only if a person rejected it"
+            );
+        }
+        if TERMINAL_INTENT_STATES.contains(&intent.status.as_str()) && !rejected_after_acceptance {
             bail!(
                 "INVALID_TRANSITION: cannot discard work in state {}",
                 intent.status
             );
         }
+        let accepted_changeset: Option<String> = if rejected_after_acceptance {
+            tx.query_row(
+                "SELECT id FROM changesets WHERE intent_id = ?1 AND status = 'ACCEPTED'",
+                [intent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         if let Some(landed) = landed.as_ref() {
             // The ancestry check ran outside this transaction, against the
             // ChangeSet that was current then. A revision published since
@@ -2779,7 +2872,9 @@ impl Foremerge {
                 );
             }
         }
-        touch_agent(&tx, agent_id)?;
+        if let Some(agent_id) = actor {
+            touch_agent(&tx, agent_id)?;
+        }
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "UPDATE intents SET status = 'DISCARDED', version = version + 1, updated_at = ?2 WHERE id = ?1",
@@ -2811,11 +2906,20 @@ impl Foremerge {
                 "conflict.dismissed",
                 "Conflict",
                 &conflict_id,
-                Some(agent_id),
+                actor,
                 &json!({ "reason": "linked work was discarded", "intent_id": intent_id }),
             )?;
         }
         let mut payload = json!({ "from": intent.status, "to": "DISCARDED", "reason": reason });
+        if actor.is_none() {
+            payload["by"] = json!("human");
+        }
+        if rejected_after_acceptance {
+            // Said outright so no reader takes the closed intent for landed
+            // work: it was accepted, then rejected, and never committed.
+            payload["disposition"] = json!("rejected_after_acceptance");
+            payload["changeset_id"] = json!(accepted_changeset);
+        }
         if let Some(landed) = landed.as_ref() {
             payload["disposition"] = json!("landed");
             payload["landed_commit"] = json!(landed.commit);
@@ -2827,14 +2931,7 @@ impl Foremerge {
                 payload["integration"] = serde_json::to_value(integration)?;
             }
         }
-        Store::append_event(
-            &tx,
-            "work.discarded",
-            "Intent",
-            intent_id,
-            Some(agent_id),
-            &payload,
-        )?;
+        Store::append_event(&tx, "work.discarded", "Intent", intent_id, actor, &payload)?;
         tx.commit()?;
         drop(conn);
         self.get_intent(intent_id)
@@ -4465,6 +4562,12 @@ fn current_candidate(conn: &Connection, intent_id: &str) -> Result<Option<Curren
 /// The states an intent can be left in by an owner that stopped without
 /// closing it: the ones `work adopt` accepts.
 const ADOPTABLE_INTENT_STATES: &[&str] = &["INTENT", "CLAIMED", "IN_PROGRESS", "PROVISIONAL"];
+
+/// The longest a validation command may run. It must stay below the
+/// stopped-work threshold, because a run refreshes its intent's activity only
+/// when it starts.
+const VALIDATION_TIMEOUT_MAX_SECONDS: u64 = 3600;
+const _: () = assert!((VALIDATION_TIMEOUT_MAX_SECONDS as i64) < AGENT_STALE_AFTER_SECONDS);
 
 /// The states an owner can mark as finished work waiting on a person: work
 /// exists, and it has not been accepted. ACCEPTED counts as waiting without a
