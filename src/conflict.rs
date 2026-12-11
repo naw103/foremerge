@@ -539,29 +539,40 @@ fn token_similarity(left: &Scope, right: &Scope) -> f64 {
 /// `project.pbxproj` and `project.pbxproj:VERSION`), are still compared whole,
 /// as they always were.
 fn path_similarity(left: &str, right: &str) -> f64 {
-    let (left_path, right_path) = (trim_path(left), trim_path(right));
-    let (left_lower, right_lower) = (left_path.to_lowercase(), right_path.to_lowercase());
-    if left_lower == right_lower
-        || extends_path(&left_lower, &right_lower)
-        || extends_path(&right_lower, &left_lower)
+    let (left_path, right_path) = (comparable_path(left), comparable_path(right));
+    if left_path == right_path
+        || extends_path(&left_path, &right_path)
+        || extends_path(&right_path, &left_path)
     {
         return jaccard(&tokenize(left), &tokenize(right));
     }
-    let left_name = left_path.rsplit(['/', '\\']).next().unwrap_or(left_path);
-    let right_name = right_path.rsplit(['/', '\\']).next().unwrap_or(right_path);
-    if left_name.eq_ignore_ascii_case(right_name) {
+    // Names keep their case for tokenizing, which splits CamelCase.
+    let name = |path: &str| {
+        path.trim()
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (left_name, right_name) = (name(left), name(right));
+    if left_name.eq_ignore_ascii_case(&right_name) {
         return 0.0;
     }
-    jaccard(&tokenize(left_name), &tokenize(right_name))
+    jaccard(&tokenize(&left_name), &tokenize(&right_name))
 }
 
-/// A path without surrounding space, leading `./` or a trailing `/`.
-fn trim_path(path: &str) -> &str {
-    let mut path = path.trim();
+/// A path as the token tier compares it: `\` read as `/`, as file scopes are
+/// read everywhere else, so one Windows path written with either separator is
+/// one path; lowercased; without surrounding space, a leading `./` or a
+/// trailing `/`. Only the comparison changes, never a stored scope.
+fn comparable_path(path: &str) -> String {
+    let folded = path.trim().replace('\\', "/").to_lowercase();
+    let mut path = folded.as_str();
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;
     }
-    path.trim_end_matches('/')
+    path.trim_end_matches('/').to_string()
 }
 
 /// Whether `longer` is `shorter` followed by a separator and more: a path
@@ -1566,6 +1577,8 @@ mod tests {
                 "file:resources/js/views/Billing.vue",
                 "component:resources/js/views/Admin.vue",
             ),
+            // Folding separators does not merge two directories.
+            ("file:src\\api\\v1\\index.ts", "file:src/api/v2/index.ts"),
         ] {
             assert!(
                 whole_key_similarity(left, right) >= 0.66,
@@ -1598,6 +1611,19 @@ mod tests {
                 "config:apps/ios/App.xcodeproj/project.pbxproj:MARKETING_VERSION",
             ),
             ("file:tests/frontend/voice/", "file:./tests/frontend/voice"),
+            // One Windows path written with either separator (Codex review).
+            (
+                "file:src\\payments\\billing\\Invoice.rs",
+                "file:src/payments/billing/Invoice.rs",
+            ),
+            (
+                "file:resources\\js\\voice",
+                "file:resources/js/voice/effects.js",
+            ),
+            (
+                "file:resources\\js\\voice",
+                "file:resources\\js\\voice\\effects.js",
+            ),
         ] {
             let overlaps = overlaps_between(left, right);
             assert_eq!(overlaps.len(), 1, "{left} and {right} should still meet");
@@ -2411,9 +2437,10 @@ mod tests {
         assert_eq!(views.len(), 1, "{views:?}");
         assert!(views[0].asserted);
         assert_eq!(views[0].scope.key, ".codex/skills/foremerge/SKILL.md");
-        // From the other side each of the five is a different scope of the
-        // caller's own, so each keeps its view.
-        assert_eq!(overlap_views(&copies, &one).len(), 5);
+        // From the other side only the copy that is the same file meets it:
+        // the four other copies share its name in different directories,
+        // which the path rule no longer reads as an overlap (I-004).
+        assert_eq!(overlap_views(&copies, &one).len(), 1);
 
         // A file reached both by name and through its directory is one view:
         // the destroyed directory's, which is stronger than a shared edit.
