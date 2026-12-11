@@ -209,14 +209,19 @@ changes when they are called out here with a migration note.
   another worktree of this repository, which shares the ledger, is reported in
   milder terms. They also warn when that file is tracked by Git while its
   entry pins an absolute path, because committing it is how one checkout's
-  paths reach every clone and worktree. The portable templates in this
-  repository pin no path and are not reported. Doctor never runs the command
-  the file names.
+  paths reach every clone and worktree: a pinned `--cwd` binds every copy to
+  one checkout's ledger, while a pinned binary alone only fails, or runs
+  another build, on a machine where that path differs. The portable templates
+  in this repository pin no path and are not reported. Doctor never runs the
+  command the file names. These are warnings: setup still writes absolute
+  paths and does not stop the file being committed.
 - Each client in the `setup` report now names the binary its MCP entry
   launches as `mcp_command`. Setup warns when `foremerge` on `PATH` resolves to
   a different file than a configured client launches, and names both, so an
   upgrade that put a newer binary on `PATH` while an existing entry kept the
-  older one is no longer silent. That installation is no longer reported a
+  older one is no longer silent. It does not assume either is the right one,
+  since either may be a different build installed on purpose: it gives the
+  step that keeps each, with paths quoted when a shell needs it. That installation is no longer reported a
   second time in the generic warning about other installations. The paths are
   compared; neither binary is run.
 - `docs/agent-clients.md` has a worktree section: run setup in each worktree,
@@ -390,6 +395,13 @@ changes when they are called out here with a migration note.
 
 ### Fixed
 
+- `doctor` and `setup` read a client's `--cwd=PATH` the way the server does,
+  the same as `--cwd PATH`. Before, only the separate form counted, so an
+  entry written `--cwd=/another/repository` was reported ready with no next
+  step, and plain setup kept it as `unchanged`, while the server it started
+  read and wrote that repository's ledger. It is now not ready and needs
+  `setup --force`, like the separate form. A `--cwd` with no value, or given
+  twice, which the server refuses, is never reported ready.
 - Claude Code can call `check_conflicts` again. Its input schema had a
   top-level `anyOf` requiring `intent_id` or `intent`, and Claude Code drops any
   tool whose schema has one, so the tool was missing from Claude Code sessions.

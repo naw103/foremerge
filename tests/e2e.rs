@@ -12284,6 +12284,111 @@ fn doctor_warns_when_the_project_mcp_cwd_names_another_checkout() {
     }
 }
 
+/// Codex review of I-078: the server reads `--cwd=PATH` exactly as it reads
+/// `--cwd PATH`, so doctor's readiness, its wrong-checkout warning and setup's
+/// keep decision treat the two forms alike. Before, the joined form naming
+/// another repository was warned about while doctor called the client ready
+/// with no next step, and plain setup kept it as `unchanged`. Control: this
+/// checkout's own `--cwd`, in either form, stays ready and unchanged.
+#[cfg(unix)]
+#[test]
+fn doctor_and_setup_read_a_joined_cwd_as_the_server_does() {
+    let repo = create_repo();
+    let other = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let bin = repo.temp.path().join("bin");
+    write_stub(&bin.join("claude"), "exit 0");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let worktree = repo.temp.path().join("feature");
+    git(
+        &repo.root,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--quiet"),
+            OsStr::new("-b"),
+            OsStr::new("feature"),
+            worktree.as_os_str(),
+        ],
+    );
+    isolated_success(&repo.root, &home, &path, &["setup", "claude"]);
+    let config = repo.root.join(".mcp.json");
+    let exe = foremerge_bin().display().to_string();
+    // The client's doctor report, then plain setup's result and whether setup
+    // left the file as it was.
+    let observe = |args: Vec<String>| -> (Value, Value, bool) {
+        let written =
+            json!({ "mcpServers": { "foremerge": { "command": exe, "args": args } } }).to_string();
+        fs::write(&config, &written).expect("write client config");
+        let doctor = isolated_success(&repo.root, &home, &path, &["doctor", "--client", "claude"]);
+        let client = doctor["data"]["clients"][0].clone();
+        let output = isolated_cli(&repo.root, &home, &path)
+            .args(["setup", "claude"])
+            .output()
+            .expect("run setup");
+        let setup = parse_cli_json(&output);
+        let setup = if setup["ok"] == true {
+            json!({ "ok": true, "mcp": setup["data"]["clients"][0]["mcp"]["status"] })
+        } else {
+            json!({ "ok": false, "code": setup["error"]["code"] })
+        };
+        let kept = fs::read_to_string(&config).expect("read client config") == written;
+        (client, setup, kept)
+    };
+
+    for (target, ours) in [
+        (repo.root.clone(), true),
+        (worktree.clone(), false),
+        (other.root.clone(), false),
+    ] {
+        let target = target.display().to_string();
+        let separate = observe(vec!["--cwd".into(), target.clone(), "mcp".into()]);
+        let joined = observe(vec![format!("--cwd={target}"), "mcp".into()]);
+        for field in [
+            "ready",
+            "mcp_configured",
+            "next_step",
+            "mcp_config_warnings",
+        ] {
+            assert_eq!(
+                separate.0.get(field),
+                joined.0.get(field),
+                "{field} differs between the forms for {target}: {} vs {}",
+                separate.0,
+                joined.0
+            );
+        }
+        assert_eq!(separate.1, joined.1, "setup differs for {target}");
+        assert!(
+            separate.2 && joined.2,
+            "plain setup rewrote {target}'s entry"
+        );
+        let client = &joined.0;
+        if ours {
+            assert_eq!(client["ready"], true, "{client}");
+            assert_eq!(client["next_step"], Value::Null, "{client}");
+            assert_eq!(client.get("mcp_config_warnings"), None, "{client}");
+            assert_eq!(joined.1, json!({ "ok": true, "mcp": "unchanged" }));
+        } else {
+            assert_eq!(client["ready"], false, "{client}");
+            assert_eq!(client["mcp_configured"], false, "{client}");
+            assert!(
+                client["next_step"]
+                    .as_str()
+                    .is_some_and(|step| step.contains("--force")),
+                "{client}"
+            );
+            assert_eq!(
+                client["mcp_config_warnings"].as_array().map(Vec::len),
+                Some(1),
+                "{client}"
+            );
+            assert_eq!(joined.1, json!({ "ok": false, "code": "ALREADY_EXISTS" }));
+        }
+    }
+}
+
 /// Committing the generated file is what binds every other clone and worktree
 /// to one checkout. The tracked portable template, with no absolute path in
 /// it, is the control.
@@ -12325,7 +12430,33 @@ fn doctor_warns_when_a_generated_mcp_file_is_tracked() {
     assert!(
         warnings[0].contains("git rm --cached .mcp.json")
             && warnings[0].contains(&format!("--cwd {}", canonical_display(&repo.root)))
-            && warnings[0].contains("foremerge setup claude"),
+            && warnings[0].contains("foremerge setup claude")
+            && warnings[0].contains("bound to that checkout"),
+        "{}",
+        warnings[0]
+    );
+
+    // An absolute binary with no --cwd pins the machine, not the checkout:
+    // the server still serves whichever checkout the client starts it in.
+    let binary = foremerge_bin().display().to_string();
+    fs::write(
+        repo.root.join(".mcp.json"),
+        json!({ "mcpServers": { "foremerge": { "command": binary, "args": ["mcp"] } } })
+            .to_string(),
+    )
+    .expect("write binary-only config");
+    git(
+        &repo.root,
+        ["commit", "--quiet", "-am", "commit binary-only config"],
+    );
+    let warnings = tracked_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!(
+            "launches {binary}, an absolute path on one machine"
+        )) && warnings[0].contains("serves whichever checkout the client starts it in")
+            && !warnings[0].contains("bound to that checkout")
+            && warnings[0].contains("git rm --cached .mcp.json"),
         "{}",
         warnings[0]
     );
@@ -12392,7 +12523,10 @@ fn setup_warns_when_path_resolves_foremerge_to_a_different_binary() {
         resolved[0].contains(&format!(
             "resolves to {stub_text}, but claude will launch {launched} (this binary, Foremerge "
         )) && resolved[0].contains(&format!("{stub_text} was not run"))
-            && resolved[0].contains(&format!("`{stub_text} setup claude --force`")),
+            && resolved[0].contains(&format!("`{stub_text} setup claude --force`"))
+            // Neither installation is assumed to be the right one.
+            && resolved[0].contains("Decide which one to keep")
+            && resolved[0].contains("To keep the one the clients launch"),
         "{}",
         resolved[0]
     );

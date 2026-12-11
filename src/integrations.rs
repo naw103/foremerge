@@ -686,12 +686,42 @@ fn launched_binary_warning(
         None => "a binary this command did not run and cannot identify".to_string(),
     };
     Some(format!(
-        "{} launches {command} ({described}), not this binary ({}, Foremerge {}). Check that it is the Foremerge you mean to keep, run `foremerge setup {}` with it, then restart the client.",
+        "{} launches {command} ({described}), not this binary ({}, Foremerge {}). If that is the Foremerge you mean to keep, nothing needs to change. To have {} launch this binary instead, run `{} setup {} --force`{}, then restart the client.",
         client.name(),
         current_exe.display(),
         env!("CARGO_PKG_VERSION"),
-        client.name()
+        client.name(),
+        shell_quoted(current_exe),
+        client.name(),
+        if client == Client::Codex {
+            CODEX_REMOVE_FIRST
+        } else {
+            ""
+        }
     ))
+}
+
+/// Setup keeps a current Codex registration even under --force, so the
+/// registration has to go before setup can write another.
+const CODEX_REMOVE_FIRST: &str = " (for codex, run `codex mcp remove foremerge` first: setup keeps a current Codex registration even with --force)";
+
+/// A path as a shell needs it in a copied command: as is when it holds only
+/// characters no shell treats specially, and quoted otherwise, with single
+/// quotes on Unix and double quotes on Windows.
+pub(crate) fn shell_quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = text.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '_' | '-' | ':' | '+')
+            || (cfg!(windows) && c == '\\')
+    });
+    if plain {
+        text
+    } else if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 /// Setup's warnings about which `foremerge` a shell runs and which one each
@@ -751,19 +781,23 @@ pub fn setup_installation_warnings(
                 [only] => format!("{only} was not run, so its version was not checked"),
                 _ => "Neither was run, so their versions were not checked".to_string(),
             };
-            // Setup keeps a current Codex registration even under --force, so
-            // the registration has to go before setup can write another.
             let codex_first = if clients.contains(&Client::Codex.name()) {
-                " (for codex, run `codex mcp remove foremerge` first: setup keeps a current Codex registration even with --force)"
+                CODEX_REMOVE_FIRST
             } else {
                 ""
             };
+            // Neither binary is assumed to be the right one: either may be a
+            // different build installed on purpose, so name both and the step
+            // that keeps each.
+            let launched_directory = command
+                .parent()
+                .map_or_else(|| command.display().to_string(), shell_quoted);
             warnings.push(format!(
-                "`foremerge` on PATH resolves to {}, but {} will launch {}. {unverified}. A shell and the clients can then run different builds, and once a newer build has migrated the ledger an older one cannot open it. Keep one installation, or run `{} setup {setup_client} --force`{codex_first} so the clients launch the one on PATH.",
+                "`foremerge` on PATH resolves to {}, but {} will launch {}. {unverified}. A shell and the clients can then run different builds, and once a newer build has migrated the ledger an older one cannot open it. Decide which one to keep: either may be a different build you installed on purpose. To have the clients launch the one on PATH, run `{} setup {setup_client} --force`{codex_first}. To keep the one the clients launch, remove the other from PATH or put {launched_directory} ahead of it.",
                 describe(&shell),
                 clients.join(" and "),
                 describe(&command),
-                shell.display(),
+                shell_quoted(&shell),
             ));
             named.push(shell.clone());
             named.push(command);
@@ -1003,18 +1037,16 @@ fn worktree_setup_step(client: Client, checkout: &Checkout) -> Option<String> {
     Some(step)
 }
 
-/// The `--cwd` a project MCP entry starts its server with, in either the
-/// separate (`--cwd PATH`) or joined (`--cwd=PATH`) form.
+/// The directory a project MCP entry's `--cwd` names, when it names one.
 fn entry_cwd(entry: &Value) -> Option<PathBuf> {
-    let args = entry.get("args")?.as_array()?;
-    args.iter().enumerate().find_map(|(index, arg)| {
-        let arg = arg.as_str()?;
-        if arg == "--cwd" {
-            args.get(index + 1)?.as_str().map(PathBuf::from)
-        } else {
-            arg.strip_prefix("--cwd=").map(PathBuf::from)
-        }
-    })
+    match entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map_or(CwdArgument::Absent, |args| args_cwd(args))
+    {
+        CwdArgument::Pinned(path) => Some(path),
+        CwdArgument::Absent | CwdArgument::Malformed => None,
+    }
 }
 
 /// Warnings about the project MCP file at `path` for `client`, beyond whether
@@ -1034,25 +1066,33 @@ fn project_config_warnings(
             warnings.push(warning);
         }
     }
-    let command = entry.get("command").and_then(Value::as_str);
-    let pinned: Vec<String> = command
-        .filter(|command| Path::new(command).is_absolute())
-        .map(str::to_string)
-        .into_iter()
-        .chain(
-            cwd.filter(|cwd| cwd.is_absolute())
-                .map(|cwd| format!("--cwd {}", cwd.display())),
-        )
-        .collect();
+    let binary = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|command| Path::new(command).is_absolute());
+    let checkout_cwd = cwd.filter(|cwd| cwd.is_absolute());
     let relative = client.mcp_relative_path();
-    if let Some(relative) =
-        relative.filter(|relative| !pinned.is_empty() && checkout.tracks(relative))
-    {
-        warnings.push(format!(
-            "{} is tracked by Git, and its foremerge entry pins absolute paths from one machine and one checkout ({}). Every clone and worktree that checks it out starts a server bound to that checkout, or one that fails to start where those paths do not exist. Stop tracking it (`git rm --cached {relative}`) and ignore it, then run `foremerge setup {name}` in each checkout.",
-            path.display(),
-            pinned.join(", ")
-        ));
+    if let Some(relative) = relative.filter(|relative| {
+        (binary.is_some() || checkout_cwd.is_some()) && checkout.tracks(relative)
+    }) {
+        let repair = format!(
+            "Stop tracking it (`git rm --cached {relative}`) and ignore it, then run `foremerge setup {name}` in each checkout."
+        );
+        // A pinned `--cwd` binds every copy to one checkout's ledger. A pinned
+        // binary alone does not: the server still serves the checkout the
+        // client starts it in, and only fails where that path is missing.
+        warnings.push(match checkout_cwd {
+            Some(cwd) => format!(
+                "{} is tracked by Git, and its foremerge entry starts the server with --cwd {}, one checkout on one machine. Every clone and worktree that checks it out starts a server bound to that checkout and its ledger, or one that fails to start where that path does not exist. {repair}",
+                path.display(),
+                cwd.display()
+            ),
+            None => format!(
+                "{} is tracked by Git, and its foremerge entry launches {}, an absolute path on one machine. A clone where that path does not exist cannot start the server, and one where it holds another build runs that build. The server still serves whichever checkout the client starts it in. {repair}",
+                path.display(),
+                binary.unwrap_or_default()
+            ),
+        });
     }
     warnings
 }
@@ -1472,10 +1512,10 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
         );
     }
     let warning = existing
-        .filter(|entry| matches!(entry.cwd, CodexCwd::Pinned(_)))
+        .filter(|entry| matches!(entry.cwd, CwdArgument::Pinned(_)))
         .map(|entry| {
             let previous = match &entry.cwd {
-                CodexCwd::Pinned(cwd) => cwd.display().to_string(),
+                CwdArgument::Pinned(cwd) => cwd.display().to_string(),
                 _ => "one repository".to_string(),
             };
             format!(
@@ -1514,7 +1554,7 @@ enum CodexRegistration {
 struct CodexEntry {
     enabled: bool,
     command: Option<String>,
-    cwd: CodexCwd,
+    cwd: CwdArgument,
 }
 
 impl CodexEntry {
@@ -1542,13 +1582,13 @@ impl CodexEntry {
             // The pre-portable form Foremerge itself used to write. Replacing
             // it destroys nothing an operator authored, and leaving it in place
             // would keep Codex pinned to one repository.
-            CodexCwd::Pinned(_) => CodexRegistration::Upgradable,
-            CodexCwd::Absent => CodexRegistration::Current,
+            CwdArgument::Pinned(_) => CodexRegistration::Upgradable,
+            CwdArgument::Absent => CodexRegistration::Current,
             // Present but unusable. Calling this current would report a
             // registration Codex refuses to start as healthy, and it is not
             // the pinned form either, so repairing it stays an explicit
             // operator decision rather than something setup does silently.
-            CodexCwd::Malformed => CodexRegistration::Foreign,
+            CwdArgument::Malformed => CodexRegistration::Foreign,
         }
     }
 
@@ -1557,16 +1597,16 @@ impl CodexEntry {
             "command: {}, cwd: {}",
             self.command.as_deref().unwrap_or("unknown"),
             match &self.cwd {
-                CodexCwd::Pinned(cwd) => cwd.display().to_string(),
-                CodexCwd::Absent => "unset".to_string(),
-                CodexCwd::Malformed => "present but empty".to_string(),
+                CwdArgument::Pinned(cwd) => cwd.display().to_string(),
+                CwdArgument::Absent => "unset".to_string(),
+                CwdArgument::Malformed => "present but empty".to_string(),
             }
         )
     }
 
     fn restore_command(&self) -> String {
         match (self.command.as_deref(), &self.cwd) {
-            (Some(command), CodexCwd::Pinned(cwd)) => {
+            (Some(command), CwdArgument::Pinned(cwd)) => {
                 format!(
                     "`codex mcp add foremerge -- {command} --cwd {} mcp`",
                     cwd.display()
@@ -1616,14 +1656,7 @@ fn codex_mcp_entry() -> Result<Option<CodexEntry>> {
         if let Some(entry) = parsed {
             return Ok(Some(entry));
         }
-        let tokens: Vec<&str> = text.split_whitespace().collect();
-        let cwd = match tokens.iter().position(|token| *token == "--cwd") {
-            Some(position) => match tokens.get(position + 1) {
-                Some(value) => parse_cwd(value),
-                None => CodexCwd::Malformed,
-            },
-            None => CodexCwd::Absent,
-        };
+        let cwd = cwd_argument(text.split_whitespace());
         // Plain output marks disabled registrations as "name (disabled)".
         return Ok(Some(CodexEntry {
             command: None,
@@ -1668,25 +1701,62 @@ fn codex_mcp_entry() -> Result<Option<CodexEntry>> {
 /// and so replaceable without --force. Reading it as *absent* is equally wrong
 /// in the other direction: absent is the portable form setup writes, so the
 /// entry would be reported as current when Codex will not start it at all.
-fn parse_cwd(value: &str) -> CodexCwd {
+fn parse_cwd(value: &str) -> CwdArgument {
     if value.trim().is_empty() {
-        CodexCwd::Malformed
+        CwdArgument::Malformed
     } else {
-        CodexCwd::Pinned(PathBuf::from(value))
+        CwdArgument::Pinned(PathBuf::from(value))
     }
 }
 
-/// What a Codex registration's `--cwd` says about it.
+/// How a list of MCP server arguments sets `--cwd`, read the way the server's
+/// own argument parser reads them: `--cwd PATH` and `--cwd=PATH` name the same
+/// directory, and a `--cwd` with no value, or given twice, starts nothing.
+///
+/// Doctor's readiness and its wrong-checkout warning, setup's decision to keep
+/// an existing entry, and the Codex probe all read `--cwd` here, so they cannot
+/// disagree about one entry.
+fn cwd_argument<'a>(args: impl IntoIterator<Item = &'a str>) -> CwdArgument {
+    let mut args = args.into_iter();
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        let value = if arg == "--cwd" {
+            // `--cwd` as the final argument has no value to take.
+            let Some(value) = args.next() else {
+                return CwdArgument::Malformed;
+            };
+            value
+        } else if let Some(value) = arg.strip_prefix("--cwd=") {
+            value
+        } else {
+            continue;
+        };
+        if found.is_some() {
+            // The server's parser refuses `--cwd` given twice.
+            return CwdArgument::Malformed;
+        }
+        found = Some(parse_cwd(value));
+    }
+    found.unwrap_or(CwdArgument::Absent)
+}
+
+/// [`cwd_argument`] over JSON arguments. A non-string argument reads as an
+/// empty one, so a `--cwd` followed by one carries no value.
+fn args_cwd(args: &[Value]) -> CwdArgument {
+    cwd_argument(args.iter().map(|arg| arg.as_str().unwrap_or("")))
+}
+
+/// What an MCP entry's `--cwd` says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CodexCwd {
+enum CwdArgument {
     /// No `--cwd` at all: the portable form, which resolves the repository
-    /// from the directory Codex spawns the server in.
+    /// from the directory the client spawns the server in.
     Absent,
-    /// A `--cwd` naming a directory: the pre-portable form Foremerge used to
-    /// write, which serves only that one repository.
+    /// A `--cwd` naming a directory, which serves only that one repository.
+    /// For Codex it is the pre-portable form Foremerge used to write.
     Pinned(PathBuf),
-    /// A `--cwd` present but carrying no usable value. Codex rejects it, so
-    /// this registration cannot serve anything.
+    /// A `--cwd` with no usable value, or given twice. The server refuses it,
+    /// so the entry cannot serve anything.
     Malformed,
 }
 
@@ -1699,17 +1769,7 @@ fn parse_codex_entry(value: &Value) -> Option<CodexEntry> {
     let cwd = object
         .get("args")
         .and_then(Value::as_array)
-        .map(
-            |args| match args.iter().position(|arg| arg.as_str() == Some("--cwd")) {
-                Some(position) => match args.get(position + 1).and_then(Value::as_str) {
-                    Some(value) => parse_cwd(value),
-                    // `--cwd` as the final argument has no value to take.
-                    None => CodexCwd::Malformed,
-                },
-                None => CodexCwd::Absent,
-            },
-        )
-        .unwrap_or(CodexCwd::Absent);
+        .map_or(CwdArgument::Absent, |args| args_cwd(args));
     Some(CodexEntry {
         command,
         cwd,
@@ -1798,12 +1858,10 @@ fn mcp_entry_current(entry: &Value, root: &Path) -> bool {
     if !command_resolves_to_foremerge(command) {
         return false;
     }
-    match args.iter().position(|arg| arg.as_str() == Some("--cwd")) {
-        Some(position) => args
-            .get(position + 1)
-            .and_then(Value::as_str)
-            .is_some_and(|cwd| paths_match(Path::new(cwd), root)),
-        None => true,
+    match args_cwd(args) {
+        CwdArgument::Absent => true,
+        CwdArgument::Pinned(cwd) => paths_match(&cwd, root),
+        CwdArgument::Malformed => false,
     }
 }
 
@@ -2071,6 +2129,122 @@ mod tests {
     }
 
     #[test]
+    fn a_path_the_shell_would_split_is_quoted() {
+        let plain = Path::new("/tmp/foremerge-demo-abc/repo");
+        assert_eq!(shell_quoted(plain), "/tmp/foremerge-demo-abc/repo");
+        if cfg!(windows) {
+            assert_eq!(
+                shell_quoted(Path::new("C:\\Temp Dir\\repo")),
+                "\"C:\\Temp Dir\\repo\""
+            );
+        } else {
+            assert_eq!(
+                shell_quoted(Path::new("/tmp/with space/it's/repo")),
+                "'/tmp/with space/it'\\''s/repo'"
+            );
+        }
+    }
+
+    /// Codex review of I-078: readiness, the wrong-checkout warning, setup's
+    /// keep decision and the Codex probe read `--cwd` through one parser, so
+    /// the joined form a server accepts is never ready in one and foreign in
+    /// another.
+    #[test]
+    fn every_reader_takes_both_cwd_forms_and_the_same_malformed_values() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("own")).unwrap();
+        let root = temp.path().join("own").canonicalize().unwrap();
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let exe = temp.path().join(executable_name());
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        let own = root.display().to_string();
+        let foreign = other.display().to_string();
+        let joined_own = format!("--cwd={own}");
+        let joined_foreign = format!("--cwd={foreign}");
+        let cases: [(Vec<Value>, CwdArgument, bool); 11] = [
+            (vec![json!("mcp")], CwdArgument::Absent, true),
+            (
+                vec![json!("--cwd"), json!(own), json!("mcp")],
+                CwdArgument::Pinned(root.clone()),
+                true,
+            ),
+            (
+                vec![json!(joined_own), json!("mcp")],
+                CwdArgument::Pinned(root.clone()),
+                true,
+            ),
+            (
+                vec![json!("--cwd"), json!(foreign), json!("mcp")],
+                CwdArgument::Pinned(other.clone()),
+                false,
+            ),
+            (
+                vec![json!(joined_foreign), json!("mcp")],
+                CwdArgument::Pinned(other.clone()),
+                false,
+            ),
+            (
+                vec![json!("mcp"), json!("--cwd")],
+                CwdArgument::Malformed,
+                false,
+            ),
+            (
+                vec![json!("--cwd="), json!("mcp")],
+                CwdArgument::Malformed,
+                false,
+            ),
+            (
+                vec![json!("--cwd"), json!("  "), json!("mcp")],
+                CwdArgument::Malformed,
+                false,
+            ),
+            (
+                vec![json!("--cwd"), json!(7), json!("mcp")],
+                CwdArgument::Malformed,
+                false,
+            ),
+            // The server's own parser refuses `--cwd` given twice, in any form.
+            (
+                vec![json!(joined_own), json!("--cwd"), json!(own), json!("mcp")],
+                CwdArgument::Malformed,
+                false,
+            ),
+            (
+                vec![json!(joined_own), json!(joined_own), json!("mcp")],
+                CwdArgument::Malformed,
+                false,
+            ),
+        ];
+        for (args, expected, current) in cases {
+            assert_eq!(args_cwd(&args), expected, "{args:?}");
+            let entry = json!({ "command": exe.display().to_string(), "args": args });
+            // Readiness and setup's keep decision.
+            assert_eq!(mcp_entry_current(&entry, &root), current, "{args:?}");
+            // The wrong-checkout warning reads the same directory, or none.
+            let named = match &expected {
+                CwdArgument::Pinned(path) => Some(path.clone()),
+                CwdArgument::Absent | CwdArgument::Malformed => None,
+            };
+            assert_eq!(entry_cwd(&entry), named, "{args:?}");
+            // The Codex probe, as JSON and as plain text.
+            assert_eq!(
+                parse_codex_entry(&entry).expect("entry parses").cwd,
+                expected,
+                "{args:?}"
+            );
+            // Plain text cannot carry a blank or non-string argument.
+            let textual = args
+                .iter()
+                .all(|arg| arg.as_str().is_some_and(|text| !text.trim().is_empty()));
+            if textual {
+                let text: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+                assert_eq!(cwd_argument(text.iter().copied()), expected, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
     fn entry_cwd_reads_both_argument_forms_and_nothing_else() {
         let cwd = |args: Value| entry_cwd(&json!({ "command": "/bin/foremerge", "args": args }));
         assert_eq!(
@@ -2261,7 +2435,7 @@ mod tests {
         // Foremerge's earlier pinned form upgrades without --force.
         let pinned = CodexEntry {
             command: Some(exe.to_string_lossy().into_owned()),
-            cwd: CodexCwd::Pinned(PathBuf::from("/somewhere/else")),
+            cwd: CwdArgument::Pinned(PathBuf::from("/somewhere/else")),
             enabled: true,
         };
         assert_eq!(pinned.registration(), CodexRegistration::Upgradable);
@@ -2288,7 +2462,7 @@ mod tests {
             let entry = parse_codex_entry(&json).expect("entry parses");
             assert_eq!(
                 entry.cwd,
-                CodexCwd::Malformed,
+                CwdArgument::Malformed,
                 "an empty --cwd is neither a path nor the portable form: {empty:?}"
             );
             assert_eq!(
@@ -2306,7 +2480,7 @@ mod tests {
             },
         });
         let entry = parse_codex_entry(&pinned).expect("entry parses");
-        assert_eq!(entry.cwd, CodexCwd::Pinned(PathBuf::from("/some/repo")));
+        assert_eq!(entry.cwd, CwdArgument::Pinned(PathBuf::from("/some/repo")));
         assert_eq!(entry.registration(), CodexRegistration::Upgradable);
     }
 
@@ -2319,7 +2493,7 @@ mod tests {
         // A registration the operator disabled must not be silently re-added.
         let disabled = CodexEntry {
             command: Some(exe.to_string_lossy().into_owned()),
-            cwd: CodexCwd::Absent,
+            cwd: CwdArgument::Absent,
             enabled: false,
         };
         assert_eq!(disabled.registration(), CodexRegistration::Foreign);
@@ -2327,7 +2501,7 @@ mod tests {
         // An entry whose command Codex did not report cannot be verified.
         let unverifiable = CodexEntry {
             command: None,
-            cwd: CodexCwd::Absent,
+            cwd: CwdArgument::Absent,
             enabled: true,
         };
         assert_eq!(unverifiable.registration(), CodexRegistration::Foreign);
@@ -2335,7 +2509,7 @@ mod tests {
         // Someone else's `foremerge` entry pointing at a different program.
         let foreign = CodexEntry {
             command: Some("/usr/bin/env".to_string()),
-            cwd: CodexCwd::Absent,
+            cwd: CwdArgument::Absent,
             enabled: true,
         };
         assert_eq!(foreign.registration(), CodexRegistration::Foreign);

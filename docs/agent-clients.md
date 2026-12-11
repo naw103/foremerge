@@ -145,15 +145,20 @@ Git's common directory, so only the client files need repeating.
 - In a worktree with no configuration for the client, while the repository has
   other worktrees, the client's `next_step` names the setup command to run in
   this worktree and any other worktree that is configured.
-- When a project MCP file's `--cwd` names a different repository, the client's
-  `mcp_config_warnings` says its server would read and write that repository's
-  ledger. When it names another worktree of this repository, which shares the
-  ledger, the warning says so in those terms.
+- When a project MCP file's `--cwd` (written `--cwd PATH` or `--cwd=PATH`)
+  names a different repository, the client's `mcp_config_warnings` says its
+  server would read and write that repository's ledger. When it names another
+  worktree of this repository, which shares the ledger, the warning says so in
+  those terms.
 - When a project MCP file whose entry pins an absolute path is tracked by Git,
-  `mcp_config_warnings` says to stop tracking it. The portable templates in
-  this source repository pin no path and are not reported.
+  `mcp_config_warnings` says to stop tracking it. A pinned `--cwd` binds every
+  clone and worktree to one checkout's ledger; a pinned binary alone binds
+  only the machine, so the warning says which. The portable templates in this
+  source repository pin no path and are not reported.
 
 Every one of these warnings also appears in the report's top-level `warnings`.
+They are warnings only: setup still writes absolute paths, and nothing stops
+the generated files being committed.
 
 ## Configure verification policy
 
