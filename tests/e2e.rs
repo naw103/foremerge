@@ -10423,6 +10423,62 @@ fn adopting_work_with_a_published_changeset_needs_the_flag_and_the_gates() {
         "{message}"
     );
     assert!(message.contains("owner went quiet mid-review"), "{message}");
+
+    // Codex review: the adopter carries the published work on. It claims
+    // before editing, which leaves the status alone, then edits and
+    // publishes a revision.
+    let claimed = claim_test_scope(&repo.root, &rescuer, &intent, "symbol:RaceTarget");
+    assert_eq!(
+        claimed["data"]["claims"].as_array().map(Vec::len),
+        Some(1),
+        "{claimed}"
+    );
+    let shown = cli_success(&repo.root, None, ["intent", "show", intent.as_str()]);
+    assert_eq!(shown["data"]["intent"]["status"], "PROVISIONAL", "{shown}");
+    fs::write(repo.root.join("race.txt"), "carried on by the adopter\n").unwrap();
+    git(&repo.root, ["add", "-A"]);
+    git(&repo.root, ["commit", "--quiet", "-m", "carry the work on"]);
+    let revision = publish_test_revision(&repo.root, &rescuer, &intent, "Revised by the adopter");
+    assert_ne!(revision, changeset);
+    let previous = cli_success(&repo.root, None, ["changeset", "show", changeset.as_str()]);
+    assert_eq!(previous["data"]["status"], "SUPERSEDED", "{previous}");
+}
+
+/// Codex review of I-101: work marked as waiting on a human is refused even
+/// with allow_published_changeset, which waives the published-ChangeSet
+/// refusal and nothing else.
+#[test]
+fn the_published_changeset_flag_never_waives_a_waiting_mark() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let (owner, intent) = create_active_test_work(&repo.root, "waiting-owner", "waiting");
+    publish_test_revision(&repo.root, &owner, &intent, "Finished, waiting on review");
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "work",
+            "wait",
+            intent.as_str(),
+            "--agent",
+            owner.as_str(),
+            "--reason",
+            "review of the branch",
+        ],
+    );
+    lapse_claims(&database, &intent);
+    silence_agent(&database, &owner);
+    let rescuer = register_test_agent(&repo.root, "rescuer");
+    let refused = cli_failure(&repo.root, None, adopt_args(&intent, &rescuer, true));
+    assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("waiting on a person"),
+        "{refused}"
+    );
+    assert_eq!(intent_owner(&repo.root, &intent), owner);
 }
 
 /// I-100 over HTTP: `POST /v1/work/{id}/adopt` applies the same gates and
