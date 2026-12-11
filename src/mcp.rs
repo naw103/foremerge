@@ -2137,12 +2137,12 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "resolve_conflict",
             "Resolve a persisted conflict",
-            "Record an audited resolution decision for a durable cfl_* conflict so blocked work can proceed. Over MCP only an agent whose intent is a party may resolve it, and the decision is recorded under its agent id. Foremerge does not verify agreement or message ids, so either party can clear the gate alone: resolve only after the other party agrees. Use coordinate_with_agent first to reach that agreement, and discard_work instead when one side is simply dropping its work. Resolving moves the conflict to RESOLVED, which clears it from the acceptance gate for both intents; it does not change any code. It fails if the conflict is already resolved or dismissed. Returns the updated conflict.",
+            "Record an audited resolution for a durable cfl_* conflict so blocked work can proceed. Over MCP only an agent whose intent is a party may resolve it, under its own agent id. On a local conflict Foremerge does not verify agreement, so either party can clear the gate alone: agree first with coordinate_with_agent. A Cloud-shared conflict between two owners also needs the other party's approval_ids. Use discard_work instead when one side drops its work. Resolving moves the conflict to RESOLVED, clearing the acceptance gate for both intents; it changes no code, and fails if the conflict is already resolved or dismissed. Returns the updated conflict.",
             json!({
                 "conflict_id": { "type": "string", "pattern": "^cfl_", "description": "The conflict to resolve (cfl_...), from check_conflicts, publish_intent or status." },
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Your intent must be one of the conflict's two parties." },
                 "resolution": { "type": "string", "minLength": 1, "description": "Short title for the agreed outcome, for example sequenced: provider abstraction lands first, or split scopes. No fixed vocabulary." },
-                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash, naming the msg_ ids where you agreed it. Must be non-empty; its content is not checked." },
+                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash. Must be non-empty; its content is not checked." },
                 "coordination_message_ids": {
                     "type": "array",
                     "items": { "type": "string", "pattern": "^msg_[A-Za-z0-9_.-]+$", "maxLength": 128 },
@@ -2377,10 +2377,12 @@ mod tests {
     /// pass. It went from 36,000 to 40,000 for 1.0, by the maintainer's
     /// decision, once the frozen scope-kind definitions and the 1.0 tools
     /// (`mark_waiting` among them) outgrew it and the descriptions had been
-    /// tightened where that lost no accuracy.
+    /// tightened where that lost no accuracy. It went to 41,000, again by the
+    /// maintainer's decision, for `adopt_work` and the Cloud connector's two
+    /// approval tools, after `resolve_conflict` was tightened.
     #[test]
     fn the_tool_catalogue_stays_within_its_context_budget() {
-        const BUDGET_BYTES: usize = 40_000;
+        const BUDGET_BYTES: usize = 41_000;
         let size = serde_json::to_string(&Value::Array(tool_catalog()))
             .expect("serialize the catalogue")
             .len();
