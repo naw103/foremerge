@@ -811,11 +811,17 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
             });
         }
     }
+    // Callers keep the first overlap per pair key, so within one pair the
+    // strongest finding has to come first. Scores alone can tie there: an
+    // intent stored before schema 10 may declare one method under two
+    // spellings with different operations, and both now match exactly.
+    let strength = |overlap: &DeclaredOverlap| (severity_for(overlap) == "HIGH", overlap.asserted);
     found.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.pair_key().cmp(&b.pair_key()))
+            .then_with(|| strength(b).cmp(&strength(a)))
     });
     found
 }
@@ -1235,6 +1241,42 @@ mod tests {
         assert_eq!(conflicts[0].kind, "destructive_vs_additive");
         assert_eq!(conflicts[0].evidence["asserted"], true);
         assert!(conflicts[0].suggestion.contains("PaymentProvider"));
+    }
+
+    /// An intent stored before schema 10 can declare one method under both
+    /// spellings with different operations, and both now match the other side
+    /// exactly, on one scope pair. The strongest interaction must be the one
+    /// reported, whichever spelling the intent listed first: a MEDIUM
+    /// duplicate that wins the tie hides the HIGH finding that blocks
+    /// acceptance.
+    #[test]
+    fn a_tie_on_one_scope_pair_reports_the_strongest_interaction() {
+        for legacy_order in [
+            vec![
+                claim("symbol:CheckoutController.checkout", Operation::Extend),
+                claim("symbol:CheckoutController::checkout", Operation::Replace),
+            ],
+            vec![
+                claim("symbol:CheckoutController::checkout", Operation::Replace),
+                claim("symbol:CheckoutController.checkout", Operation::Extend),
+            ],
+        ] {
+            let legacy = candidate("a", "Rewrite checkout", legacy_order);
+            let extend = candidate(
+                "b",
+                "Add gift cards to order totals",
+                vec![claim(
+                    "symbol:CheckoutController::checkout",
+                    Operation::Extend,
+                )],
+            );
+            for conflicts in [detect_pair(&extend, &legacy), detect_pair(&legacy, &extend)] {
+                assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+                assert_eq!(conflicts[0].severity, "HIGH", "{conflicts:?}");
+                assert_eq!(conflicts[0].kind, "destructive_vs_additive");
+                assert_eq!(conflicts[0].evidence["asserted"], true);
+            }
+        }
     }
 
     /// Two same-named classes in different namespaces are unrelated code. The

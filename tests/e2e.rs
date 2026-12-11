@@ -2035,9 +2035,10 @@ async fn mcp_tool_call(service: &Foremerge, id: u64, name: &str, arguments: Valu
 }
 
 /// The publish warnings and the conflict-report markers reach an MCP client:
-/// a scope-less intent and a dotted member key each warn without being
-/// refused, `check_conflicts` says whether its ids are durable, and every
-/// open-conflict list carries the event sequence it was read at.
+/// a scope-less intent warns without being refused, a dotted member key no
+/// longer warns because it keeps its class, `check_conflicts` says whether
+/// its ids are durable, and every open-conflict list carries the event
+/// sequence it was read at.
 #[tokio::test]
 async fn mcp_reports_scope_warnings_and_conflict_report_markers() {
     let service = Foremerge::new(Store::in_memory().unwrap());
@@ -2080,11 +2081,11 @@ async fn mcp_reports_scope_warnings_and_conflict_report_markers() {
         }),
     )
     .await;
-    assert_eq!(
-        dotted["warnings"],
-        json!([
-            "scope `symbol:CheckoutController.checkout` has the matching alias `symbol:checkout`, which drops the class: its claims and work queries meet any other key with that alias but never `symbol:CheckoutController::checkout`, and against that spelling an intent is at most an unasserted candidate; if it names a class method, write `symbol:CheckoutController::checkout`"
-        ])
+    assert!(
+        dotted["warnings"]
+            .as_array()
+            .is_none_or(|warnings| warnings.is_empty()),
+        "{dotted}"
     );
     let other = mcp_tool_call(
         &service,
@@ -10204,16 +10205,39 @@ fn ledger_migrate_refuses_while_another_process_holds_the_ledger() {
 }
 
 /// The guard is about the schema a build writes, not how it was compiled. This
-/// test binary is a debug build at the released schema, so nothing it writes is
-/// unreadable by a release and no permission is needed. Refusing an unreleased
-/// schema is covered by the guard's unit tests in `src/ledger.rs`.
+/// test binary is a debug build, so at the released schema nothing it writes
+/// is unreadable by a release and no permission is needed. Between a schema
+/// change and its release the same command is refused instead, and the flag
+/// lets it through.
 #[test]
 fn a_build_at_the_released_schema_resets_without_permission() {
     let repo = create_repo();
     let database = database_from_doctor(&repo.root);
-    let reset = cli_success(&repo.root, None, ["ledger", "reset", "--yes"]);
-    assert_eq!(reset["data"]["applied"], true, "{reset}");
+    if foremerge::db::writes_unreleased_schema() {
+        let refused = cli_failure(&repo.root, None, ["ledger", "reset", "--yes"]);
+        assert_eq!(refused["error"]["code"], "DEVELOPMENT_BUILD", "{refused}");
+        let reset = cli_success(
+            &repo.root,
+            None,
+            ["ledger", "reset", "--yes", "--allow-development-build"],
+        );
+        assert_eq!(reset["data"]["applied"], true, "{reset}");
+    } else {
+        let reset = cli_success(&repo.root, None, ["ledger", "reset", "--yes"]);
+        assert_eq!(reset["data"]["applied"], true, "{reset}");
+    }
     assert!(database.is_file());
+}
+
+/// `ledger migrate --yes` as the upgrade guide writes it, plus
+/// `--allow-development-build` only while this build's schema is ahead of
+/// every release, when the guard would otherwise refuse it.
+fn migrate_yes_args() -> Vec<&'static str> {
+    let mut args = vec!["ledger", "migrate", "--yes"];
+    if foremerge::db::writes_unreleased_schema() {
+        args.push("--allow-development-build");
+    }
+    args
 }
 
 /// The upgrade guide repoints every client at the new binary and only then
@@ -10245,7 +10269,7 @@ fn the_upgrade_sequence_sets_up_clients_before_migrating() {
     let refused = cli_failure(&repo.root, None, ["status"]);
     assert_eq!(refused["error"]["code"], "MIGRATION_REQUIRED", "{refused}");
 
-    cli_success(&repo.root, None, ["ledger", "migrate", "--yes"]);
+    cli_success(&repo.root, None, migrate_yes_args());
     assert_eq!(schema_stamp(&database), current.to_string());
 
     let doctor = cli_success(&repo.root, None, ["doctor", "--client", "cursor"]);
@@ -10356,7 +10380,7 @@ fn concurrent_migrations_keep_every_backup_they_report() {
                 let start = start.clone();
                 std::thread::spawn(move || {
                     start.wait();
-                    parse_cli_json(&cli_output(&root, None, ["ledger", "migrate", "--yes"]))
+                    parse_cli_json(&cli_output(&root, None, migrate_yes_args()))
                 })
             })
             .collect::<Vec<_>>()

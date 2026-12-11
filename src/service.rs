@@ -114,24 +114,6 @@ fn missing_symbol_warnings(worktree: &Option<String>, scopes: &[Scope]) -> Vec<S
 /// The publish warning for an intent that declares no scopes.
 const NO_SCOPES_WARNING: &str = "this intent declares no scopes, so no scope-based conflict can be detected for it: other work can match it only by summary similarity, which can raise a duplicate-work warning but never a HIGH finding, so its ChangeSet will pass the conflict gate with nothing to compare; unless it is only a planning placeholder, publish the work with the scopes it will change";
 
-/// Advisory notes for `symbol:` keys whose class the matching alias drops,
-/// such as `CheckoutController.checkout`, whose alias is `checkout`. The key
-/// itself is stored as written. Always on, because the cost is visible in the key itself and
-/// needs no worktree to see. A warning, never a rejection or a rewrite.
-fn dropped_class_warnings<'a>(scopes: impl IntoIterator<Item = &'a Scope>) -> Vec<String> {
-    scopes
-        .into_iter()
-        .filter_map(|scope| {
-            let suggested = scope.class_preserving_key()?;
-            Some(format!(
-                "scope `symbol:{key}` has the matching alias `{alias}`, which drops the class: its claims and work queries meet any other key with that alias but never `symbol:{suggested}`, and against that spelling an intent is at most an unasserted candidate; if it names a class method, write `symbol:{suggested}`",
-                key = scope.key,
-                alias = scope.canonical(),
-            ))
-        })
-        .collect()
-}
-
 /// The ledger's latest event sequence number, or 0 for an empty ledger.
 ///
 /// Every write that changes a conflict, an intent or a claim appends an event
@@ -531,9 +513,6 @@ impl Foremerge {
         if intent.scopes.is_empty() {
             warnings.push(NO_SCOPES_WARNING.to_string());
         }
-        warnings.extend(dropped_class_warnings(
-            intent.scopes.iter().map(|claim| &claim.scope),
-        ));
         // Opt-in advisory: a scope naming a symbol that exists nowhere protects
         // nothing, because the real symbol stays unclaimed while the agent
         // believes it holds a reservation. Computed before commit so the read
@@ -817,7 +796,6 @@ impl Foremerge {
             bail!("INVALID_INPUT: claim_work requires at least one semantic scope");
         }
         request.scopes = normalize_plain_scopes(request.scopes)?;
-        let scope_warnings = dropped_class_warnings(&request.scopes);
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let agent = agent_by_id(&tx, &request.agent_id)?;
@@ -1002,7 +980,7 @@ impl Foremerge {
             claims,
             warnings,
             advisory_only: true,
-            scope_warnings: [scope_warnings, operation_warnings].concat(),
+            scope_warnings: operation_warnings,
         })
     }
 
@@ -6171,100 +6149,251 @@ mod tests {
         );
     }
 
-    /// I-066. Which keys lose a class to canonicalization, and which only lose
-    /// a namespace path, which canonicalization drops on purpose.
+    /// I-066 and COR-1226. A member written with a dot keeps its class in both
+    /// identities, and is the same scope as its `::` spelling; a namespace
+    /// path, a module path, a PascalCase member and a file name keep the
+    /// reading they always had.
     #[test]
-    fn only_a_dotted_class_member_reports_a_class_preserving_key() {
-        let suggest = |key: &str| Scope::new("symbol", key).class_preserving_key();
-        assert_eq!(
-            suggest("CheckoutController.checkout").as_deref(),
-            Some("CheckoutController::checkout")
-        );
-        assert_eq!(
-            suggest("App.Http.CheckoutController.checkout").as_deref(),
-            Some("App.Http.CheckoutController::checkout")
-        );
-        assert_eq!(
-            suggest("app/http/CheckoutController.checkout").as_deref(),
-            Some("app/http/CheckoutController::checkout")
-        );
-        assert_eq!(
-            suggest("Billing::Report.render").as_deref(),
-            Some("Billing::Report::render")
-        );
-        assert_eq!(
-            suggest("Report._render").as_deref(),
-            Some("Report::_render")
-        );
-        // Every suggestion keeps the class through canonicalization.
-        assert_eq!(
-            Scope::new("symbol", "CheckoutController::checkout").canonical(),
-            "symbol:checkoutcontroller::checkout"
-        );
-        for kept in [
-            "App.Services.Report",
-            "com.example.Report",
-            "app.services.report",
-            "App\\Services\\Report::render",
-            "Report::render",
-            "CheckoutController.Checkout",
-            "Checkout.ts",
-            "README.md",
-            "CheckoutController",
-            "Report.",
+    fn a_dotted_class_member_canonicalizes_as_class_and_member() {
+        let canonical = |key: &str| Scope::new("symbol", key).canonical();
+        let precise = |key: &str| Scope::new("symbol", key).precise();
+        for (dotted, colons) in [
+            (
+                "CheckoutController.checkout",
+                "CheckoutController::checkout",
+            ),
+            (
+                "App.Http.CheckoutController.checkout",
+                "App.Http.CheckoutController::checkout",
+            ),
+            (
+                "app/http/CheckoutController.checkout",
+                "app/http/CheckoutController::checkout",
+            ),
+            ("Billing::Report.render", "Billing::Report::render"),
+            ("Report._render", "Report::_render"),
         ] {
-            assert_eq!(suggest(kept), None, "{kept}");
+            assert_eq!(canonical(dotted), canonical(colons), "{dotted}");
+            assert_eq!(precise(dotted), precise(colons), "{dotted}");
         }
         assert_eq!(
-            Scope::new("file", "CheckoutController.checkout").class_preserving_key(),
-            None
+            canonical("CheckoutController.checkout"),
+            "symbol:checkoutcontroller::checkout"
+        );
+        assert_eq!(
+            precise("App.Http.CheckoutController.checkout"),
+            "symbol:app.http.checkoutcontroller::checkout"
+        );
+        assert_ne!(
+            canonical("Cart.checkout"),
+            canonical("CheckoutController.checkout")
+        );
+        for (unchanged, expected_canonical, expected_precise) in [
+            (
+                "App.Services.Report",
+                "symbol:report",
+                "symbol:app.services.report",
+            ),
+            (
+                "com.example.Report",
+                "symbol:report",
+                "symbol:com.example.report",
+            ),
+            (
+                "app.services.report",
+                "symbol:report",
+                "symbol:app.services.report",
+            ),
+            (
+                "App\\Services\\Report::render",
+                "symbol:report::render",
+                "symbol:app.services.report::render",
+            ),
+            (
+                "Report::render",
+                "symbol:report::render",
+                "symbol:report::render",
+            ),
+            (
+                "CheckoutController.Checkout",
+                "symbol:checkout",
+                "symbol:checkoutcontroller.checkout",
+            ),
+            ("Checkout.ts", "symbol:ts", "symbol:checkout.ts"),
+            ("README.md", "symbol:md", "symbol:readme.md"),
+            (
+                "CheckoutController",
+                "symbol:checkoutcontroller",
+                "symbol:checkoutcontroller",
+            ),
+        ] {
+            assert_eq!(canonical(unchanged), expected_canonical, "{unchanged}");
+            assert_eq!(precise(unchanged), expected_precise, "{unchanged}");
+        }
+        // Only symbols have members.
+        assert_eq!(
+            Scope::new("file", "CheckoutController.checkout").canonical(),
+            "file:checkoutcontroller.checkout"
         );
     }
 
-    /// I-066 at the service boundary: publish and claim both warn, the key is
-    /// stored exactly as written, and a namespace path does not warn.
+    /// The 0.6.0 warning is gone with the defect it described: a dotted
+    /// member publishes and claims without a warning, and the key is stored
+    /// exactly as written.
     #[test]
-    fn a_dotted_member_key_warns_on_publish_and_claim_without_being_rewritten() {
+    fn a_dotted_member_key_is_stored_as_written_without_a_warning() {
         let service = Foremerge::new(Store::in_memory().unwrap());
         let agent = quickwin_agent(&service, "checkout-agent");
-        let expected = "scope `symbol:CheckoutController.checkout` has the matching alias `symbol:checkout`, which drops the class: its claims and work queries meet any other key with that alias but never `symbol:CheckoutController::checkout`, and against that spelling an intent is at most an unasserted candidate; if it names a class method, write `symbol:CheckoutController::checkout`";
-
         let published = quickwin_publish(
             &service,
             &agent,
             "Modify checkout totals",
-            vec![
-                ScopeClaim::new(
-                    Scope::new("symbol", "CheckoutController.checkout"),
-                    Operation::Modify,
-                ),
-                ScopeClaim::new(
-                    Scope::new("symbol", "App.Services.Report"),
-                    Operation::Modify,
-                ),
-            ],
+            vec![ScopeClaim::new(
+                Scope::new("symbol", "CheckoutController.checkout"),
+                Operation::Modify,
+            )],
         );
-        assert_eq!(published.warnings, vec![expected.to_string()]);
+        assert!(published.warnings.is_empty(), "{:?}", published.warnings);
         assert_eq!(
             published.intent.scopes[0].scope.key,
             "CheckoutController.checkout"
         );
-
         let claimed = service
             .claim_work(ClaimWorkRequest {
                 agent_id: agent.id.clone(),
                 intent_id: published.intent.id.clone(),
-                scopes: vec![
-                    Scope::new("symbol", "CheckoutController.checkout"),
-                    Scope::new("symbol", "App.Services.Report"),
-                ],
+                scopes: vec![Scope::new("symbol", "CheckoutController.checkout")],
                 reason: None,
                 lease_seconds: 3600,
             })
             .unwrap();
-        assert_eq!(claimed.claims.len(), 2);
-        assert_eq!(claimed.scope_warnings, vec![expected.to_string()]);
+        assert_eq!(claimed.claims.len(), 1);
+        assert_eq!(claimed.claims[0].scope.key, "CheckoutController.checkout");
         assert!(claimed.warnings.is_empty());
+    }
+
+    /// COR-1226. `CheckoutController.checkout` and
+    /// `CheckoutController::checkout` name one method, so a replace against an
+    /// extend on them is an asserted HIGH conflict, and live claims on the two
+    /// spellings overlap.
+    #[test]
+    fn a_dotted_member_key_meets_the_double_colon_spelling_of_the_same_method() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let rewriter = quickwin_agent(&service, "rewriter");
+        let extender = quickwin_agent(&service, "extender");
+        let replace = quickwin_publish(
+            &service,
+            &rewriter,
+            "Rewrite the checkout flow on the new payment provider",
+            vec![ScopeClaim::new(
+                Scope::new("symbol", "CheckoutController::checkout"),
+                Operation::Replace,
+            )],
+        );
+        let extend = quickwin_publish(
+            &service,
+            &extender,
+            "Add gift card support to order totals",
+            vec![ScopeClaim::new(
+                Scope::new("symbol", "CheckoutController.checkout"),
+                Operation::Extend,
+            )],
+        );
+        let high: Vec<&Conflict> = extend
+            .conflicts
+            .iter()
+            .filter(|conflict| conflict.severity == "HIGH")
+            .collect();
+        assert_eq!(high.len(), 1, "{:?}", extend.conflicts);
+        assert_eq!(high[0].evidence["asserted"], json!(true), "{:?}", high[0]);
+        let related = extend
+            .related_work
+            .iter()
+            .find(|work| work.intent_id == replace.intent.id)
+            .expect("the replace is related work");
+        assert!(related.asserted, "{related:?}");
+
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: rewriter.id.clone(),
+                intent_id: replace.intent.id.clone(),
+                scopes: vec![Scope::new("symbol", "CheckoutController::checkout")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        let claimed = service
+            .claim_work(ClaimWorkRequest {
+                agent_id: extender.id.clone(),
+                intent_id: extend.intent.id.clone(),
+                scopes: vec![Scope::new("symbol", "CheckoutController.checkout")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        assert_eq!(claimed.warnings.len(), 1, "{:?}", claimed.warnings);
+    }
+
+    /// COR-1226, the independent-intent negative control. `Cart.checkout` and
+    /// `CheckoutController.checkout` are different methods that share only
+    /// their member name. Reading the dot as a namespace separator reduced both
+    /// to `checkout`, so they met; with the class kept they do not.
+    #[test]
+    fn dotted_members_of_different_classes_do_not_meet_on_the_member_name() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let cart = quickwin_agent(&service, "cart-agent");
+        let checkout = quickwin_agent(&service, "checkout-agent");
+        let cart_intent = quickwin_publish(
+            &service,
+            &cart,
+            "Rewrite basket persistence on the session store",
+            vec![ScopeClaim::new(
+                Scope::new("symbol", "Cart.checkout"),
+                Operation::Replace,
+            )],
+        );
+        let checkout_intent = quickwin_publish(
+            &service,
+            &checkout,
+            "Add gift card support to order totals",
+            vec![ScopeClaim::new(
+                Scope::new("symbol", "CheckoutController.checkout"),
+                Operation::Extend,
+            )],
+        );
+        assert!(
+            checkout_intent.conflicts.is_empty(),
+            "{:?}",
+            checkout_intent.conflicts
+        );
+        assert!(
+            !checkout_intent
+                .related_work
+                .iter()
+                .any(|work| work.intent_id == cart_intent.intent.id),
+            "{:?}",
+            checkout_intent.related_work
+        );
+
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: cart.id.clone(),
+                intent_id: cart_intent.intent.id.clone(),
+                scopes: vec![Scope::new("symbol", "Cart.checkout")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        let claimed = service
+            .claim_work(ClaimWorkRequest {
+                agent_id: checkout.id.clone(),
+                intent_id: checkout_intent.intent.id.clone(),
+                scopes: vec![Scope::new("symbol", "CheckoutController.checkout")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        assert!(claimed.warnings.is_empty(), "{:?}", claimed.warnings);
     }
 
     /// I-062 and I-020. The persisted read and the what-if comparison say

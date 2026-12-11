@@ -113,7 +113,10 @@ impl Scope {
     /// namespace, module or path prefix removed, so
     /// `App\Services\Report::render` and `Report::render` are one scope rather
     /// than two. Agents describe the same method differently, and before this
-    /// they simply never collided.
+    /// they simply never collided. A member written with a dot,
+    /// `CheckoutController.checkout`, is first read as
+    /// `CheckoutController::checkout` (see `split_dotted_member`), so it keeps
+    /// its class instead of reducing to `checkout`.
     ///
     /// The deliberate cost is that two same-named classes in different
     /// namespaces now share a scope and can warn about each other. For an
@@ -121,9 +124,12 @@ impl Scope {
     /// is cheap, and a missed collision is the failure the tool exists to
     /// prevent. Other scope kinds keep their key verbatim, because a path or a
     /// route is already unambiguous and truncating it would lose meaning.
+    ///
+    /// Ledgers store this value, so changing what it returns for any key
+    /// needs a schema bump whose migration recomputes it (see `Store::migrate`).
     pub fn canonical(&self) -> String {
         let key = if self.kind.eq_ignore_ascii_case("symbol") {
-            normalize_symbol_key(&self.key)
+            normalize_symbol_key(&symbol_member_key(&self.key))
         } else {
             self.key.to_lowercase()
         };
@@ -144,10 +150,14 @@ impl Scope {
     ///
     /// Separators are still folded together, because `App\Services\Report`,
     /// `app/services/Report` and `app.services.Report` name one thing. Only
-    /// the discarding of prefixes is undone.
+    /// the discarding of prefixes is undone. A dotted member is read as
+    /// `Class::member` here too, so `CheckoutController.checkout` and
+    /// `CheckoutController::checkout` are one precise scope.
+    ///
+    /// Stored like `canonical`, with the same rule for changing it.
     pub fn precise(&self) -> String {
         let key = if self.kind.eq_ignore_ascii_case("symbol") {
-            self.key
+            symbol_member_key(&self.key)
                 .split("::")
                 .map(str::trim)
                 .filter(|segment| !segment.is_empty())
@@ -158,59 +168,6 @@ impl Scope {
             self.key.to_lowercase()
         };
         format!("{}:{}", self.kind.to_lowercase(), key)
-    }
-
-    /// The `Class::method` spelling of a `symbol:` key whose class
-    /// [`Scope::canonical`] would otherwise discard, or `None` when nothing
-    /// that names a class is lost.
-    ///
-    /// Canonicalization reads every `.` as a namespace separator, which is
-    /// right for `app.services.Report` and wrong for
-    /// `CheckoutController.checkout`: the second gets the alias `checkout`,
-    /// so its claims and work queries never meet
-    /// `CheckoutController::checkout`, and an intent declaring it is never an
-    /// asserted match for that spelling. The key itself is stored as written. The two are told apart only by naming
-    /// convention, so this answers only for the unambiguous shape, a member
-    /// starting with a lowercase letter or `_` directly after a name starting
-    /// with an uppercase letter. A namespace path (`App.Services.Report`,
-    /// `com.example.Report`), an all-lowercase module path
-    /// (`app.services.report`) and a file name written as a symbol
-    /// (`Checkout.ts`) are left alone. Canonicalization itself is unchanged,
-    /// because changing it would change existing conflict identities.
-    pub fn class_preserving_key(&self) -> Option<String> {
-        if !self.kind.eq_ignore_ascii_case("symbol") {
-            return None;
-        }
-        let key = self.key.trim();
-        // Only the last `::` segment is a member; the container before it is
-        // reduced on purpose.
-        let segment_start = key.rfind("::").map_or(0, |index| index + 2);
-        let segment = &key[segment_start..];
-        let dot = segment.rfind(['\\', '/', '.'])?;
-        if segment.as_bytes()[dot] != b'.' {
-            return None;
-        }
-        let member = segment[dot + 1..].trim();
-        let owner_start = segment[..dot].rfind(['\\', '/', '.']).map_or(0, |i| i + 1);
-        let owner = segment[owner_start..dot].trim();
-        const FILE_EXTENSIONS: &[&str] = &[
-            "c", "cc", "cpp", "cs", "css", "go", "h", "hpp", "html", "java", "js", "json", "jsx",
-            "kt", "md", "php", "py", "rb", "rs", "scss", "sql", "swift", "toml", "ts", "tsx",
-            "txt", "vue", "xml", "yaml", "yml",
-        ];
-        let starts_lower = member
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase() || first == '_');
-        let owner_is_type = owner
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_uppercase());
-        if !starts_lower || !owner_is_type || FILE_EXTENSIONS.contains(&member) {
-            return None;
-        }
-        let dot = segment_start + dot;
-        Some(format!("{}::{}", &key[..dot], &key[dot + 1..]))
     }
 
     /// The key without an operation written onto its end, and the operation
@@ -256,6 +213,63 @@ impl Scope {
         }
         Some((stem.to_string(), operation))
     }
+}
+
+/// A symbol key with a dotted member written as `Class::member`, or the key
+/// unchanged when it has none.
+fn symbol_member_key(key: &str) -> std::borrow::Cow<'_, str> {
+    match split_dotted_member(key) {
+        Some(split) => std::borrow::Cow::Owned(split),
+        None => std::borrow::Cow::Borrowed(key),
+    }
+}
+
+/// The `Class::member` reading of a symbol key that writes a class member
+/// with a dot, or `None` when the key has no such member.
+///
+/// Python, JavaScript, TypeScript, Java and C# write members with a dot, so
+/// agents write `CheckoutController.checkout`. Read as a namespace path, that
+/// reduced to `checkout`: it met every other `checkout` (`Cart.checkout`) and
+/// at best fuzzily met `CheckoutController::checkout`, the same method
+/// (I-066, COR-1226).
+///
+/// A dot also separates namespaces (`App.Services.Report`,
+/// `com.example.Report`), and the two are told apart only by naming
+/// convention, so this answers only for the unambiguous shape: a member
+/// starting with a lowercase letter or `_` directly after a name starting
+/// with an uppercase letter. A namespace path, an all-lowercase module path
+/// (`app.services.report`), a PascalCase member (`Controller.Checkout`) and a
+/// file name written as a symbol (`Checkout.ts`) are left as they were. Only
+/// the last `::` segment is examined, because only it can hold a member.
+fn split_dotted_member(key: &str) -> Option<String> {
+    let key = key.trim();
+    let segment_start = key.rfind("::").map_or(0, |index| index + 2);
+    let segment = &key[segment_start..];
+    let dot = segment.rfind(['\\', '/', '.'])?;
+    if segment.as_bytes()[dot] != b'.' {
+        return None;
+    }
+    let member = segment[dot + 1..].trim();
+    let owner_start = segment[..dot].rfind(['\\', '/', '.']).map_or(0, |i| i + 1);
+    let owner = segment[owner_start..dot].trim();
+    const FILE_EXTENSIONS: &[&str] = &[
+        "c", "cc", "cpp", "cs", "css", "go", "h", "hpp", "html", "java", "js", "json", "jsx", "kt",
+        "md", "php", "py", "rb", "rs", "scss", "sql", "swift", "toml", "ts", "tsx", "txt", "vue",
+        "xml", "yaml", "yml",
+    ];
+    let starts_lower = member
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == '_');
+    let owner_is_type = owner
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase());
+    if !starts_lower || !owner_is_type || FILE_EXTENSIONS.contains(&member) {
+        return None;
+    }
+    let dot = segment_start + dot;
+    Some(format!("{}::{}", &key[..dot], &key[dot + 1..]))
 }
 
 /// Reduce a symbol key to `container::member`, or `member` when it has no
@@ -701,8 +715,9 @@ pub struct ClaimOutcome {
     pub warnings: Vec<Conflict>,
     pub advisory_only: bool,
     /// Advisory notes about the claimed scopes themselves, as opposed to
-    /// overlaps with other claims, such as a `symbol:` key whose class the
-    /// matching alias drops. `warnings` holds conflicts, so these live apart.
+    /// overlaps with other claims, such as a key that ends with an operation
+    /// (`file:src/app.rs:modify`). `warnings` holds conflicts, so these live
+    /// apart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_warnings: Vec<String>,
 }

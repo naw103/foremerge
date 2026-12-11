@@ -73,6 +73,31 @@ changes when they are called out here with a migration note.
   removed or renamed, and no stored scope or matching rule changed. A kind may
   be added in a minor release, so a client reading scopes should accept one
   it does not know.
+- A `symbol:` key that writes a class member with a dot, such as
+  `CheckoutController.checkout`, now keeps its class: it is read as
+  `CheckoutController::checkout`, so the two spellings are one scope, a
+  replace against an extend on them is an asserted HIGH finding, and claims
+  on the two overlap. Before, the dot read as a namespace separator, so the
+  key matched as plain `checkout`: it met every other `checkout`, such as
+  `Cart.checkout`, and only fuzzily met `CheckoutController::checkout`. The
+  dot still reads as a namespace separator everywhere else: in
+  `App.Services.Report`, `com.example.Report`, an all-lowercase module path,
+  a file name such as `Checkout.ts`, and a member that starts with a capital
+  letter, as in `CheckoutController.Checkout`. The key is stored as written.
+  The warning that 0.6.0 added for these keys is gone with the defect;
+  `claim_work`'s `scope_warnings` now carries only the warning for a key that
+  ends with an operation.
+- **Ledger migration.** The ledger schema moves from 9 to 10, because stored
+  scope identities must be recomputed under the new rule. Run
+  `foremerge ledger migrate --yes` once every client is upgraded; it backs up
+  the ledger first. The migration recomputes the matching forms of every
+  claim, the intent-scope projection and every conflict identity, folds two
+  conflicts on the two spellings of one method into one (keeping it open if
+  either was), keeps the destructive operation when an intent declared one
+  method under both spellings, and releases the shorter-lived of two live
+  claims an intent holds on them. Declared scopes are kept exactly as written.
+  Like every schema change, it is one way: an older Foremerge cannot open the
+  migrated ledger.
 - An MCP tool call with a missing required field, a value outside an enum or a
   value of the wrong type is still refused, and the refusal now says what to
   send: an `INVALID_INPUT` error that names the tool, each field by its path

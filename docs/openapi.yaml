@@ -298,8 +298,7 @@ paths:
       summary: Create leased advisory semantic claims
       description: >-
         The response data carries claims, warnings (overlap conflicts) and
-        advisory_only, plus scope_warnings when a claimed symbol key loses
-        its class to canonicalization or a claimed key ends with an
+        advisory_only, plus scope_warnings when a claimed key ends with an
         operation.
       requestBody:
         required: true
