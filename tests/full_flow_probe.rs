@@ -20,6 +20,7 @@ fn run(label: &str, first: (&str, &str, Vec<ScopeClaim>), second: (&str, &str, V
     for (name, (task, summary, scopes)) in [("agent-a", first), ("agent-b", second)] {
         let agent = service
             .register_agent(RegisterAgentRequest {
+                agent_id: None,
                 name: name.into(),
                 model: Some("probe".into()),
                 capabilities: vec![],
@@ -29,6 +30,8 @@ fn run(label: &str, first: (&str, &str, Vec<ScopeClaim>), second: (&str, &str, V
             .agent;
         let outcome = service
             .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
                 agent_id: agent.id.clone(),
                 task: task.into(),
                 summary: summary.into(),

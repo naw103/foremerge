@@ -1,5 +1,5 @@
-use crate::Foremerge;
 use crate::model::*;
+use crate::{Foremerge, cloud};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -1016,6 +1016,25 @@ struct ResolveConflictToolRequest {
     agent_id: String,
     resolution: String,
     rationale: String,
+    #[serde(default)]
+    coordination_message_ids: Vec<String>,
+    #[serde(default)]
+    approval_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveConflictResolutionToolRequest {
+    conflict_id: String,
+    agent_id: String,
+    resolution: String,
+    rationale: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListConflictApprovalsToolRequest {
+    conflict_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1087,23 +1106,71 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         .cloned()
         .unwrap_or_else(|| json!({}));
     let outcome: anyhow::Result<Value> = match name {
-        "register_agent" => {
+        "approve_conflict_resolution" => {
+            let service = service.clone();
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<ApproveConflictResolutionToolRequest>(
+                    "approve_conflict_resolution",
+                    arguments,
+                )
+                .and_then(|request| {
+                    service.approve_conflict_resolution_publish_through(
+                        &request.conflict_id,
+                        ResolveConflictRequest {
+                            agent_id: request.agent_id,
+                            resolution: request.resolution,
+                            rationale: request.rationale,
+                        },
+                    )
+                })
+            })
+            .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
+        }
+        "list_conflict_approvals" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RegisterAgentRequest>("register_agent", arguments)
-                    .and_then(|request| service.register_agent(request))
+                parse::<ListConflictApprovalsToolRequest>("list_conflict_approvals", arguments)
+                    .and_then(|request| service.conflict_resolution_approvals(&request.conflict_id))
                     .and_then(to_value)
             })
             .await
         }
-        "publish_intent" => {
+        "register_agent" => {
             let service = service.clone();
-            mcp_blocking(move || {
-                parse::<PublishIntentRequest>("publish_intent", arguments)
-                    .and_then(|request| service.publish_intent(request))
-                    .and_then(to_value)
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<RegisterAgentRequest>("register_agent", arguments)
+                    .and_then(|request| service.register_agent_publish_through(request))
             })
             .await
+            {
+                Ok(attempt) => {
+                    let local_reference = format!("agent {}", attempt.local.agent.id);
+                    cloud::complete_mutation_attempt(&store, attempt, &local_reference).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+        "publish_intent" => {
+            let service = service.clone();
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<PublishIntentRequest>("publish_intent", arguments)
+                    .and_then(|request| service.publish_intent_publish_through(request))
+            })
+            .await
+            {
+                Ok(attempt) => {
+                    let local_reference = format!("intent {}", attempt.local.intent.id);
+                    cloud::complete_mutation_attempt(&store, attempt, &local_reference).await
+                }
+                Err(error) => Err(error),
+            }
         }
         "record_assessment" => {
             let service = service.clone();
@@ -1152,12 +1219,16 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
         "coordinate_with_agent" => {
             let service = service.clone();
-            mcp_blocking(move || {
+            let store = service.store().clone();
+            match mcp_blocking(move || {
                 parse::<CoordinateRequest>("coordinate_with_agent", arguments)
-                    .and_then(|request| service.coordinate_with_agent(request))
-                    .and_then(to_value)
+                    .and_then(|request| service.coordinate_with_agent_publish_through(request))
             })
             .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
         }
         "start_work" => {
             let service = service.clone();
@@ -1184,21 +1255,30 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
         "resolve_conflict" => {
             let service = service.clone();
-            mcp_blocking(move || {
-                parse::<ResolveConflictToolRequest>("resolve_conflict", arguments)
-                    .and_then(|request| {
-                        service.resolve_conflict_as_party(
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<ResolveConflictToolRequest>("resolve_conflict", arguments).and_then(
+                    |request| {
+                        // Over MCP only a party may resolve, as in 1.0.
+                        service.resolve_conflict_publish_through(
                             &request.conflict_id,
                             ResolveConflictRequest {
                                 agent_id: request.agent_id,
                                 resolution: request.resolution,
                                 rationale: request.rationale,
                             },
+                            request.coordination_message_ids,
+                            request.approval_ids,
+                            true,
                         )
-                    })
-                    .and_then(to_value)
+                    },
+                )
             })
             .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
         }
         "accept_changeset" => {
             let service = service.clone();
@@ -1326,10 +1406,18 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
         _ => return Err((-32602, format!("unknown tool: {name}"))),
     };
-    match outcome {
-        Ok(value) => Ok(tool_result(value, false)),
-        Err(error) => Ok(tool_result(json!({ "error": format!("{error:#}") }), true)),
+    let mut result = match outcome {
+        Ok(value) => tool_result(value, false),
+        Err(error) => tool_result(json!({ "error": format!("{error:#}") }), true),
+    };
+    // A Cloud-linked repository whose sync needs a person says so on every
+    // tool result; an unlinked one adds nothing.
+    if let Ok(Some(attention)) = crate::cloud_watch::attention(service) {
+        if let Some(content) = result["content"].as_array_mut() {
+            content.push(json!({ "type": "text", "text": attention.to_string() }));
+        }
     }
+    Ok(result)
 }
 
 async fn mcp_blocking<T, F>(operation: F) -> anyhow::Result<T>
@@ -1769,6 +1857,20 @@ pub fn tool_catalog() -> Vec<Value> {
             false,
         )),
         tool(
+            "approve_conflict_resolution",
+            "Approve an exact conflict resolution",
+            "As one party to a conflict, approve an exact resolution and rationale, so the other party can cite the returned apr_ id in resolve_conflict. A Cloud-shared conflict between two owners needs this; a local one does not. A message never counts as approval.",
+            json!({
+                "conflict_id": { "type": "string", "pattern": "^cfl_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "The conflict (cfl_...)." },
+                "agent_id": { "type": "string", "pattern": "^agt_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "Your agent id; you must own one of its intents." },
+                "resolution": { "type": "string", "minLength": 1, "maxLength": 256, "description": "As the resolver will send it." },
+                "rationale": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "As the resolver will send it." }
+            }),
+            &["conflict_id", "agent_id", "resolution", "rationale"],
+            false,
+            false,
+        ),
+        tool(
             "check_conflicts",
             "Check intent conflicts",
             "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent that is not COMMITTED or DISCARDED, ACCEPTED work waiting on its commit included; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true for eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
@@ -1850,6 +1952,17 @@ pub fn tool_catalog() -> Vec<Value> {
             "List every registered agent in registration order, with its id, name, model, capabilities, worktree, Git branch and head at registration, and status. Read-only and takes no arguments. Use it to find the agent id of another participant before coordinate_with_agent. Use status for the active agents alongside their current work.",
             json!({}),
             &[],
+            true,
+            true,
+        ),
+        tool(
+            "list_conflict_approvals",
+            "List conflict resolution approvals",
+            "Read the approvals recorded for one conflict, to find the apr_ id to cite in resolve_conflict. Read-only.",
+            json!({
+                "conflict_id": { "type": "string", "pattern": "^cfl_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "The conflict (cfl_...)." }
+            }),
+            &["conflict_id"],
             true,
             true,
         ),
@@ -2029,7 +2142,21 @@ pub fn tool_catalog() -> Vec<Value> {
                 "conflict_id": { "type": "string", "pattern": "^cfl_", "description": "The conflict to resolve (cfl_...), from check_conflicts, publish_intent or status." },
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Your intent must be one of the conflict's two parties." },
                 "resolution": { "type": "string", "minLength": 1, "description": "Short title for the agreed outcome, for example sequenced: provider abstraction lands first, or split scopes. No fixed vocabulary." },
-                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash, naming the msg_ ids where you agreed it. Must be non-empty; its content is not checked." }
+                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash, naming the msg_ ids where you agreed it. Must be non-empty; its content is not checked." },
+                "coordination_message_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^msg_[A-Za-z0-9_.-]+$", "maxLength": 128 },
+                    "maxItems": 32,
+                    "default": [],
+                    "description": "Optional msg_ ids where the parties agreed, kept as provenance."
+                },
+                "approval_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^apr_[A-Za-z0-9_.-]+$", "maxLength": 128 },
+                    "maxItems": 1,
+                    "default": [],
+                    "description": "The other party's apr_ approval of these exact terms. Required for a Cloud-shared conflict between two owners."
+                }
             }),
             &["conflict_id", "agent_id", "resolution", "rationale"],
             false,
@@ -2331,6 +2458,7 @@ mod tests {
             vec![
                 "accept_changeset",
                 "adopt_work",
+                "approve_conflict_resolution",
                 "check_conflicts",
                 "claim_work",
                 "coordinate_with_agent",
@@ -2338,6 +2466,7 @@ mod tests {
                 "get_changeset",
                 "get_intent",
                 "list_agents",
+                "list_conflict_approvals",
                 "mark_waiting",
                 "publish_changeset",
                 "publish_intent",

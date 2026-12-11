@@ -19,6 +19,45 @@ changes when they are called out here with a migration note.
   after `=` on any kind or after a single `:` on any kind but `symbol` and
   `api`, so `symbol:Cart::remove` and `api:POST /v1/jobs/{id}:cancel` stay
   silent. Nothing is refused or rewritten.
+- The Foremerge Cloud connector is now part of the open-source binary, so a
+  Cloud user installs the same `foremerge` as everyone else. `foremerge cloud
+  login` links a repository to a Foremerge Cloud project through a browser
+  device code and keeps the credential in the operating system keyring; `cloud
+  status`, `sync`, `flush`, `watch`, `logout`, `unlink` and `abandon-origin`
+  manage the link. Once linked, new agent registrations, intent publications
+  and conflict coordination, approval and resolution go to Cloud through a
+  durable local outbox, and other machines' agents and intents come back as a
+  verified local projection. An MCP server in a linked repository keeps syncing
+  while it runs. Every `cloud` command needs a Foremerge Cloud account; an
+  unlinked repository sends nothing anywhere and coordinates on this machine
+  as before. The wire types and the conflict detector move into two workspace
+  crates, `foremerge-protocol` and `foremerge-core`, which the Cloud service
+  compiles against too, so local and Cloud detection apply the same rules.
+- Two MCP tools, `approve_conflict_resolution` and `list_conflict_approvals`,
+  and `resolve_conflict` gains optional `approval_ids` and
+  `coordination_message_ids`. One party records an immutable approval of an
+  exact resolution and rationale, and the other cites it when resolving. A
+  conflict shared through Cloud whose two intents have different owners can
+  only be resolved that way. A local conflict keeps the 1.0 rules: a party may
+  resolve it over MCP and a human operator from the CLI, with no approval, and
+  any registered agent may message about it. Cited evidence on a local
+  conflict is checked and recorded but never changes who may resolve. A
+  conflict between two Cloud-shared intents that was detected here before
+  Cloud's copy arrived refuses local messages, approvals and resolutions with
+  `CLOUD_SYNC_PENDING` until `foremerge cloud sync` brings that copy, and so
+  do discarding or overriding work over it. An intent shared through Cloud
+  cannot be adopted by another agent yet (`CLOUD_SHARED_INTENT`).
+- Ledger schema 20. It adds the Cloud tables and the conflict approval tables,
+  and sits above both the public schema 10 and the schemas 10 to 19 that the
+  pre-1.0 Cloud-enabled builds stamped, so no earlier build of either line
+  opens a ledger 1.0 has migrated. `foremerge ledger migrate` brings a ledger
+  from either line to 20; a ledger from the Cloud line runs the public
+  migrations after schema 9 that it never had. A Cloud-line ledger holding a
+  Cloud-linked conflict on a dotted member key is refused with
+  `MIGRATION_BLOCKED` and left unchanged. `ledger reset --from` now restores a
+  backup that holds Cloud links: the guard triggers are lifted for the bulk
+  copy and reinstalled in the same transaction.
+
 - `publish_changeset` (CLI, MCP and `POST /v1/changesets`) now compares what
   the ChangeSet changed with the `file:` scopes its intent declared, and
   records the result as `provenance.scope_check`, which the publish response,

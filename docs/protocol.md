@@ -42,10 +42,11 @@ integrate with ordinary Git or a pull request
 record the integration commit
 ```
 
-The complete lifecycle and core read parity are available through 19 MCP tools:
+The complete lifecycle and core read parity are available through 21 MCP tools:
 
 - `accept_changeset`
 - `adopt_work`
+- `approve_conflict_resolution`
 - `check_conflicts`
 - `claim_work`
 - `coordinate_with_agent`
@@ -53,6 +54,7 @@ The complete lifecycle and core read parity are available through 19 MCP tools:
 - `get_changeset`
 - `get_intent`
 - `list_agents`
+- `list_conflict_approvals`
 - `mark_waiting`
 - `publish_changeset`
 - `publish_intent`
@@ -616,6 +618,24 @@ moves a persisted `cfl_*` conflict to `RESOLVED`.
 
 Resolving is a statement that the parties agreed how the work coexists, not a
 merge operation; it unblocks the acceptance gate for both intents.
+
+`resolve_conflict` also takes optional evidence: `coordination_message_ids`,
+the `msg_*` ids where the parties agreed, and `approval_ids`, an `apr_*`
+approval the other party recorded with `approve_conflict_resolution` for these
+exact terms. Each must belong to this conflict, and an approval must match the
+resolution and rationale sent, or the call is refused and nothing changes. On a
+local conflict evidence is kept as provenance and never changes who may
+resolve; `list_conflict_approvals` reads the approvals recorded for a conflict.
+
+A conflict shared through Foremerge Cloud follows Cloud's rules instead,
+because Cloud is the authority for it: only an agent that owns one of its
+intents may message about it or resolve it, and when its two intents have
+different owners the resolver must cite the other owner's approval. Messages,
+approvals and resolutions for it go to Cloud through the durable outbox. While
+a conflict between two Cloud-shared intents has been detected here but Cloud's
+copy of it has not arrived yet, every local write to it is refused with
+`CLOUD_SYNC_PENDING`: run `foremerge cloud sync` and retry. See
+[Cloud connector](cloud-connector.md).
 
 The `cfl_*` row is a stable lifecycle identity. Every observation is appended
 as an immutable detection occurrence. The first emits `conflict.detected`;

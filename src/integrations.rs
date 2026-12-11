@@ -305,6 +305,25 @@ impl Client {
         root.join(format!(".{}/skills/foremerge/SKILL.md", self.name()))
     }
 
+    /// Where this client reads skills that apply to every repository.
+    ///
+    /// The coordination store lives in Git's common directory, so linked
+    /// worktrees share it; a skill written into the working tree does not
+    /// follow. Every `git worktree add` therefore produced a worktree that
+    /// inherited the shared state and none of the instructions for using it.
+    /// A user-level skill is installed once and covers both.
+    ///
+    /// Cursor has no user-level skills directory, so it stays repository-local.
+    fn user_skill_path(self) -> Option<PathBuf> {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        match self {
+            Self::Claude | Self::Codex => {
+                Some(home.join(format!(".{}/skills/foremerge/SKILL.md", self.name())))
+            }
+            Self::Cursor => None,
+        }
+    }
+
     fn mcp_path(self, root: &Path) -> Option<PathBuf> {
         self.mcp_relative_path().map(|relative| root.join(relative))
     }
@@ -812,12 +831,22 @@ pub fn install(
     foremerge_exe: &Path,
     force: bool,
     configure_mcp: bool,
+    user_skill: bool,
 ) -> Vec<ClientInstallReport> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     clients
         .iter()
         .copied()
-        .map(|client| install_client(&root, client, foremerge_exe, force, configure_mcp))
+        .map(|client| {
+            install_client(
+                &root,
+                client,
+                foremerge_exe,
+                force,
+                configure_mcp,
+                user_skill,
+            )
+        })
         .collect()
 }
 
@@ -1068,8 +1097,15 @@ fn install_client(
     foremerge_exe: &Path,
     force: bool,
     configure_mcp: bool,
+    user_skill: bool,
 ) -> ClientInstallReport {
-    let skill_path = client.skill_path(root);
+    // A user-level skill covers every repository and every linked worktree.
+    // Clients without such a directory fall back to the repository copy rather
+    // than inventing a path the client will never read.
+    let skill_path = match user_skill.then(|| client.user_skill_path()).flatten() {
+        Some(path) => path,
+        None => client.skill_path(root),
+    };
     let mut report = ClientInstallReport {
         client: client.name().to_string(),
         skill: FileInstall {
@@ -1371,7 +1407,7 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
     let existing = codex_mcp_entry()?;
     if let Some(entry) = &existing {
         match entry.registration() {
-            CodexRegistration::Current => {
+            CodexRegistration::Current if !force => {
                 return Ok(McpOutcome {
                     install: Some(FileInstall {
                         path: CODEX_MCP_SCOPE.to_string(),
@@ -1383,6 +1419,8 @@ fn configure_codex_mcp(_root: &Path, foremerge_exe: &Path, force: bool) -> Resul
                     warning: None,
                 });
             }
+            // An explicit force also repoints a valid older installation.
+            CodexRegistration::Current => {}
             // Foremerge's own pinned form. Replacing it frees Codex to serve
             // every repository, and destroys nothing an operator wrote.
             CodexRegistration::Upgradable => {}
@@ -1769,13 +1807,6 @@ fn mcp_entry_current(entry: &Value, root: &Path) -> bool {
     }
 }
 
-/// Only an absolute path to an existing file named for one of this crate's
-/// binaries (`foremerge` or `fmg`, with `.exe` on Windows) is verifiably
-/// current. A bare or relative command would be resolved in the MCP client's
-/// own PATH and working directory, which need not match this process's, so
-/// such entries are treated as not current; setup writes absolute paths, so
-/// legitimate installs still pass, and `--force` normalizes an unverifiable
-/// entry to the absolute installed path.
 fn command_resolves_to_foremerge(command: &str) -> bool {
     let path = Path::new(command);
     path.is_absolute()
@@ -2099,6 +2130,7 @@ mod tests {
             Path::new("/usr/local/bin/foremerge"),
             false,
             true,
+            false,
         );
         assert_eq!(reports.len(), 2);
         assert!(reports.iter().all(|report| report.error.is_none()));
@@ -2119,6 +2151,7 @@ mod tests {
             Path::new("/usr/local/bin/foremerge"),
             false,
             true,
+            false,
         );
         assert!(
             second
@@ -2433,6 +2466,7 @@ mod tests {
             Path::new("/usr/local/bin/foremerge"),
             false,
             false,
+            false,
         );
         assert!(
             reports[0].error.is_none(),
@@ -2465,6 +2499,7 @@ mod tests {
             Path::new("/usr/local/bin/foremerge"),
             false,
             false,
+            false,
         );
         assert!(
             reports[0]
@@ -2495,6 +2530,7 @@ mod tests {
             temp.path(),
             &[Client::Claude],
             Path::new("/usr/local/bin/foremerge"),
+            false,
             false,
             false,
         );
@@ -2542,6 +2578,7 @@ mod tests {
             Path::new("foremerge"),
             false,
             false,
+            false,
         );
         assert!(
             reports[0]
@@ -2563,6 +2600,7 @@ mod tests {
             &[Client::Claude],
             Path::new("foremerge"),
             true,
+            false,
             false,
         );
         assert!(forced[0].error.is_none());

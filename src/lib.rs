@@ -10,6 +10,9 @@ pub mod checks;
 /// counting as a breaking change to the library.
 #[doc(hidden)]
 pub mod cli;
+pub mod cloud;
+mod cloud_auth;
+pub mod cloud_watch;
 pub mod conflict;
 pub mod db;
 mod demo;

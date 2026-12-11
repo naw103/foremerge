@@ -474,6 +474,8 @@ adapters over the same database.
 | `coordinate_with_agent` | Send a durable message linked to a conflict or ChangeSet |
 | `start_work` | Advance claimed work into implementation |
 | `resolve_conflict` | Record an audited resolution for a durable conflict |
+| `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
+| `list_conflict_approvals` | Read the approvals recorded for one conflict |
 | `run_verification` | Run a trusted repository check by name, never raw MCP argv |
 | `accept_changeset` | Apply final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual Git integration commit |
@@ -563,6 +565,14 @@ reference is [JSON API](docs/json-api.md).
 Read the complete [limitations and trust model](docs/limitations.md) before
 using Foremerge as an integration gate.
 
+Coordination across machines, people and CI is Foremerge Cloud, a paid
+service. The same binary connects to it: `foremerge cloud login` links a
+repository to a Cloud project, after which new agents, intents and conflict
+coordination go to Cloud and other machines' work comes back as a verified
+local view. Every `cloud` command needs a Foremerge Cloud account. Until a
+repository is linked nothing is sent anywhere. See the
+[Cloud connector](docs/cloud-connector.md).
+
 ## Documentation
 
 | Document | What it answers |
@@ -573,7 +583,8 @@ using Foremerge as an integration gate.
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
 | [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, and Cursor discover the skill and MCP server? |
-| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 19 lifecycle/read tools? |
+| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 21 lifecycle/read tools? |
+| [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |

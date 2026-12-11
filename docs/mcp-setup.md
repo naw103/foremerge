@@ -123,6 +123,8 @@ The complete MVP MCP tool surface is:
 | `coordinate_with_agent` | Store a durable message for another agent |
 | `start_work` | Advance a claimed intent to `IN_PROGRESS` |
 | `resolve_conflict` | Record an audited decision for a durable `cfl_*` finding |
+| `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
+| `list_conflict_approvals` | Read the approvals recorded for one conflict |
 | `run_verification` | Execute a trusted repository check by name |
 | `accept_changeset` | Apply the final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual post-integration Git commit |
@@ -378,6 +380,29 @@ hash in provenance (`provenance.git.base_resolution` says which one happened).
 `agent_id` must be a party to the conflict (the agent behind its source or
 target intent); other agents are rejected. Resolve only after real agreement,
 and name the agreeing coordination message in the rationale.
+
+Two optional fields carry evidence: `coordination_message_ids` (up to 32
+`msg_*` ids linked to this conflict) and `approval_ids` (one `apr_*` approval
+of these exact terms by the other party). On a local conflict they are
+recorded as provenance and never required. On a conflict shared through
+Foremerge Cloud whose intents have different owners, the other owner's
+approval is required.
+
+### `approve_conflict_resolution`
+
+```json
+{
+  "conflict_id": "cfl_...",
+  "agent_id": "agt_...",
+  "resolution": "Introduce PaymentProvider first",
+  "rationale": "Both provider changes can depend on the stable contract"
+}
+```
+
+The approver must own one of the conflict's intents. The approval is
+immutable and bound to the resolution and rationale after normalization, so the
+resolving party must send the same terms. `list_conflict_approvals` takes a
+`conflict_id` and returns the approvals recorded for it.
 
 ### `run_verification`
 

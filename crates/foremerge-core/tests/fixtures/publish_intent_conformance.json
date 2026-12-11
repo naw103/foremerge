@@ -1,0 +1,82 @@
+{
+  "source": {
+    "id": "int_z_new",
+    "summary": "Replace the payment authorization adapter",
+    "scopes": [
+      {
+        "kind": "symbol",
+        "key": "App\\Services\\PaymentService::authorize",
+        "operation": "replace"
+      }
+    ]
+  },
+  "sqlite_candidates": [
+    {
+      "status": "COMMITTED",
+      "candidate": {
+        "id": "int_terminal",
+        "summary": "Retired payment authorization work",
+        "scopes": [
+          {
+            "kind": "symbol",
+            "key": "PaymentService::authorize",
+            "operation": "extend"
+          }
+        ]
+      }
+    },
+    {
+      "status": "IN_PROGRESS",
+      "candidate": {
+        "id": "int_a_existing",
+        "summary": "Extend the customer ledger exporter",
+        "scopes": [
+          {
+            "kind": "symbol",
+            "key": "app/services/PaymentService::authorize",
+            "operation": "extend"
+          }
+        ]
+      }
+    }
+  ],
+  "postgres_candidates": [
+    {
+      "status": "IN_PROGRESS",
+      "candidate": {
+        "id": "int_a_existing",
+        "summary": "Extend the customer ledger exporter",
+        "scopes": [
+          {
+            "kind": "symbol",
+            "key": "app/services/PaymentService::authorize",
+            "operation": "extend"
+          }
+        ]
+      }
+    },
+    {
+      "status": "COMMITTED",
+      "candidate": {
+        "id": "int_terminal",
+        "summary": "Retired payment authorization work",
+        "scopes": [
+          {
+            "kind": "symbol",
+            "key": "PaymentService::authorize",
+            "operation": "extend"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "active_candidate_ids": ["int_a_existing"],
+    "conflict_kind": "destructive_vs_additive",
+    "source_intent_id": "int_a_existing",
+    "target_intent_id": "int_z_new",
+    "scope_identity": "symbol:app.services.paymentservice::authorize",
+    "source_operation": "extend",
+    "target_operation": "replace"
+  }
+}

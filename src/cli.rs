@@ -2,7 +2,7 @@ use crate::api::{self, ApiState};
 use crate::db::DATABASE_SCHEMA_VERSION;
 use crate::git;
 use crate::model::*;
-use crate::{Foremerge, Store, checks, exclusions, integrations, ledger, mcp};
+use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, mcp};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -56,6 +56,10 @@ enum Commands {
         /// Install skills only; do not register or write MCP configuration.
         #[arg(long)]
         skip_mcp: bool,
+        /// Install the skill once for your user account instead of into this
+        /// repository, so every repository and linked worktree inherits it.
+        #[arg(long)]
+        user_skill: bool,
     },
     /// Verify Git, SQLite, shared storage, MCP, and optional client integration.
     Doctor {
@@ -72,6 +76,9 @@ enum Commands {
     },
     /// Run the newline-delimited MCP stdio server.
     Mcp,
+    /// Link, inspect, deliver queued commands, and pull verified cloud state.
+    #[command(subcommand)]
+    Cloud(CloudCommand),
     /// Register coding agents.
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -182,6 +189,101 @@ enum ClientArg {
     Claude,
     Cursor,
     All,
+}
+
+#[derive(Debug, Subcommand)]
+enum CloudCommand {
+    /// Keep verified Cloud state and queued commands current until Ctrl-C.
+    Watch {
+        /// Poll interval in seconds; network failures use bounded backoff.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
+        interval_seconds: u64,
+        /// Run one verified delivery cycle and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Authenticate this repository through Foremerge Cloud's device flow and link it.
+    Login {
+        /// Cloud service origin, for example `https://cloud.foremerge.com`.
+        #[arg(long)]
+        base_url: String,
+        /// Human-readable connector name shown during approval.
+        #[arg(long, default_value = "Foremerge CLI")]
+        client_name: String,
+        /// Requested connector scope; repeat for a restricted grant.
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Replace an environment-managed link; keyring links require logout then unlink.
+        #[arg(long)]
+        force: bool,
+        /// Per-request connect/read deadline.
+        #[arg(long, default_value_t = 15)]
+        timeout_seconds: u64,
+    },
+    /// Link this Git repository to one cloud project without uploading local history.
+    Link {
+        /// Foremerge Cloud project identifier.
+        #[arg(long, alias = "project-id")]
+        project: String,
+        /// Cloud service origin, for example `https://cloud.foremerge.com`.
+        #[arg(long)]
+        base_url: String,
+        /// Stable connector origin id; generated on first link when omitted.
+        #[arg(long, alias = "origin-id")]
+        origin: Option<String>,
+        /// Credential lookup reference. Raw credentials are never persisted.
+        #[arg(long, default_value = cloud::DEFAULT_CREDENTIAL_REF)]
+        credential_ref: String,
+        /// Replace a different existing link while preserving cached evidence.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Report link, credential, cursor, lag, freshness, and coverage state.
+    Status,
+    /// Deliver only commands already committed to the durable cloud outbox.
+    Flush {
+        /// Maximum acknowledged commands in one invocation.
+        #[arg(long, default_value_t = 100)]
+        max_commands: usize,
+        /// Per-request connect/read deadline.
+        #[arg(long, default_value_t = 15)]
+        timeout_seconds: u64,
+    },
+    /// Pull and verify retained canonical events, bootstrapping from a signed snapshot if needed.
+    Sync {
+        /// Maximum events requested per page.
+        #[arg(long, default_value_t = 250)]
+        page_size: usize,
+        /// Bound work performed by one invocation.
+        #[arg(long, default_value_t = 100)]
+        max_pages: usize,
+        /// Per-request connect/read deadline.
+        #[arg(long, default_value_t = 15)]
+        timeout_seconds: u64,
+    },
+    /// Revoke the connector refresh grant and remove its OS-keyring secret.
+    Logout {
+        /// Remove only the local keyring secret when the control service is unreachable.
+        #[arg(long)]
+        local_only: bool,
+        /// Per-request connect/read deadline.
+        #[arg(long, default_value_t = 15)]
+        timeout_seconds: u64,
+    },
+    /// Retire a blocked cloud origin without skipping or rewriting any command.
+    AbandonOrigin {
+        /// Exact FIFO-blocking failed command reported by `cloud status`.
+        #[arg(long)]
+        failed_command: String,
+        /// Operator audit reason retained with the immutable abandonment record.
+        #[arg(long)]
+        reason: String,
+        /// Confirm that local and cloud state may permanently differ.
+        #[arg(long)]
+        acknowledge_local_cloud_divergence: bool,
+    },
+    /// Remove only the repository link; preserve all local and cached cloud evidence.
+    Unlink,
 }
 
 impl ClientArg {
@@ -483,13 +585,24 @@ enum ConflictCommand {
     },
     /// List immutable detection occurrences for one durable conflict identity.
     Detections { conflict_id: String },
+    /// Approve one exact resolution proposal as a conflict party.
+    Approve {
+        conflict_id: String,
+        #[arg(long = "agent")]
+        agent_id: String,
+        #[arg(long)]
+        resolution: String,
+        #[arg(long)]
+        rationale: String,
+    },
+    /// List immutable proposal approvals for one conflict.
+    Approvals { conflict_id: String },
     /// Record a decision and resolve a persisted conflict.
     #[command(long_about = "Record a decision and resolve a persisted conflict.\n\n\
-            On this trusted CLI surface any registered agent (or a human operator acting as one) \
-            may resolve a conflict; over MCP resolution is accepted only from an agent whose \
-            intent is a party to the conflict, after real agreement with the other party.\n\n\
-            Resolve only after the parties actually agreed (for example via `coordinate send`), \
-            and reference that coordination in --rationale.")]
+            The resolver must own one of the conflict's endpoint intents. When those intents \
+            have different owners, cite exactly one --approval-id created by the other current \
+            owner for these exact normalized terms. Coordination message ids are optional, \
+            non-authoritative provenance.")]
     Resolve {
         conflict_id: String,
         /// The resolving agent; the decision is recorded under this id.
@@ -499,10 +612,18 @@ enum ConflictCommand {
         /// 'sequenced: provider abstraction lands first' or 'split scopes'.
         #[arg(long)]
         resolution: String,
-        /// Why this resolution is correct; reference the coordination message
-        /// ids (msg_*) that produced the agreement.
+        /// Why this resolution is correct. This text must byte-match the
+        /// normalized proposal approved by the other party.
         #[arg(long)]
         rationale: String,
+        /// Optional conflict-linked conversation provenance. Repeat the flag
+        /// to cite more than one message; messages never authorize resolution.
+        #[arg(long = "coordination-message-id")]
+        coordination_message_ids: Vec<String>,
+        /// Proposal-bound approval by the other current owner. A two-owner
+        /// conflict requires exactly one; a single-owner conflict requires none.
+        #[arg(long = "approval-id")]
+        approval_ids: Vec<String>,
     },
 }
 
@@ -802,6 +923,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
             client,
             force,
             skip_mcp,
+            user_skill,
         } => {
             let repo = git::discover(&cwd).context(
                 "INVALID_INPUT: client setup must run inside the Git repository to coordinate",
@@ -825,8 +947,14 @@ async fn execute(cli: Cli) -> Result<Completion> {
             let executable = std::env::current_exe().context("resolve Foremerge executable")?;
             let doctor_client = client.name();
             let clients = client.clients();
-            let reports =
-                integrations::install(&repo.root, &clients, &executable, force, !skip_mcp);
+            let reports = integrations::install(
+                &repo.root,
+                &clients,
+                &executable,
+                force,
+                !skip_mcp,
+                user_skill,
+            );
             let failures: Vec<String> = reports
                 .iter()
                 .filter_map(|report| {
@@ -914,6 +1042,9 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 None => (false, None, 0),
             };
             let repo = git::discover(&cwd).ok();
+            let cloud_diagnostics = repo
+                .as_ref()
+                .map(|_| cloud::diagnose(diagnostic_store.as_ref(), &cwd));
             let token_path = git::runtime_dir(&cwd).join("token");
             let executable = std::env::current_exe().context("resolve Foremerge executable")?;
             let executable = executable.canonicalize().unwrap_or(executable);
@@ -1007,7 +1138,13 @@ async fn execute(cli: Cli) -> Result<Completion> {
                     .to_string(),
                 ready: infrastructure_ready,
                 acceptance_ready,
-                next_step: if let Some(next_step) = database_next_step {
+                // The missing repository is checked first: without one, every
+                // repository-scoped command refuses, so telling the operator to
+                // run `init` here would name a command that cannot succeed.
+                next_step: if repo.is_none() {
+                    "cd into the Git repository you want to coordinate, then run foremerge init"
+                        .to_string()
+                } else if let Some(next_step) = database_next_step {
                     next_step
                 } else if !database_ok {
                     "foremerge init".to_string()
@@ -1023,6 +1160,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 checks: checks_diagnosis.clone(),
                 installations,
                 warnings: warnings.clone(),
+                cloud: cloud_diagnostics,
             };
             emit(cli.json, serde_json::to_value(report)?)?;
             for warning in &warnings {
@@ -1056,7 +1194,13 @@ async fn execute(cli: Cli) -> Result<Completion> {
         }
         Commands::Mcp => {
             match open_mcp_service(&cwd, cli.database.as_deref()) {
-                Ok(service) => mcp::run_stdio(service).await?,
+                Ok(service) => {
+                    // A Cloud-linked repository keeps syncing while the MCP
+                    // server runs; an unlinked one returns at once.
+                    let _background_sync =
+                        crate::cloud_watch::spawn_background(service.clone(), cwd.clone());
+                    mcp::run_stdio(service).await?;
+                }
                 // Exiting here is reported by clients only as a closed
                 // connection, and their agents carry on uncoordinated without
                 // saying so. Stay up and serve the reason instead. The error
@@ -1071,10 +1215,26 @@ async fn execute(cli: Cli) -> Result<Completion> {
                     );
                     let database_override = cli.database.clone();
                     let reopen_cwd = cwd.clone();
+                    // Held for the life of the server: a store that opens
+                    // later starts the Cloud sync it would have started at
+                    // launch, and dropping the guard stops it.
+                    let background_sync = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let sync_guard = std::sync::Arc::clone(&background_sync);
                     mcp::run_stdio_recovering(unavailable, move || {
-                        open_mcp_service(&reopen_cwd, database_override.as_deref())
+                        let service = open_mcp_service(&reopen_cwd, database_override.as_deref())?;
+                        let mut guard = sync_guard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.is_none() {
+                            *guard = crate::cloud_watch::spawn_background(
+                                service.clone(),
+                                reopen_cwd.clone(),
+                            );
+                        }
+                        Ok(service)
                     })
                     .await?;
+                    drop(background_sync);
                 }
             }
         }
@@ -1249,6 +1409,16 @@ fn program_name() -> String {
     }
 }
 
+/// Open the coordination store for a repository-scoped command.
+///
+/// Outside a repository `resolve_database_path` falls back to a `.foremerge`
+/// directory beside the working directory. That fallback creates an empty store
+/// and then answers from it, so `status` run from a home directory reported
+/// zero agents and zero intents for a database nobody meant to exist, while the
+/// real state sat in the repository the operator had in mind. Refuse instead.
+///
+/// An explicit `--database` is a different case: the operator has said which
+/// store they mean, so nothing is being guessed on their behalf.
 fn open_service(database: &Path, cwd: &Path) -> Result<Foremerge> {
     let service = Foremerge::new(Store::open(database)?);
     service.bind_repository_cwd(cwd)?;
@@ -1367,6 +1537,146 @@ async fn execute_service(
     json_mode: bool,
 ) -> Result<()> {
     let value = match command {
+        Commands::Cloud(CloudCommand::Watch {
+            interval_seconds,
+            once,
+        }) => {
+            let mut previous = None;
+            let mut failures = 0_u32;
+            loop {
+                let result = tokio::select! {
+                    result = crate::cloud_watch::cycle(&service, cwd) => result,
+                    result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
+                };
+                match result {
+                    Ok(update) => {
+                        failures = 0;
+                        if previous.as_ref() != Some(&update) {
+                            emit(json_mode, serde_json::to_value(&update)?)?;
+                        }
+                        previous = Some(update);
+                    }
+                    Err(error) => {
+                        let code = cloud::error_code(&error);
+                        if once || code == "NOT_LINKED" {
+                            return Err(error);
+                        }
+                        if failures == 0 {
+                            emit(json_mode, json!({"sync": "degraded", "error_code": code}))?;
+                        }
+                        failures = failures.saturating_add(1);
+                    }
+                }
+                if once {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(crate::cloud_watch::retry_delay(interval_seconds, failures)) => {},
+                    result = tokio::signal::ctrl_c() => { result?; return Ok(()); }
+                }
+            }
+        }
+        Commands::Cloud(CloudCommand::Login {
+            base_url,
+            client_name,
+            scopes,
+            force,
+            timeout_seconds,
+        }) => serde_json::to_value(
+            cloud::login(
+                service.store(),
+                cwd,
+                cloud::CloudLoginRequest {
+                    base_url,
+                    client_name,
+                    scopes,
+                    force,
+                    timeout_seconds,
+                },
+                |prompt| emit_cloud_device_prompt(json_mode, prompt),
+            )
+            .await?,
+        )?,
+        Commands::Cloud(CloudCommand::Link {
+            project,
+            base_url,
+            origin,
+            credential_ref,
+            force,
+        }) => serde_json::to_value(cloud::link(
+            service.store(),
+            cwd,
+            cloud::CloudLinkRequest {
+                project_id: project,
+                base_url,
+                origin_id: origin,
+                credential_ref,
+                force,
+            },
+        )?)?,
+        Commands::Cloud(CloudCommand::Status) => {
+            serde_json::to_value(cloud::status(service.store(), cwd)?)?
+        }
+        Commands::Cloud(CloudCommand::Flush {
+            max_commands,
+            timeout_seconds,
+        }) => serde_json::to_value(
+            cloud::flush_outbox(
+                service.store(),
+                cwd,
+                cloud::DeliveryOptions {
+                    max_commands,
+                    timeout_seconds,
+                },
+            )
+            .await?,
+        )?,
+        Commands::Cloud(CloudCommand::Sync {
+            page_size,
+            max_pages,
+            timeout_seconds,
+        }) => serde_json::to_value(
+            cloud::sync(
+                service.store(),
+                cwd,
+                cloud::SyncOptions {
+                    page_size,
+                    max_pages,
+                    timeout_seconds,
+                },
+            )
+            .await?,
+        )?,
+        Commands::Cloud(CloudCommand::Logout {
+            local_only,
+            timeout_seconds,
+        }) => serde_json::to_value(
+            cloud::logout(
+                service.store(),
+                cwd,
+                cloud::CloudLogoutOptions {
+                    local_only,
+                    timeout_seconds,
+                },
+            )
+            .await?,
+        )?,
+        Commands::Cloud(CloudCommand::AbandonOrigin {
+            failed_command,
+            reason,
+            acknowledge_local_cloud_divergence,
+        }) => serde_json::to_value(cloud::abandon_origin(
+            service.store(),
+            cwd,
+            cloud::CloudAbandonOriginRequest {
+                failed_command_id: failed_command,
+                reason,
+                acknowledge_local_cloud_divergence,
+            },
+        )?)?,
+        Commands::Cloud(CloudCommand::Unlink) => {
+            serde_json::to_value(cloud::unlink(service.store(), cwd)?)?
+        }
         Commands::Agent(AgentCommand::Register {
             name,
             model,
@@ -1384,12 +1694,15 @@ async fn execute_service(
                         .into_owned(),
                 )
             };
-            serde_json::to_value(service.register_agent(RegisterAgentRequest {
+            let attempt = service.register_agent_publish_through(RegisterAgentRequest {
+                agent_id: None,
                 name,
                 model,
                 capabilities,
                 worktree,
-            })?)?
+            })?;
+            let local_reference = format!("agent {}", attempt.local.agent.id);
+            cloud::complete_mutation_attempt(service.store(), attempt, &local_reference).await?
         }
         Commands::Agent(AgentCommand::List) => serde_json::to_value(service.list_agents()?)?,
         Commands::Intent(IntentCommand::Show { intent_id }) => {
@@ -1403,15 +1716,21 @@ async fn execute_service(
             scopes,
             depends_on,
             metadata,
-        }) => serde_json::to_value(service.publish_intent(PublishIntentRequest {
-            agent_id,
-            task,
-            scopes: parse_scope_claims(&scopes, &summary)?,
-            summary,
-            rationale,
-            depends_on,
-            metadata: serde_json::from_str(&metadata).context("parse --metadata-json")?,
-        })?)?,
+        }) => {
+            let attempt = service.publish_intent_publish_through(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
+                agent_id,
+                task,
+                scopes: parse_scope_claims(&scopes, &summary)?,
+                summary,
+                rationale,
+                depends_on,
+                metadata: serde_json::from_str(&metadata).context("parse --metadata-json")?,
+            })?;
+            let local_reference = format!("intent {}", attempt.local.intent.id);
+            cloud::complete_mutation_attempt(service.store(), attempt, &local_reference).await?
+        }
         Commands::Work(WorkCommand::Claim {
             agent_id,
             intent_id,
@@ -1534,19 +1853,46 @@ async fn execute_service(
         Commands::Conflicts(ConflictCommand::Detections { conflict_id }) => {
             serde_json::to_value(service.conflict_detections(&conflict_id)?)?
         }
+        Commands::Conflicts(ConflictCommand::Approve {
+            conflict_id,
+            agent_id,
+            resolution,
+            rationale,
+        }) => {
+            let attempt = service.approve_conflict_resolution_publish_through(
+                &conflict_id,
+                ResolveConflictRequest {
+                    agent_id,
+                    resolution,
+                    rationale,
+                },
+            )?;
+            cloud::complete_routed_mutation(service.store(), attempt).await?
+        }
+        Commands::Conflicts(ConflictCommand::Approvals { conflict_id }) => {
+            serde_json::to_value(service.conflict_resolution_approvals(&conflict_id)?)?
+        }
         Commands::Conflicts(ConflictCommand::Resolve {
             conflict_id,
             agent_id,
             resolution,
             rationale,
-        }) => serde_json::to_value(service.resolve_conflict(
-            &conflict_id,
-            ResolveConflictRequest {
-                agent_id,
-                resolution,
-                rationale,
-            },
-        )?)?,
+            coordination_message_ids,
+            approval_ids,
+        }) => {
+            let attempt = service.resolve_conflict_publish_through(
+                &conflict_id,
+                ResolveConflictRequest {
+                    agent_id,
+                    resolution,
+                    rationale,
+                },
+                coordination_message_ids,
+                approval_ids,
+                false,
+            )?;
+            cloud::complete_routed_mutation(service.store(), attempt).await?
+        }
         Commands::Changeset(ChangeSetCommand::Publish {
             agent_id,
             intent_id,
@@ -1649,13 +1995,16 @@ async fn execute_service(
             message,
             conflict_id,
             changeset_id,
-        }) => serde_json::to_value(service.coordinate_with_agent(CoordinateRequest {
-            from_agent_id,
-            to_agent_id,
-            message,
-            conflict_id,
-            changeset_id,
-        })?)?,
+        }) => {
+            let attempt = service.coordinate_with_agent_publish_through(CoordinateRequest {
+                from_agent_id,
+                to_agent_id,
+                message,
+                conflict_id,
+                changeset_id,
+            })?;
+            cloud::complete_routed_mutation(service.store(), attempt).await?
+        }
         Commands::Coordinate(CoordinateCommand::Inbox { agent_id, agent }) => {
             let agent_id = match (agent_id, agent) {
                 (Some(positional), Some(flag)) if positional != flag => bail!(
@@ -1995,6 +2344,27 @@ fn emit(json_mode: bool, value: Value) -> Result<()> {
     Ok(())
 }
 
+fn emit_cloud_device_prompt(
+    json_mode: bool,
+    prompt: &cloud::DeviceAuthorizationPrompt,
+) -> Result<()> {
+    if json_mode {
+        return write_stdout_line(&serde_json::to_string(&cloud_device_prompt_event(prompt))?);
+    }
+    write_stdout_line(&format!(
+        "Authorize Foremerge Cloud\nOpen: {}\nCode: {}\nDirect link: {}",
+        prompt.verification_uri, prompt.user_code, prompt.verification_uri_complete
+    ))
+}
+
+fn cloud_device_prompt_event(prompt: &cloud::DeviceAuthorizationPrompt) -> Value {
+    json!({
+        "ok": true,
+        "event": "cloud_device_authorization",
+        "data": prompt,
+    })
+}
+
 fn write_stdout_line(value: &str) -> Result<()> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
@@ -2238,6 +2608,7 @@ mod tests {
         for name in ["left", "right"] {
             let agent = service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -2247,6 +2618,8 @@ mod tests {
                 .agent;
             let intent = service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: "wait-cycle".into(),
                     summary: format!("{name} extends the ledger"),
@@ -2303,6 +2676,7 @@ mod tests {
         let register = |name: &str| {
             service
                 .register_agent(RegisterAgentRequest {
+                    agent_id: None,
                     name: name.into(),
                     model: None,
                     capabilities: vec![],
@@ -2314,6 +2688,8 @@ mod tests {
         let publish = |agent: &Agent, key: &str, operation: Operation| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
                     agent_id: agent.id.clone(),
                     task: "status-overflow".into(),
                     summary: format!("{operation:?} {key}"),
@@ -2371,5 +2747,25 @@ mod tests {
             .sum();
         assert_eq!(listed, report.conflicts.len() + report.conflicts_omitted);
         assert!(service.list_conflicts(Some("OPEN")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_login_json_prompt_is_progress_without_secret_device_material() {
+        let prompt = cloud::DeviceAuthorizationPrompt {
+            user_code: "ABCD-EFGH".to_string(),
+            verification_uri: "https://cloud.example/device".to_string(),
+            verification_uri_complete: "https://cloud.example/device?user_code=ABCD-EFGH"
+                .to_string(),
+            expires_in: 600,
+            interval: 5,
+        };
+        let value = cloud_device_prompt_event(&prompt);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["event"], "cloud_device_authorization");
+        assert_eq!(value["data"]["user_code"], "ABCD-EFGH");
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert!(!encoded.contains("device_code"));
+        assert!(!encoded.contains("access_token"));
+        assert!(!encoded.contains("refresh_token"));
     }
 }

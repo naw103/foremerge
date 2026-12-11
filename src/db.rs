@@ -1,17 +1,25 @@
 use crate::model::{Event, EventChainAudit, Operation, Scope, ScopeClaim};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use foremerge_core::conflict_resolution_proposal_digest;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params, types::Type,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 use uuid::Uuid;
 
-pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 10;
+pub(crate) const DATABASE_SCHEMA_VERSION: i64 = 20;
+// The pre-1.0 Cloud-enabled builds stamped 10 to 19, so this build's schema
+// must stay above that line for no earlier build of either line to open it.
+const _: () = assert!(
+    DATABASE_SCHEMA_VERSION > 19,
+    "DATABASE_SCHEMA_VERSION must stay above the Cloud line's schemas 10 to 19"
+);
 // Event hashing is versioned independently from the mutable SQLite projection
 // schema. A database migration must not silently change the hash material for
 // otherwise identical events.
@@ -123,6 +131,63 @@ impl FileIdentity {
     }
 }
 
+fn validate_conflict_resolution_terms_v17(
+    kind: &str,
+    id: &str,
+    conflict_id: &str,
+    resolution: &str,
+    rationale: &str,
+    proposal_digest: &str,
+) -> Result<()> {
+    let expected_prefix = match kind {
+        "approval" => "apr_",
+        "decision" => "dec_",
+        _ => "",
+    };
+    if !expected_prefix.is_empty()
+        && (!id.starts_with(expected_prefix)
+            || !(expected_prefix.len() + 1..=128).contains(&id.len())
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')))
+    {
+        bail!("CORRUPT_STORE: conflict resolution {kind} {id} has an invalid identifier");
+    }
+    if resolution.trim() != resolution
+        || rationale.trim() != rationale
+        || resolution.contains('\r')
+        || rationale.contains('\r')
+    {
+        bail!("CORRUPT_STORE: conflict resolution {kind} {id} proposal terms are not normalized");
+    }
+
+    let expected = conflict_resolution_proposal_digest(conflict_id, resolution, rationale)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "CORRUPT_STORE: conflict resolution {kind} {id} contains invalid proposal terms ({})",
+                error.message()
+            )
+        })?;
+    if expected != proposal_digest {
+        bail!(
+            "CORRUPT_STORE: conflict resolution {kind} {id} proposal digest does not match its stored terms"
+        );
+    }
+
+    Ok(())
+}
+
+/// The public schema a ledger has reached, for gating the public one-time
+/// backfills. The Cloud line's stamps 10 to 19 never ran a public migration
+/// after schema 9.
+fn public_lineage_version(stored_version: i64, cloud_lineage: bool) -> i64 {
+    if cloud_lineage && (10..=19).contains(&stored_version) {
+        9
+    } else {
+        stored_version
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) conn: Arc<Mutex<Connection>>,
@@ -135,6 +200,19 @@ pub struct Store {
     recheck: bool,
     /// The file this store opened, where the platform can identify it.
     identity: Option<FileIdentity>,
+    /// Set only while a signed Cloud projection write runs; the schema
+    /// triggers on Cloud projection tables read it through a SQL function.
+    cloud_projection_write: Arc<AtomicBool>,
+}
+
+pub(crate) struct CloudProjectionWriteGuard {
+    enabled: Arc<AtomicBool>,
+}
+
+impl Drop for CloudProjectionWriteGuard {
+    fn drop(&mut self) {
+        self.enabled.store(false, Ordering::Release);
+    }
 }
 
 /// Whether opening a ledger may create it when it does not exist.
@@ -267,7 +345,8 @@ impl Store {
                     .context(format!("open SQLite database {}", path.display())));
             }
         };
-        Self::configure(&conn)?;
+        let cloud_projection_write = Arc::new(AtomicBool::new(false));
+        Self::configure(&conn, &cloud_projection_write)?;
         Self::migrate(&conn, migration)?;
         // Only after the schema check: unlike the settings in `configure`, the
         // journal mode is stored in the file, so switching it before a refusal
@@ -290,6 +369,7 @@ impl Store {
             path: Arc::new(path),
             recheck: true,
             identity,
+            cloud_projection_write,
         })
     }
 
@@ -321,17 +401,21 @@ impl Store {
             );
         }
         let conn = Self::open_read_only_connection(&path)?;
+        let cloud_projection_write = Arc::new(AtomicBool::new(false));
+        Self::install_cloud_projection_guard(&conn, &cloud_projection_write)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Arc::new(path),
             recheck: false,
             identity: None,
+            cloud_projection_write,
         })
     }
 
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::configure(&conn)?;
+        let cloud_projection_write = Arc::new(AtomicBool::new(false));
+        Self::configure(&conn, &cloud_projection_write)?;
         Self::migrate(&conn, Migration::Apply)?;
         Self::use_write_ahead_log(&conn)?;
         Ok(Self {
@@ -339,12 +423,14 @@ impl Store {
             path: Arc::new(PathBuf::from(":memory:")),
             recheck: false,
             identity: None,
+            cloud_projection_write,
         })
     }
 
     /// Settings that last only as long as this connection. Nothing here
     /// writes to the database file.
-    fn configure(conn: &Connection) -> Result<()> {
+    fn configure(conn: &Connection, cloud_projection_write: &Arc<AtomicBool>) -> Result<()> {
+        Self::install_cloud_projection_guard(conn, cloud_projection_write)?;
         conn.busy_timeout(Duration::from_secs(10))?;
         conn.execute_batch(
             // Recursive triggers make the append-only triggers fire for the
@@ -353,6 +439,19 @@ impl Store {
             // conflict_detections, and events.
             "PRAGMA foreign_keys = ON;
              PRAGMA recursive_triggers = ON;",
+        )?;
+        Ok(())
+    }
+
+    fn install_cloud_projection_guard(conn: &Connection, enabled: &Arc<AtomicBool>) -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+
+        let enabled = Arc::clone(enabled);
+        conn.create_scalar_function(
+            "foremerge_cloud_projection_write",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(i64::from(enabled.load(Ordering::Acquire))),
         )?;
         Ok(())
     }
@@ -610,6 +709,11 @@ impl Store {
     }
 
     fn migrate_in(conn: &Connection) -> Result<()> {
+        // Cloud-enabled builds before 1.0, the private connector from 0.4 to
+        // 0.6, stamped schemas 10 to 19 on a line of their own, beside the
+        // public schema 10 (dotted keys). Read whether this ledger came from
+        // that line before the statements below create the Cloud tables.
+        let cloud_lineage = Self::has_cloud_tables(conn)?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -951,6 +1055,351 @@ impl Store {
                    OR event_hash = NEW.event_hash
             )
             BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END;
+
+            -- Verified remote evidence is cached independently from the
+            -- reducer cursor. The bounded reducer below may materialize
+            -- supported entities into the ordinary typed projections, but it
+            -- never appends a second local lifecycle event for remote history.
+            CREATE TABLE IF NOT EXISTS cloud_replication_state (
+                project_id TEXT PRIMARY KEY,
+                tenant_id TEXT,
+                cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor >= 0),
+                head_hash TEXT NOT NULL DEFAULT 'GENESIS',
+                cloud_head INTEGER CHECK(cloud_head IS NULL OR cloud_head >= 0),
+                project_version INTEGER CHECK(project_version IS NULL OR project_version >= 0),
+                status_head_hash TEXT,
+                project_status TEXT,
+                retention_days INTEGER CHECK(retention_days IS NULL OR retention_days >= 0),
+                earliest_available_seq INTEGER CHECK(
+                    earliest_available_seq IS NULL OR earliest_available_seq >= 0
+                ),
+                last_server_time TEXT,
+                last_sync_at TEXT,
+                last_error_code TEXT,
+                last_error_at TEXT,
+                snapshot_id TEXT,
+                snapshot_head_seq INTEGER CHECK(
+                    snapshot_head_seq IS NULL OR snapshot_head_seq >= 0
+                ),
+                snapshot_verified_at TEXT,
+                coverage_kind TEXT NOT NULL DEFAULT 'none',
+                coverage_start_seq INTEGER CHECK(
+                    coverage_start_seq IS NULL OR coverage_start_seq >= 0
+                ),
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cloud_inbound_events (
+                project_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                seq INTEGER NOT NULL CHECK(seq > 0),
+                event_id TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                actor_id TEXT,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY(project_id, seq),
+                UNIQUE(project_id, event_id),
+                UNIQUE(project_id, event_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_inbound_event_id
+              ON cloud_inbound_events(event_id);
+
+            CREATE TRIGGER IF NOT EXISTS cloud_inbound_events_no_update
+            BEFORE UPDATE ON cloud_inbound_events
+            BEGIN SELECT RAISE(ABORT, 'cloud inbound events are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_inbound_events_no_delete
+            BEFORE DELETE ON cloud_inbound_events
+            BEGIN SELECT RAISE(ABORT, 'cloud inbound events are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_inbound_events_no_replace
+            BEFORE INSERT ON cloud_inbound_events
+            WHEN EXISTS(
+                SELECT 1 FROM cloud_inbound_events
+                WHERE (project_id = NEW.project_id AND seq = NEW.seq)
+                   OR (project_id = NEW.project_id AND event_id = NEW.event_id)
+                   OR (project_id = NEW.project_id AND event_hash = NEW.event_hash)
+            )
+            BEGIN SELECT RAISE(ABORT, 'cloud inbound events are immutable'); END;
+
+            CREATE TABLE IF NOT EXISTS cloud_snapshots (
+                project_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                schema_version INTEGER NOT NULL,
+                project_version INTEGER NOT NULL CHECK(project_version >= 0),
+                head_seq INTEGER NOT NULL CHECK(head_seq >= 0),
+                head_hash TEXT NOT NULL,
+                earliest_available_seq INTEGER NOT NULL CHECK(earliest_available_seq >= 0),
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                verified_at TEXT NOT NULL,
+                PRIMARY KEY(project_id, snapshot_id)
+            );
+
+            CREATE TRIGGER IF NOT EXISTS cloud_snapshots_no_update
+            BEFORE UPDATE ON cloud_snapshots
+            BEGIN SELECT RAISE(ABORT, 'cloud snapshots are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_snapshots_no_delete
+            BEFORE DELETE ON cloud_snapshots
+            BEGIN SELECT RAISE(ABORT, 'cloud snapshots are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_snapshots_no_replace
+            BEFORE INSERT ON cloud_snapshots
+            WHEN EXISTS(
+                SELECT 1 FROM cloud_snapshots
+                WHERE project_id = NEW.project_id AND snapshot_id = NEW.snapshot_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'cloud snapshots are immutable'); END;
+
+            -- Schema 12 separates "cryptographically verified and cached"
+            -- from "understood and applied to typed local projections". A
+            -- reducer crash or unsupported event may leave the latter behind
+            -- without weakening the immutable cache cursor.
+            CREATE TABLE IF NOT EXISTS cloud_projection_state (
+                project_id TEXT PRIMARY KEY REFERENCES cloud_replication_state(project_id),
+                tenant_id TEXT,
+                applied_cursor INTEGER NOT NULL DEFAULT 0 CHECK(applied_cursor >= 0),
+                applied_head_hash TEXT NOT NULL DEFAULT 'GENESIS',
+                snapshot_id TEXT,
+                last_applied_at TEXT,
+                last_error_code TEXT,
+                last_error_seq INTEGER CHECK(last_error_seq IS NULL OR last_error_seq > 0),
+                last_error_event_type TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS cloud_projection_state_no_delete
+            BEFORE DELETE ON cloud_projection_state
+            BEGIN SELECT RAISE(ABORT, 'cloud projection state is durable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_projection_state_tenant_immutable
+            BEFORE UPDATE ON cloud_projection_state
+            WHEN OLD.tenant_id IS NOT NULL AND OLD.tenant_id IS NOT NEW.tenant_id
+            BEGIN SELECT RAISE(ABORT, 'cloud projection tenant is immutable once bound'); END;
+
+            -- Provenance is a sidecar so public Agent and Intent wire types do
+            -- not change. LOCAL_RECONCILED means a stable client-chosen id was
+            -- already present locally; CLOUD_ONLY means replay created the
+            -- typed row. canonical_json retains the authoritative remote view
+            -- even when local-only private fields are intentionally preserved.
+            CREATE TABLE IF NOT EXISTS cloud_projection_entities (
+                project_id TEXT NOT NULL REFERENCES cloud_projection_state(project_id),
+                tenant_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL CHECK(entity_type IN ('Agent', 'Task', 'Intent')),
+                entity_id TEXT NOT NULL,
+                provenance TEXT NOT NULL CHECK(provenance IN ('CLOUD_ONLY', 'LOCAL_RECONCILED')),
+                first_applied_seq INTEGER NOT NULL CHECK(first_applied_seq >= 0),
+                last_applied_seq INTEGER NOT NULL CHECK(last_applied_seq >= first_applied_seq),
+                source_kind TEXT NOT NULL CHECK(source_kind IN ('EVENT', 'SNAPSHOT')),
+                canonical_json TEXT NOT NULL,
+                first_applied_at TEXT NOT NULL,
+                last_applied_at TEXT NOT NULL,
+                PRIMARY KEY(project_id, entity_type, entity_id)
+            );
+            -- Signed provider facts never become agent-authored graph entities.
+            CREATE TABLE IF NOT EXISTS cloud_provider_observations (
+                project_id TEXT NOT NULL REFERENCES cloud_projection_state(project_id),
+                tenant_id TEXT NOT NULL,
+                observation_id TEXT NOT NULL,
+                event_seq INTEGER NOT NULL CHECK(event_seq > 0),
+                last_applied_seq INTEGER NOT NULL CHECK(last_applied_seq >= event_seq),
+                source_kind TEXT NOT NULL CHECK(source_kind IN ('EVENT', 'SNAPSHOT')),
+                canonical_json TEXT NOT NULL,
+                last_applied_at TEXT NOT NULL,
+                PRIMARY KEY(project_id, observation_id),
+                UNIQUE(project_id, event_seq)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_projection_entity_identity
+              ON cloud_projection_entities(entity_type, entity_id, project_id);
+
+            -- A config file points at exactly one durable link generation.
+            -- Tenant binding is learned from a verified cloud status response;
+            -- origin sequence allocation is serialized through this row.
+            CREATE TABLE IF NOT EXISTS cloud_link_generations (
+                link_id TEXT PRIMARY KEY,
+                config_version INTEGER NOT NULL,
+                base_url TEXT NOT NULL,
+                tenant_id TEXT,
+                connector_id TEXT,
+                project_id TEXT NOT NULL,
+                origin_id TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('ACTIVE', 'UNLINKED', 'SUPERSEDED')),
+                sequence_status TEXT NOT NULL CHECK(sequence_status IN ('READY', 'QUARANTINED')),
+                last_origin_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_origin_seq >= 0),
+                observed_project_version INTEGER CHECK(
+                    observed_project_version IS NULL OR observed_project_version >= 0
+                ),
+                linked_at TEXT NOT NULL,
+                tenant_bound_at TEXT,
+                credential_refresh_lease_id TEXT,
+                credential_refresh_lease_expires_at TEXT,
+                superseded_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_one_active_link
+              ON cloud_link_generations(state) WHERE state = 'ACTIVE';
+            CREATE INDEX IF NOT EXISTS idx_cloud_link_identity
+              ON cloud_link_generations(project_id, origin_id, state);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_link_origin_identity
+              ON cloud_link_generations(base_url, project_id, origin_id);
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generations_no_delete
+            BEFORE DELETE ON cloud_link_generations
+            BEGIN SELECT RAISE(ABORT, 'cloud link generations are durable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generations_no_replace
+            BEFORE INSERT ON cloud_link_generations
+            WHEN EXISTS(
+                SELECT 1 FROM cloud_link_generations WHERE link_id = NEW.link_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'cloud link generations are durable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generation_identity_immutable
+            BEFORE UPDATE ON cloud_link_generations
+            WHEN OLD.link_id IS NOT NEW.link_id
+              OR OLD.config_version IS NOT NEW.config_version
+              OR OLD.base_url IS NOT NEW.base_url
+              OR OLD.project_id IS NOT NEW.project_id
+              OR OLD.origin_id IS NOT NEW.origin_id
+              OR OLD.linked_at IS NOT NEW.linked_at
+              OR OLD.created_at IS NOT NEW.created_at
+            BEGIN SELECT RAISE(ABORT, 'cloud link generation identity is immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generation_tenant_immutable
+            BEFORE UPDATE ON cloud_link_generations
+            WHEN OLD.tenant_id IS NOT NULL AND OLD.tenant_id IS NOT NEW.tenant_id
+            BEGIN SELECT RAISE(ABORT, 'cloud link generation tenant is immutable once bound'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generation_connector_immutable
+            BEFORE UPDATE ON cloud_link_generations
+            WHEN OLD.connector_id IS NOT NULL AND OLD.connector_id IS NOT NEW.connector_id
+            BEGIN SELECT RAISE(ABORT, 'cloud link generation connector is immutable once bound'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generation_refresh_lease_coherent_insert
+            BEFORE INSERT ON cloud_link_generations
+            WHEN (NEW.credential_refresh_lease_id IS NULL)
+                   <> (NEW.credential_refresh_lease_expires_at IS NULL)
+              OR NEW.credential_refresh_lease_id IS NOT NULL
+                 AND (NEW.state <> 'ACTIVE' OR NEW.connector_id IS NULL)
+            BEGIN SELECT RAISE(ABORT, 'cloud credential refresh lease is invalid'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_link_generation_refresh_lease_coherent_update
+            BEFORE UPDATE ON cloud_link_generations
+            WHEN (NEW.credential_refresh_lease_id IS NULL)
+                   <> (NEW.credential_refresh_lease_expires_at IS NULL)
+              OR NEW.credential_refresh_lease_id IS NOT NULL
+                 AND (NEW.state <> 'ACTIVE' OR NEW.connector_id IS NULL)
+              OR OLD.credential_refresh_lease_id IS NOT NULL AND OLD.state IS NOT NEW.state
+            BEGIN SELECT RAISE(ABORT, 'cloud credential refresh lease is invalid'); END;
+
+            -- Rows written before link generation and tenant identity existed
+            -- cannot be assigned safely. Migration preserves them here as
+            -- immutable evidence instead of guessing a destination.
+            CREATE TABLE IF NOT EXISTS cloud_outbox_legacy_quarantine (
+                command_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                origin_id TEXT NOT NULL,
+                origin_seq INTEGER NOT NULL,
+                schema_version INTEGER NOT NULL,
+                body_hash TEXT NOT NULL,
+                envelope_json TEXT NOT NULL,
+                legacy_state TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL,
+                last_attempt_at TEXT,
+                in_flight_at TEXT,
+                lease_expires_at TEXT,
+                next_attempt_at TEXT,
+                last_error_code TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                quarantine_reason TEXT NOT NULL,
+                quarantined_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS cloud_outbox_legacy_quarantine_no_update
+            BEFORE UPDATE ON cloud_outbox_legacy_quarantine
+            BEGIN SELECT RAISE(ABORT, 'legacy cloud outbox quarantine is immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_outbox_legacy_quarantine_no_delete
+            BEFORE DELETE ON cloud_outbox_legacy_quarantine
+            BEGIN SELECT RAISE(ABORT, 'legacy cloud outbox quarantine is immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_outbox_legacy_quarantine_no_replace
+            BEFORE INSERT ON cloud_outbox_legacy_quarantine
+            WHEN EXISTS(
+                SELECT 1 FROM cloud_outbox_legacy_quarantine WHERE command_id = NEW.command_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'legacy cloud outbox quarantine is immutable'); END;
+
+            -- The first connector still does not enqueue existing local
+            -- history. A later mutation adapter may call the typed enqueue
+            -- primitive, which writes only this link-scoped durable outbox.
+            CREATE TABLE IF NOT EXISTS cloud_outbox (
+                command_id TEXT PRIMARY KEY,
+                link_id TEXT NOT NULL REFERENCES cloud_link_generations(link_id),
+                tenant_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                origin_id TEXT NOT NULL,
+                origin_seq INTEGER NOT NULL CHECK(origin_seq > 0),
+                schema_version INTEGER NOT NULL,
+                body_hash TEXT NOT NULL,
+                expected_project_version INTEGER CHECK(
+                    expected_project_version IS NULL OR expected_project_version >= 0
+                ),
+                envelope_hash TEXT NOT NULL,
+                envelope_json TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(
+                    state IN ('PENDING', 'IN_FLIGHT', 'ACKNOWLEDGED', 'FAILED')
+                ),
+                attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+                last_attempt_at TEXT,
+                in_flight_at TEXT,
+                lease_expires_at TEXT,
+                next_attempt_at TEXT,
+                last_error_code TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(link_id, origin_seq),
+                UNIQUE(link_id, tenant_id, project_id, origin_id, origin_seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS cloud_command_receipts (
+                command_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                project_version INTEGER NOT NULL CHECK(project_version >= 0),
+                first_event_seq INTEGER CHECK(first_event_seq IS NULL OR first_event_seq >= 0),
+                last_event_seq INTEGER CHECK(last_event_seq IS NULL OR last_event_seq >= 0),
+                replayed INTEGER NOT NULL,
+                receipt_json TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS cloud_command_receipts_no_update
+            BEFORE UPDATE ON cloud_command_receipts
+            BEGIN SELECT RAISE(ABORT, 'cloud command receipts are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_command_receipts_no_delete
+            BEFORE DELETE ON cloud_command_receipts
+            BEGIN SELECT RAISE(ABORT, 'cloud command receipts are immutable'); END;
+
+            CREATE TRIGGER IF NOT EXISTS cloud_command_receipts_no_replace
+            BEFORE INSERT ON cloud_command_receipts
+            WHEN EXISTS(SELECT 1 FROM cloud_command_receipts WHERE command_id = NEW.command_id)
+            BEGIN SELECT RAISE(ABORT, 'cloud command receipts are immutable'); END;
+
             "#,
         )?;
         // The schema version the store was last written with. Absent means a
@@ -959,6 +1408,22 @@ impl Store {
         // duplicate legacy detection row be minted for conflicts that already
         // had a native one.
         let stored_version = Self::supported_schema_version(conn)?;
+        // A ledger from the Cloud line has the Cloud tables but none of the
+        // public migrations after schema 9, so the public backfills below run
+        // for it as for schema 9. 1.0 is schema 20, above both lines, so no
+        // earlier build of either opens a ledger it has migrated.
+        if cloud_lineage && (10..=19).contains(&stored_version) {
+            Self::refuse_changing_cloud_conflict_identities(conn)?;
+        }
+        let stored_version = public_lineage_version(stored_version, cloud_lineage);
+        Self::migrate_cloud_outbox_v11(conn)?;
+        Self::migrate_cloud_projection_v12(conn)?;
+        Self::migrate_cloud_outbox_v13(conn)?;
+        Self::migrate_cloud_credentials_v14(conn)?;
+        Self::migrate_cloud_command_recovery_v15(conn)?;
+        Self::migrate_cloud_conflict_projection_v16(conn)?;
+        Self::migrate_conflict_resolution_approvals_v17(conn)?;
+        Self::migrate_cloud_conflict_lifecycle_projection_v18(conn)?;
         let has_supersedes: bool = conn.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM pragma_table_info('changesets') WHERE name = 'supersedes_changeset_id'
@@ -1479,6 +1944,1121 @@ impl Store {
         self.path.as_path()
     }
 
+    fn migrate_cloud_outbox_v11(conn: &Connection) -> Result<()> {
+        let has_link_id: bool = conn.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('cloud_outbox') WHERE name = 'link_id'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_link_id {
+            // The v10 row does not name a link generation or tenant. Even an
+            // apparently matching current config is mutable filesystem state,
+            // so assigning a destination would be guesswork. Preserve every
+            // legacy row as immutable quarantine evidence and start the scoped
+            // outbox empty.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_cloud_outbox_ready;
+                 DROP TRIGGER IF EXISTS cloud_outbox_identity_immutable;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_replace;
+                 ALTER TABLE cloud_outbox RENAME TO cloud_outbox_legacy_v10;
+
+                 CREATE TABLE cloud_outbox (
+                     command_id TEXT PRIMARY KEY,
+                     link_id TEXT NOT NULL REFERENCES cloud_link_generations(link_id),
+                     tenant_id TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     origin_id TEXT NOT NULL,
+                     origin_seq INTEGER NOT NULL CHECK(origin_seq > 0),
+                     schema_version INTEGER NOT NULL,
+                     body_hash TEXT NOT NULL,
+                     expected_project_version INTEGER CHECK(
+                         expected_project_version IS NULL OR expected_project_version >= 0
+                     ),
+                     envelope_hash TEXT NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     state TEXT NOT NULL CHECK(
+                         state IN ('PENDING', 'IN_FLIGHT', 'ACKNOWLEDGED', 'FAILED')
+                     ),
+                     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+                     last_attempt_at TEXT,
+                     in_flight_at TEXT,
+                     lease_expires_at TEXT,
+                     next_attempt_at TEXT,
+                     last_error_code TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(link_id, origin_seq),
+                     UNIQUE(link_id, tenant_id, project_id, origin_id, origin_seq)
+                 );",
+            )?;
+            let quarantined_at = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO cloud_outbox_legacy_quarantine(
+                   command_id, project_id, origin_id, origin_seq, schema_version, body_hash,
+                   envelope_json, legacy_state, attempt_count, last_attempt_at, in_flight_at,
+                   lease_expires_at, next_attempt_at, last_error_code, created_at, updated_at,
+                   quarantine_reason, quarantined_at
+                 )
+                 SELECT command_id, project_id, origin_id, origin_seq, schema_version, body_hash,
+                        envelope_json, state, attempt_count, last_attempt_at, in_flight_at,
+                        lease_expires_at, next_attempt_at, last_error_code, created_at, updated_at,
+                        'LEGACY_LINK_SCOPE_UNKNOWN', ?1
+                 FROM cloud_outbox_legacy_v10",
+                [&quarantined_at],
+            )?;
+            conn.execute_batch("DROP TABLE cloud_outbox_legacy_v10;")?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cloud_outbox_ready
+               ON cloud_outbox(link_id, state, next_attempt_at, origin_seq);
+
+             CREATE TRIGGER IF NOT EXISTS cloud_outbox_identity_immutable
+             BEFORE UPDATE ON cloud_outbox
+             WHEN OLD.command_id IS NOT NEW.command_id
+               OR OLD.link_id IS NOT NEW.link_id
+               OR OLD.tenant_id IS NOT NEW.tenant_id
+               OR OLD.project_id IS NOT NEW.project_id
+               OR OLD.origin_id IS NOT NEW.origin_id
+               OR OLD.origin_seq IS NOT NEW.origin_seq
+               OR OLD.schema_version IS NOT NEW.schema_version
+               OR OLD.body_hash IS NOT NEW.body_hash
+               OR OLD.expected_project_version IS NOT NEW.expected_project_version
+               OR OLD.envelope_hash IS NOT NEW.envelope_hash
+               OR OLD.envelope_json IS NOT NEW.envelope_json
+               OR OLD.created_at IS NOT NEW.created_at
+             BEGIN SELECT RAISE(ABORT, 'cloud outbox command identity is immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_outbox_scope_matches_link
+             BEFORE INSERT ON cloud_outbox
+             WHEN NOT EXISTS(
+                 SELECT 1 FROM cloud_link_generations generation
+                 WHERE generation.link_id = NEW.link_id
+                   AND generation.tenant_id = NEW.tenant_id
+                   AND generation.project_id = NEW.project_id
+                   AND generation.origin_id = NEW.origin_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud outbox scope does not match link generation'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_outbox_no_delete
+             BEFORE DELETE ON cloud_outbox
+             BEGIN SELECT RAISE(ABORT, 'cloud outbox commands are durable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_outbox_no_replace
+             BEFORE INSERT ON cloud_outbox
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_outbox
+                 WHERE command_id = NEW.command_id
+                    OR (link_id = NEW.link_id
+                        AND tenant_id = NEW.tenant_id
+                        AND project_id = NEW.project_id
+                        AND origin_id = NEW.origin_id
+                        AND origin_seq = NEW.origin_seq)
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud outbox commands are immutable'); END;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_cloud_projection_v12(conn: &Connection) -> Result<()> {
+        // Existing schema-11 stores may contain verified cache history but no
+        // proof that any of it reached typed projections. Start their applied
+        // cursor at GENESIS and let the reducer replay the immutable snapshot
+        // and/or cached tail. Inferring cursor parity here would silently mark
+        // unsupported history as applied.
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO cloud_projection_state(
+               project_id, tenant_id, applied_cursor, applied_head_hash, updated_at
+             )
+             SELECT project_id, tenant_id, 0, 'GENESIS', ?1
+             FROM cloud_replication_state
+             WHERE 1
+             ON CONFLICT(project_id) DO NOTHING",
+            [&now],
+        )?;
+        Ok(())
+    }
+
+    fn migrate_cloud_outbox_v13(conn: &Connection) -> Result<()> {
+        let expected_version_not_null: Option<i64> = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('cloud_outbox')
+                 WHERE name = 'expected_project_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if expected_version_not_null == Some(1) {
+            // A version-agnostic command must persist SQL NULL alongside JSON
+            // `null`; a numeric sentinel would make the immutable columns and
+            // envelope disagree. SQLite cannot drop NOT NULL in place, so
+            // rebuild atomically while preserving every existing scoped row.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_cloud_outbox_ready;
+                 DROP TRIGGER IF EXISTS cloud_outbox_identity_immutable;
+                 DROP TRIGGER IF EXISTS cloud_outbox_scope_matches_link;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_replace;
+                 ALTER TABLE cloud_outbox RENAME TO cloud_outbox_v12;
+
+                 CREATE TABLE cloud_outbox (
+                     command_id TEXT PRIMARY KEY,
+                     link_id TEXT NOT NULL REFERENCES cloud_link_generations(link_id),
+                     tenant_id TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     origin_id TEXT NOT NULL,
+                     origin_seq INTEGER NOT NULL CHECK(origin_seq > 0),
+                     schema_version INTEGER NOT NULL,
+                     body_hash TEXT NOT NULL,
+                     expected_project_version INTEGER CHECK(
+                         expected_project_version IS NULL OR expected_project_version >= 0
+                     ),
+                     envelope_hash TEXT NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     state TEXT NOT NULL CHECK(
+                         state IN ('PENDING', 'IN_FLIGHT', 'ACKNOWLEDGED', 'FAILED')
+                     ),
+                     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+                     last_attempt_at TEXT,
+                     in_flight_at TEXT,
+                     lease_expires_at TEXT,
+                     next_attempt_at TEXT,
+                     last_error_code TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(link_id, origin_seq),
+                     UNIQUE(link_id, tenant_id, project_id, origin_id, origin_seq)
+                 );
+
+                 INSERT INTO cloud_outbox(
+                     command_id, link_id, tenant_id, project_id, origin_id, origin_seq,
+                     schema_version, body_hash, expected_project_version, envelope_hash,
+                     envelope_json, state, attempt_count, last_attempt_at, in_flight_at,
+                     lease_expires_at, next_attempt_at, last_error_code, created_at, updated_at
+                 )
+                 SELECT command_id, link_id, tenant_id, project_id, origin_id, origin_seq,
+                        schema_version, body_hash, expected_project_version, envelope_hash,
+                        envelope_json, state, attempt_count, last_attempt_at, in_flight_at,
+                        lease_expires_at, next_attempt_at, last_error_code, created_at, updated_at
+                 FROM cloud_outbox_v12;
+                 DROP TABLE cloud_outbox_v12;",
+            )?;
+            // Recreate the immutability and destination-binding guards dropped
+            // for the table rebuild.
+            Self::migrate_cloud_outbox_v11(conn)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_cloud_credentials_v14(conn: &Connection) -> Result<()> {
+        for (column, declaration) in [
+            ("connector_id", "TEXT"),
+            ("credential_refresh_lease_id", "TEXT"),
+            ("credential_refresh_lease_expires_at", "TEXT"),
+        ] {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM pragma_table_info('cloud_link_generations') WHERE name = ?1
+                 )",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE cloud_link_generations ADD COLUMN {column} {declaration}"
+                    ),
+                    [],
+                )?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS cloud_link_generation_connector_immutable
+             BEFORE UPDATE ON cloud_link_generations
+             WHEN OLD.connector_id IS NOT NULL AND OLD.connector_id IS NOT NEW.connector_id
+             BEGIN SELECT RAISE(ABORT, 'cloud link generation connector is immutable once bound'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_link_generation_refresh_lease_coherent_insert
+             BEFORE INSERT ON cloud_link_generations
+             WHEN (NEW.credential_refresh_lease_id IS NULL)
+                    <> (NEW.credential_refresh_lease_expires_at IS NULL)
+               OR NEW.credential_refresh_lease_id IS NOT NULL
+                  AND (NEW.state <> 'ACTIVE' OR NEW.connector_id IS NULL)
+             BEGIN SELECT RAISE(ABORT, 'cloud credential refresh lease is invalid'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_link_generation_refresh_lease_coherent_update
+             BEFORE UPDATE ON cloud_link_generations
+             WHEN (NEW.credential_refresh_lease_id IS NULL)
+                    <> (NEW.credential_refresh_lease_expires_at IS NULL)
+               OR NEW.credential_refresh_lease_id IS NOT NULL
+                  AND (NEW.state <> 'ACTIVE' OR NEW.connector_id IS NULL)
+               OR OLD.credential_refresh_lease_id IS NOT NULL AND OLD.state IS NOT NEW.state
+             BEGIN SELECT RAISE(ABORT, 'cloud credential refresh lease is invalid'); END;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_cloud_command_recovery_v15(conn: &Connection) -> Result<()> {
+        // Run after the v13 outbox rebuild so SQLite cannot retarget these
+        // foreign keys to the temporary v12 table name during an upgrade.
+        conn.execute_batch(
+            "-- Every delivery failure is append-only evidence. `last_error_code`
+             -- on the outbox remains a queue accelerator; this ledger retains
+             -- the structured response even after a later retry succeeds.
+             CREATE TABLE IF NOT EXISTS cloud_command_failures (
+                 failure_id TEXT PRIMARY KEY,
+                 command_id TEXT NOT NULL REFERENCES cloud_outbox(command_id),
+                 attempt_count INTEGER NOT NULL CHECK(attempt_count >= 0),
+                 error_code TEXT NOT NULL,
+                 http_status INTEGER CHECK(
+                     http_status IS NULL OR http_status BETWEEN 100 AND 599
+                 ),
+                 retryable INTEGER NOT NULL CHECK(retryable IN (0, 1)),
+                 message TEXT NOT NULL CHECK(length(CAST(message AS BLOB)) <= 2048),
+                 details_json TEXT CHECK(
+                     details_json IS NULL OR length(CAST(details_json AS BLOB)) <= 16384
+                 ),
+                 retry_after TEXT CHECK(
+                     retry_after IS NULL OR length(CAST(retry_after AS BLOB)) <= 128
+                 ),
+                 occurred_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_cloud_command_failures_command
+               ON cloud_command_failures(command_id, occurred_at DESC);
+
+             CREATE TRIGGER IF NOT EXISTS cloud_command_failures_no_update
+             BEFORE UPDATE ON cloud_command_failures
+             BEGIN SELECT RAISE(ABORT, 'cloud command failures are immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_command_failures_no_delete
+             BEFORE DELETE ON cloud_command_failures
+             BEGIN SELECT RAISE(ABORT, 'cloud command failures are immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_command_failures_no_replace
+             BEFORE INSERT ON cloud_command_failures
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_command_failures WHERE failure_id = NEW.failure_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud command failures are immutable'); END;
+
+             -- Abandonment retires an entire origin stream. It never mutates,
+             -- acknowledges, renumbers, or copies any outbox command.
+             CREATE TABLE IF NOT EXISTS cloud_origin_abandonments (
+                 link_id TEXT PRIMARY KEY REFERENCES cloud_link_generations(link_id),
+                 failed_command_id TEXT NOT NULL REFERENCES cloud_outbox(command_id),
+                 failed_origin_seq INTEGER NOT NULL CHECK(failed_origin_seq > 0),
+                 failure_code TEXT NOT NULL,
+                 unresolved_count INTEGER NOT NULL CHECK(unresolved_count > 0),
+                 reason TEXT NOT NULL CHECK(
+                     length(trim(reason)) > 0 AND length(CAST(reason AS BLOB)) <= 2048
+                 ),
+                 abandoned_at TEXT NOT NULL
+             );
+
+             CREATE TRIGGER IF NOT EXISTS cloud_origin_abandonments_valid_insert
+             BEFORE INSERT ON cloud_origin_abandonments
+             WHEN NOT EXISTS(
+                 SELECT 1 FROM cloud_outbox o
+                 WHERE o.command_id = NEW.failed_command_id
+                   AND o.link_id = NEW.link_id
+                   AND o.origin_seq = NEW.failed_origin_seq
+                   AND o.state = 'FAILED'
+                   AND o.last_error_code = NEW.failure_code
+                   AND NOT EXISTS(
+                     SELECT 1 FROM cloud_command_receipts r
+                     WHERE r.command_id = o.command_id
+                   )
+                   AND o.origin_seq = (
+                     SELECT MIN(head.origin_seq) FROM cloud_outbox head
+                     WHERE head.link_id = NEW.link_id
+                       AND head.state <> 'ACKNOWLEDGED'
+                   )
+                   AND NEW.unresolved_count = (
+                     SELECT COUNT(*) FROM cloud_outbox unresolved
+                     WHERE unresolved.link_id = NEW.link_id
+                       AND (unresolved.state <> 'ACKNOWLEDGED' OR NOT EXISTS(
+                         SELECT 1 FROM cloud_command_receipts receipt
+                         WHERE receipt.command_id = unresolved.command_id
+                       ))
+                   )
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud origin abandonment must name the failed FIFO head'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_origin_abandonments_no_update
+             BEFORE UPDATE ON cloud_origin_abandonments
+             BEGIN SELECT RAISE(ABORT, 'cloud origin abandonments are immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_origin_abandonments_no_delete
+             BEFORE DELETE ON cloud_origin_abandonments
+             BEGIN SELECT RAISE(ABORT, 'cloud origin abandonments are immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_origin_abandonments_no_replace
+             BEFORE INSERT ON cloud_origin_abandonments
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_origin_abandonments WHERE link_id = NEW.link_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud origin abandonments are immutable'); END;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_cloud_conflict_projection_v16(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "-- A cloud conflict id and a local conflict id can legitimately differ:
+             -- linked publish records the attempted local lifecycle before the
+             -- coordinator independently materializes the canonical lifecycle.
+             -- This append-only alias preserves both identities without rewriting
+             -- local audit events or immutable detection history.
+             CREATE TABLE IF NOT EXISTS cloud_conflict_aliases (
+                 tenant_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL REFERENCES cloud_projection_state(project_id),
+                 cloud_conflict_id TEXT NOT NULL,
+                 local_conflict_id TEXT NOT NULL REFERENCES conflicts(id),
+                 provenance TEXT NOT NULL CHECK(
+                     provenance IN ('CLOUD_ONLY', 'LOCAL_RECONCILED')
+                 ),
+                 source_intent_id TEXT NOT NULL,
+                 target_intent_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 scope_identity TEXT NOT NULL,
+                 first_applied_seq INTEGER NOT NULL CHECK(first_applied_seq >= 0),
+                 last_applied_seq INTEGER NOT NULL CHECK(
+                     last_applied_seq >= first_applied_seq
+                 ),
+                 source_kind TEXT NOT NULL CHECK(source_kind IN ('EVENT', 'SNAPSHOT')),
+                 canonical_json TEXT NOT NULL,
+                 first_applied_at TEXT NOT NULL,
+                 last_applied_at TEXT NOT NULL,
+                 PRIMARY KEY(tenant_id, project_id, cloud_conflict_id),
+                 UNIQUE(local_conflict_id),
+                 UNIQUE(
+                     tenant_id, project_id, source_intent_id, target_intent_id,
+                     kind, scope_identity
+                 )
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_conflict_alias_global_id
+               ON cloud_conflict_aliases(cloud_conflict_id);
+             CREATE INDEX IF NOT EXISTS idx_cloud_conflict_alias_local_id
+               ON cloud_conflict_aliases(local_conflict_id);
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_alias_identity_immutable
+             BEFORE UPDATE ON cloud_conflict_aliases
+             WHEN OLD.tenant_id IS NOT NEW.tenant_id
+               OR OLD.project_id IS NOT NEW.project_id
+               OR OLD.cloud_conflict_id IS NOT NEW.cloud_conflict_id
+               OR OLD.local_conflict_id IS NOT NEW.local_conflict_id
+               OR OLD.provenance IS NOT NEW.provenance
+               OR OLD.source_intent_id IS NOT NEW.source_intent_id
+               OR OLD.target_intent_id IS NOT NEW.target_intent_id
+               OR OLD.kind IS NOT NEW.kind
+               OR OLD.scope_identity IS NOT NEW.scope_identity
+               OR OLD.canonical_json IS NOT NEW.canonical_json
+               OR OLD.first_applied_seq IS NOT NEW.first_applied_seq
+               OR OLD.first_applied_at IS NOT NEW.first_applied_at
+               OR NEW.last_applied_seq < OLD.last_applied_seq
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict alias identity is immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_alias_matches_local_insert
+             BEFORE INSERT ON cloud_conflict_aliases
+             WHEN NOT EXISTS(
+                 SELECT 1
+                 FROM cloud_projection_state projection
+                 JOIN cloud_replication_state replication
+                   ON replication.project_id = projection.project_id
+                 WHERE projection.project_id = NEW.project_id
+                   AND replication.tenant_id = NEW.tenant_id
+                   AND (projection.tenant_id IS NULL
+                        OR projection.tenant_id = NEW.tenant_id)
+             ) OR NOT EXISTS(
+                 SELECT 1 FROM conflicts conflict
+                 WHERE conflict.id = NEW.local_conflict_id
+                   AND conflict.source_intent_id IS NEW.source_intent_id
+                   AND conflict.target_intent_id = NEW.target_intent_id
+                   AND conflict.kind = NEW.kind
+                   AND conflict.scope_identity = NEW.scope_identity
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict alias scope or lifecycle is invalid'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_alias_no_delete
+             BEFORE DELETE ON cloud_conflict_aliases
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict aliases are durable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_alias_no_replace
+             BEFORE INSERT ON cloud_conflict_aliases
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_conflict_aliases alias
+                 WHERE alias.cloud_conflict_id = NEW.cloud_conflict_id
+                    OR (alias.tenant_id = NEW.tenant_id
+                        AND alias.project_id = NEW.project_id
+                        AND alias.local_conflict_id = NEW.local_conflict_id)
+                    OR (alias.tenant_id = NEW.tenant_id
+                        AND alias.project_id = NEW.project_id
+                        AND alias.source_intent_id = NEW.source_intent_id
+                        AND alias.target_intent_id = NEW.target_intent_id
+                        AND alias.kind = NEW.kind
+                        AND alias.scope_identity = NEW.scope_identity)
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict aliases are durable'); END;
+
+             -- Until hosted conflict coordination/resolution events are part
+             -- of the replayable protocol, a locally authored status overlay
+             -- would claim convergence and then make the next OPEN replay
+             -- irreconcilable. Fail at the mutation boundary instead.
+             DROP TRIGGER IF EXISTS cloud_conflict_status_cloud_authoritative;
+             CREATE TRIGGER cloud_conflict_status_cloud_authoritative
+             BEFORE UPDATE OF status ON conflicts
+             WHEN OLD.status IS NOT NEW.status
+               AND foremerge_cloud_projection_write() = 0
+               AND EXISTS(
+                   SELECT 1 FROM cloud_conflict_aliases alias
+                   WHERE alias.local_conflict_id = OLD.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle is authoritative'); END;
+
+             DROP TRIGGER IF EXISTS cloud_conflict_no_replace;
+             CREATE TRIGGER cloud_conflict_no_replace
+             BEFORE INSERT ON conflicts
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_conflict_aliases alias
+                 WHERE alias.local_conflict_id = NEW.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle is authoritative'); END;
+
+             DROP TRIGGER IF EXISTS cloud_conflict_no_id_collision;
+             CREATE TRIGGER cloud_conflict_no_id_collision
+             BEFORE UPDATE ON conflicts
+             WHEN OLD.id IS NOT NEW.id
+               AND EXISTS(
+                   SELECT 1 FROM cloud_conflict_aliases alias
+                   WHERE alias.local_conflict_id = OLD.id
+                      OR alias.local_conflict_id = NEW.id
+               )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle is authoritative'); END;",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_conflict_resolution_approvals_v17(conn: &Connection) -> Result<()> {
+        // `migrate_in` already runs inside one IMMEDIATE transaction. Keep this
+        // repair additive within that transaction so a validation or backfill
+        // failure rolls the entire open/migration back atomically.
+        let tx = conn;
+        tx.execute_batch(
+            "-- Explicit approvals are immutable assent to one exact normalized
+             -- proposal. Conversation messages remain provenance only.
+             CREATE TABLE IF NOT EXISTS conflict_resolution_approvals (
+                 approval_id TEXT PRIMARY KEY CHECK(
+                     substr(approval_id, 1, 4) = 'apr_'
+                     AND approval_id NOT GLOB '*[^A-Za-z0-9_.-]*'
+                     AND length(CAST(approval_id AS BLOB)) BETWEEN 5 AND 128
+                 ),
+                 conflict_id TEXT NOT NULL REFERENCES conflicts(id),
+                 approver_agent_id TEXT NOT NULL REFERENCES agents(id),
+                 resolution TEXT NOT NULL CHECK(
+                     length(trim(resolution)) > 0
+                     AND length(CAST(resolution AS BLOB)) <= 256
+                 ),
+                 rationale TEXT NOT NULL CHECK(
+                     length(trim(rationale)) > 0
+                     AND length(CAST(rationale AS BLOB)) <= 4096
+                 ),
+                 proposal_digest TEXT NOT NULL CHECK(
+                     length(proposal_digest) = 71
+                     AND substr(proposal_digest, 1, 7) = 'sha256:'
+                     AND substr(proposal_digest, 8) NOT GLOB '*[^0-9a-f]*'
+                 ),
+                 approved_at TEXT NOT NULL,
+                 UNIQUE(approval_id, conflict_id, proposal_digest)
+             );
+
+             DROP TRIGGER IF EXISTS conflict_resolution_approvals_valid_insert;
+             CREATE TRIGGER conflict_resolution_approvals_valid_insert
+             BEFORE INSERT ON conflict_resolution_approvals
+             WHEN substr(NEW.approval_id, 1, 4) <> 'apr_'
+               OR NEW.approval_id GLOB '*[^A-Za-z0-9_.-]*'
+               OR length(CAST(NEW.approval_id AS BLOB)) NOT BETWEEN 5 AND 128
+             BEGIN SELECT RAISE(ABORT, 'invalid conflict resolution approval id'); END;
+             CREATE INDEX IF NOT EXISTS idx_conflict_resolution_approvals_conflict
+               ON conflict_resolution_approvals(conflict_id, approved_at, approval_id);
+             CREATE INDEX IF NOT EXISTS idx_conflict_resolution_approvals_agent
+               ON conflict_resolution_approvals(approver_agent_id, approved_at, approval_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_conflicts_id_status_unique
+               ON conflicts(id, status);
+
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_approvals_no_update
+             BEFORE UPDATE ON conflict_resolution_approvals
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approvals are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_approvals_no_delete
+             BEFORE DELETE ON conflict_resolution_approvals
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approvals are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_approvals_no_replace
+             BEFORE INSERT ON conflict_resolution_approvals
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_approvals
+                 WHERE approval_id = NEW.approval_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approvals are immutable'); END;
+
+             -- A generic decision remains the compatibility read model. This
+             -- sidecar binds a resolution decision to its conflict and digest.
+             CREATE TABLE IF NOT EXISTS conflict_resolution_decisions (
+                 decision_id TEXT PRIMARY KEY REFERENCES decisions(id),
+                 conflict_id TEXT NOT NULL UNIQUE REFERENCES conflicts(id),
+                 resolver_agent_id TEXT NOT NULL REFERENCES agents(id),
+                 proposal_digest TEXT NOT NULL CHECK(
+                     length(proposal_digest) = 71
+                     AND substr(proposal_digest, 1, 7) = 'sha256:'
+                     AND substr(proposal_digest, 8) NOT GLOB '*[^0-9a-f]*'
+                 ),
+                 resolved_at TEXT NOT NULL,
+                 UNIQUE(decision_id, conflict_id),
+                 UNIQUE(decision_id, conflict_id, proposal_digest)
+             );
+             CREATE INDEX IF NOT EXISTS idx_conflict_resolution_decisions_conflict
+               ON conflict_resolution_decisions(conflict_id);
+
+             DROP TRIGGER IF EXISTS conflict_resolution_decisions_valid_insert;
+             CREATE TRIGGER conflict_resolution_decisions_valid_insert
+             BEFORE INSERT ON conflict_resolution_decisions
+             WHEN substr(NEW.decision_id, 1, 4) <> 'dec_'
+               OR NEW.decision_id GLOB '*[^A-Za-z0-9_.-]*'
+               OR length(CAST(NEW.decision_id AS BLOB)) NOT BETWEEN 5 AND 128
+             BEGIN SELECT RAISE(ABORT, 'invalid conflict resolution decision id'); END;
+
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decisions_no_update
+             BEFORE UPDATE ON conflict_resolution_decisions
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decisions_no_delete
+             BEFORE DELETE ON conflict_resolution_decisions
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decisions_no_replace
+             BEFORE INSERT ON conflict_resolution_decisions
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions
+                 WHERE decision_id = NEW.decision_id OR conflict_id = NEW.conflict_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+
+             -- Schema 17 shipped briefly with an OLD.id-only form of this
+             -- trigger. Recreate it on every open so same-version stores also
+             -- reject UPDATE OR REPLACE collisions targeting a protected id.
+             DROP TRIGGER IF EXISTS conflict_resolution_generic_decisions_no_update;
+             CREATE TRIGGER conflict_resolution_generic_decisions_no_update
+             BEFORE UPDATE ON decisions
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = OLD.id
+                    OR resolution.decision_id = NEW.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_generic_decisions_no_delete
+             BEFORE DELETE ON decisions
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = OLD.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_generic_decisions_no_replace
+             BEFORE INSERT ON decisions
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = NEW.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution decisions are immutable'); END;
+
+             CREATE TABLE IF NOT EXISTS conflict_resolution_decision_approvals (
+                 decision_id TEXT NOT NULL,
+                 conflict_id TEXT NOT NULL,
+                 proposal_digest TEXT NOT NULL,
+                 approval_id TEXT NOT NULL,
+                 PRIMARY KEY(decision_id, approval_id),
+                 FOREIGN KEY(decision_id, conflict_id, proposal_digest)
+                   REFERENCES conflict_resolution_decisions(
+                     decision_id, conflict_id, proposal_digest
+                   ) DEFERRABLE INITIALLY DEFERRED,
+                 FOREIGN KEY(approval_id, conflict_id, proposal_digest)
+                   REFERENCES conflict_resolution_approvals(
+                     approval_id, conflict_id, proposal_digest
+                   )
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_conflict_resolution_decision_one_approval
+               ON conflict_resolution_decision_approvals(decision_id);
+
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_coordination_messages_conflict_identity
+               ON coordination_messages(id, conflict_id);
+             CREATE TABLE IF NOT EXISTS conflict_resolution_decision_messages (
+                 decision_id TEXT NOT NULL,
+                 conflict_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 PRIMARY KEY(decision_id, message_id),
+                 FOREIGN KEY(decision_id, conflict_id)
+                   REFERENCES conflict_resolution_decisions(decision_id, conflict_id)
+                   DEFERRABLE INITIALLY DEFERRED,
+                 FOREIGN KEY(message_id, conflict_id)
+                   REFERENCES coordination_messages(id, conflict_id)
+             );
+
+             -- The sidecar is inserted while the conflict is still mutable,
+             -- then the service transitions the conflict before commit. This
+             -- deferred guard makes those two projections commit atomically:
+             -- a sidecar can never remain durable beside an unsettled row.
+             CREATE TABLE IF NOT EXISTS conflict_resolution_decision_finalizations (
+                 decision_id TEXT PRIMARY KEY,
+                 conflict_id TEXT NOT NULL,
+                 required_status TEXT NOT NULL DEFAULT 'RESOLVED'
+                   CHECK(required_status = 'RESOLVED'),
+                 FOREIGN KEY(decision_id, conflict_id)
+                   REFERENCES conflict_resolution_decisions(decision_id, conflict_id),
+                 FOREIGN KEY(conflict_id, required_status)
+                   REFERENCES conflicts(id, status) DEFERRABLE INITIALLY DEFERRED
+             );
+
+             DROP TRIGGER IF EXISTS conflict_resolution_decisions_validate_evidence;
+             CREATE TRIGGER conflict_resolution_decisions_validate_evidence
+             BEFORE INSERT ON conflict_resolution_decisions
+             WHEN NOT EXISTS(
+                 SELECT 1
+                 FROM conflicts conflict
+                 JOIN intents target ON target.id = conflict.target_intent_id
+                 LEFT JOIN intents source ON source.id = conflict.source_intent_id
+                 JOIN decisions decision ON decision.id = NEW.decision_id
+                 WHERE conflict.id = NEW.conflict_id
+                   AND conflict.status IN ('OPEN', 'COORDINATING')
+                   AND decision.changeset_id IS NULL
+                   AND decision.intent_id = COALESCE(
+                       conflict.source_intent_id,
+                       conflict.target_intent_id
+                   )
+                   AND (
+                       NEW.resolver_agent_id = target.agent_id
+                       OR (
+                           conflict.source_intent_id IS NOT NULL
+                           AND NEW.resolver_agent_id = source.agent_id
+                       )
+                   )
+                   AND (
+                       (
+                           (
+                               conflict.source_intent_id IS NULL
+                               OR source.agent_id = target.agent_id
+                           )
+                           AND NOT EXISTS(
+                               SELECT 1
+                               FROM conflict_resolution_decision_approvals link
+                               WHERE link.decision_id = NEW.decision_id
+                           )
+                       )
+                       OR (
+                           conflict.source_intent_id IS NOT NULL
+                           AND source.agent_id IS NOT NULL
+                           AND source.agent_id <> target.agent_id
+                           AND (
+                               SELECT COUNT(*)
+                               FROM conflict_resolution_decision_approvals link
+                               WHERE link.decision_id = NEW.decision_id
+                           ) = 1
+                           AND EXISTS(
+                               SELECT 1
+                               FROM conflict_resolution_decision_approvals link
+                               JOIN conflict_resolution_approvals approval
+                                 ON approval.approval_id = link.approval_id
+                                AND approval.conflict_id = link.conflict_id
+                                AND approval.proposal_digest = link.proposal_digest
+                               WHERE link.decision_id = NEW.decision_id
+                                 AND link.conflict_id = NEW.conflict_id
+                                 AND link.proposal_digest = NEW.proposal_digest
+                                 AND approval.resolution = decision.title
+                                 AND approval.rationale = decision.rationale
+                                 AND approval.approver_agent_id = CASE
+                                     WHEN NEW.resolver_agent_id = source.agent_id
+                                     THEN target.agent_id
+                                     ELSE source.agent_id
+                                 END
+                           )
+                       )
+                   )
+             )
+             BEGIN
+                 SELECT RAISE(
+                     ABORT,
+                     'conflict resolution party or approval evidence is invalid'
+                 );
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decisions_finalize_status
+             AFTER INSERT ON conflict_resolution_decisions
+             BEGIN
+                 INSERT INTO conflict_resolution_decision_finalizations(
+                     decision_id, conflict_id, required_status
+                 ) VALUES(NEW.decision_id, NEW.conflict_id, 'RESOLVED');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_finalizations_no_update
+             BEFORE UPDATE ON conflict_resolution_decision_finalizations
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution finalizations are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_finalizations_no_delete
+             BEFORE DELETE ON conflict_resolution_decision_finalizations
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution finalizations are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_finalizations_no_replace
+             BEFORE INSERT ON conflict_resolution_decision_finalizations
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decision_finalizations finalization
+                 WHERE finalization.decision_id = NEW.decision_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution finalizations are immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_approvals_no_update
+             BEFORE UPDATE ON conflict_resolution_decision_approvals
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approval links are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_approvals_no_delete
+             BEFORE DELETE ON conflict_resolution_decision_approvals
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approval links are immutable'); END;
+             -- Recreate the insert guards on every open because early schema
+             -- 17 builds guarded duplicate replacement but did not seal
+             -- post-resolution appends.
+             DROP TRIGGER IF EXISTS conflict_resolution_decision_approvals_no_replace;
+             CREATE TRIGGER conflict_resolution_decision_approvals_no_replace
+             BEFORE INSERT ON conflict_resolution_decision_approvals
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = NEW.decision_id
+             ) OR NOT EXISTS(
+                 SELECT 1 FROM conflicts conflict
+                 WHERE conflict.id = NEW.conflict_id
+                   AND conflict.status IN ('OPEN', 'COORDINATING')
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution approval links are finalized'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_messages_no_update
+             BEFORE UPDATE ON conflict_resolution_decision_messages
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution message links are immutable'); END;
+             CREATE TRIGGER IF NOT EXISTS conflict_resolution_decision_messages_no_delete
+             BEFORE DELETE ON conflict_resolution_decision_messages
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution message links are immutable'); END;
+             DROP TRIGGER IF EXISTS conflict_resolution_decision_messages_no_replace;
+             CREATE TRIGGER conflict_resolution_decision_messages_no_replace
+             BEFORE INSERT ON conflict_resolution_decision_messages
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = NEW.decision_id
+             ) OR NOT EXISTS(
+                 SELECT 1 FROM conflicts conflict
+                 WHERE conflict.id = NEW.conflict_id
+                   AND conflict.status IN ('OPEN', 'COORDINATING')
+             )
+             BEGIN SELECT RAISE(ABORT, 'conflict resolution message links are finalized'); END;",
+        )?;
+        let incoherent: Option<String> = tx
+            .query_row(
+                "SELECT resolution.decision_id
+                 FROM conflict_resolution_decisions resolution
+                 WHERE NOT EXISTS(
+                     SELECT 1
+                     FROM conflicts conflict
+                     JOIN intents target ON target.id = conflict.target_intent_id
+                     LEFT JOIN intents source ON source.id = conflict.source_intent_id
+                     JOIN decisions decision
+                       ON decision.id = resolution.decision_id
+                     WHERE conflict.id = resolution.conflict_id
+                       AND conflict.status = 'RESOLVED'
+                       AND decision.changeset_id IS NULL
+                       AND decision.intent_id = COALESCE(
+                           conflict.source_intent_id,
+                           conflict.target_intent_id
+                       )
+                       AND (
+                           resolution.resolver_agent_id = target.agent_id
+                           OR (
+                               conflict.source_intent_id IS NOT NULL
+                               AND resolution.resolver_agent_id = source.agent_id
+                           )
+                       )
+                       AND (
+                           (
+                               (
+                                   conflict.source_intent_id IS NULL
+                                   OR source.agent_id = target.agent_id
+                               )
+                               AND NOT EXISTS(
+                                   SELECT 1
+                                   FROM conflict_resolution_decision_approvals link
+                                   WHERE link.decision_id = resolution.decision_id
+                               )
+                           )
+                           OR (
+                               conflict.source_intent_id IS NOT NULL
+                               AND source.agent_id IS NOT NULL
+                               AND source.agent_id <> target.agent_id
+                               AND (
+                                   SELECT COUNT(*)
+                                   FROM conflict_resolution_decision_approvals link
+                                   WHERE link.decision_id = resolution.decision_id
+                               ) = 1
+                               AND EXISTS(
+                                   SELECT 1
+                                   FROM conflict_resolution_decision_approvals link
+                                   JOIN conflict_resolution_approvals approval
+                                     ON approval.approval_id = link.approval_id
+                                    AND approval.conflict_id = link.conflict_id
+                                    AND approval.proposal_digest = link.proposal_digest
+                                   WHERE link.decision_id = resolution.decision_id
+                                     AND link.conflict_id = resolution.conflict_id
+                                     AND link.proposal_digest = resolution.proposal_digest
+                                     AND approval.resolution = decision.title
+                                     AND approval.rationale = decision.rationale
+                                     AND approval.approver_agent_id = CASE
+                                         WHEN resolution.resolver_agent_id = source.agent_id
+                                         THEN target.agent_id
+                                         ELSE source.agent_id
+                                     END
+                               )
+                           )
+                       )
+                 )
+                 ORDER BY resolution.decision_id
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(decision_id) = incoherent {
+            bail!(
+                "CORRUPT_STORE: conflict resolution decision {decision_id} has invalid state, party, or approval evidence"
+            );
+        }
+        let stored_decisions: Vec<(String, String, String, String, String)> = {
+            let mut statement = tx.prepare(
+                "SELECT resolution.decision_id, resolution.conflict_id, decision.title,
+                        decision.rationale, resolution.proposal_digest
+                 FROM conflict_resolution_decisions resolution
+                 JOIN decisions decision ON decision.id = resolution.decision_id
+                 ORDER BY resolution.decision_id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (decision_id, conflict_id, resolution, rationale, proposal_digest) in stored_decisions {
+            validate_conflict_resolution_terms_v17(
+                "decision",
+                &decision_id,
+                &conflict_id,
+                &resolution,
+                &rationale,
+                &proposal_digest,
+            )?;
+        }
+        let stored_approvals: Vec<(String, String, String, String, String)> = {
+            let mut statement = tx.prepare(
+                "SELECT approval.approval_id, approval.conflict_id, approval.resolution,
+                        approval.rationale, approval.proposal_digest
+                 FROM conflict_resolution_approvals approval
+                 ORDER BY approval.approval_id",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (approval_id, conflict_id, resolution, rationale, proposal_digest) in stored_approvals {
+            validate_conflict_resolution_terms_v17(
+                "approval",
+                &approval_id,
+                &conflict_id,
+                &resolution,
+                &rationale,
+                &proposal_digest,
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO conflict_resolution_decision_finalizations(
+               decision_id, conflict_id, required_status
+             )
+             SELECT resolution.decision_id, resolution.conflict_id, 'RESOLVED'
+             FROM conflict_resolution_decisions resolution
+             WHERE NOT EXISTS(
+                 SELECT 1
+                 FROM conflict_resolution_decision_finalizations finalization
+                 WHERE finalization.decision_id = resolution.decision_id
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn migrate_cloud_conflict_lifecycle_projection_v18(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "-- Canonical hosted lifecycle records cannot be stored in the
+             -- standalone approval/decision tables when a Cloud conflict id
+             -- aliases an independently-created local conflict id: the
+             -- proposal digest intentionally binds the canonical Cloud id.
+             -- Preserve the exact signed objects in their own typed envelope
+             -- and project only the aggregate lifecycle status onto the local
+             -- conflict row.
+             CREATE TABLE IF NOT EXISTS cloud_conflict_lifecycle_entities (
+                 tenant_id TEXT NOT NULL,
+                 project_id TEXT NOT NULL,
+                 entity_type TEXT NOT NULL CHECK(
+                     entity_type IN ('COORDINATION_MESSAGE', 'RESOLUTION_APPROVAL', 'RESOLUTION')
+                 ),
+                 entity_id TEXT NOT NULL,
+                 cloud_conflict_id TEXT NOT NULL,
+                 local_conflict_id TEXT NOT NULL REFERENCES conflicts(id),
+                 actor_agent_id TEXT NOT NULL REFERENCES agents(id),
+                 recipient_agent_id TEXT REFERENCES agents(id),
+                 canonical_json TEXT NOT NULL,
+                 first_applied_seq INTEGER NOT NULL CHECK(first_applied_seq >= 0),
+                 last_applied_seq INTEGER NOT NULL CHECK(last_applied_seq >= first_applied_seq),
+                 source_kind TEXT NOT NULL CHECK(source_kind IN ('EVENT', 'SNAPSHOT')),
+                 first_applied_at TEXT NOT NULL,
+                 last_applied_at TEXT NOT NULL,
+                 PRIMARY KEY(tenant_id, project_id, entity_type, entity_id),
+                 UNIQUE(entity_type, entity_id),
+                 CHECK(
+                     (entity_type = 'COORDINATION_MESSAGE' AND recipient_agent_id IS NOT NULL)
+                     OR (entity_type <> 'COORDINATION_MESSAGE' AND recipient_agent_id IS NULL)
+                 ),
+                 FOREIGN KEY(tenant_id, project_id, cloud_conflict_id)
+                   REFERENCES cloud_conflict_aliases(tenant_id, project_id, cloud_conflict_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_cloud_conflict_lifecycle_conflict
+               ON cloud_conflict_lifecycle_entities(
+                 tenant_id, project_id, cloud_conflict_id, entity_type, entity_id
+               );
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_lifecycle_identity_immutable
+             BEFORE UPDATE ON cloud_conflict_lifecycle_entities
+             WHEN OLD.tenant_id IS NOT NEW.tenant_id
+               OR OLD.project_id IS NOT NEW.project_id
+               OR OLD.entity_type IS NOT NEW.entity_type
+               OR OLD.entity_id IS NOT NEW.entity_id
+               OR OLD.cloud_conflict_id IS NOT NEW.cloud_conflict_id
+               OR OLD.local_conflict_id IS NOT NEW.local_conflict_id
+               OR OLD.actor_agent_id IS NOT NEW.actor_agent_id
+               OR OLD.recipient_agent_id IS NOT NEW.recipient_agent_id
+               OR OLD.canonical_json IS NOT NEW.canonical_json
+               OR OLD.first_applied_seq IS NOT NEW.first_applied_seq
+               OR OLD.first_applied_at IS NOT NEW.first_applied_at
+               OR NEW.last_applied_seq < OLD.last_applied_seq
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle projection is immutable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_lifecycle_no_delete
+             BEFORE DELETE ON cloud_conflict_lifecycle_entities
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle projection is durable'); END;
+
+             CREATE TRIGGER IF NOT EXISTS cloud_conflict_lifecycle_no_replace
+             BEFORE INSERT ON cloud_conflict_lifecycle_entities
+             WHEN EXISTS(
+                 SELECT 1 FROM cloud_conflict_lifecycle_entities existing
+                 WHERE existing.entity_type = NEW.entity_type
+                   AND existing.entity_id = NEW.entity_id
+             )
+             BEGIN SELECT RAISE(ABORT, 'cloud conflict lifecycle projection is immutable'); END;",
+        )?;
+        Ok(())
+    }
+
+    /// Refuse to migrate a Cloud-line ledger whose Cloud-linked conflicts the
+    /// public schema 10 recompute would change.
+    ///
+    /// A conflict linked to Cloud keeps the identity it had when Cloud first
+    /// reported it, in `cloud_conflict_aliases`, and its status is Cloud's to
+    /// change. Recomputing a dotted member key would give it a new identity, or
+    /// fold another conflict into it, and either would leave the link pointing
+    /// at an identity that no longer exists. Refusing is safe and says what to
+    /// do; migrating would break the link without saying so.
+    fn refuse_changing_cloud_conflict_identities(conn: &Connection) -> Result<()> {
+        // Cloud-line ledgers before their schema 16 hold no conflict links.
+        let linked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type = 'table' AND name = 'cloud_conflict_aliases')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !linked {
+            return Ok(());
+        }
+        let mut statement = conn.prepare(
+            "SELECT conflict.id, conflict.scope_json, conflict.scope_identity,
+                    EXISTS(SELECT 1 FROM cloud_conflict_aliases alias
+                           WHERE alias.local_conflict_id = conflict.id)
+             FROM conflicts conflict",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut changed_identities = std::collections::BTreeSet::new();
+        let mut blocked = Vec::new();
+        for (id, scope_json, stored_identity, _) in &rows {
+            let Some(scope) = scope_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Option<Scope>>(json).ok())
+                .flatten()
+            else {
+                continue;
+            };
+            let recomputed = Scope::new(&scope.kind, &scope.key).precise();
+            if &recomputed != stored_identity {
+                changed_identities.insert(recomputed);
+                if rows
+                    .iter()
+                    .any(|(other, _, _, aliased)| other == id && *aliased)
+                {
+                    blocked.push(id.clone());
+                }
+            }
+        }
+        for (id, _, stored_identity, aliased) in &rows {
+            if *aliased && changed_identities.contains(stored_identity) && !blocked.contains(id) {
+                blocked.push(id.clone());
+            }
+        }
+        if !blocked.is_empty() {
+            blocked.sort();
+            bail!(
+                "MIGRATION_BLOCKED: this ledger was written by a pre-1.0 Cloud-enabled build, and the dotted member keys of Cloud-linked conflicts ({}) would get a new identity under schema 20, which breaks their link to Cloud. Back up the ledger, then run foremerge ledger reset and link the repository again with foremerge cloud login.",
+                blocked.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether this ledger already holds tables from the Cloud-enabled line.
+    fn has_cloud_tables(conn: &Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+                           WHERE type = 'table' AND name LIKE 'cloud\\_%' ESCAPE '\\')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         let conn = self
             .conn
@@ -1486,6 +3066,20 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("SQLite connection lock poisoned"))?;
         self.ensure_still_current(&conn)?;
         Ok(conn)
+    }
+
+    /// Enable signed Cloud projection writes for the duration of one caller-
+    /// owned SQLite transaction. The caller must already hold this store's
+    /// connection lock, so no local mutation can observe the capability.
+    pub(crate) fn permit_cloud_projection_writes(&self) -> Result<CloudProjectionWriteGuard> {
+        self.cloud_projection_write
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                anyhow::anyhow!("INTERNAL_ERROR: cloud projection guard is already active")
+            })?;
+        Ok(CloudProjectionWriteGuard {
+            enabled: Arc::clone(&self.cloud_projection_write),
+        })
     }
 
     /// Begin a write. The schema stamp is read again inside the transaction:
@@ -2498,6 +4092,1391 @@ mod tests {
         let error = Store::open(&link).err().expect("symlink must be rejected");
         assert!(format!("{error:#}").starts_with("INVALID_INPUT:"));
     }
+
+    use super::schema_repair_tests::{seed_conflict, seed_intents};
+
+    // Cloud-line migrations, carried from the Cloud-enabled builds.
+    #[test]
+    fn schema_ten_cloud_rows_are_quarantined_instead_of_guessed_into_a_link() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_replace;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_update;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_valid_insert;
+                 DROP TABLE IF EXISTS cloud_origin_abandonments;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_replace;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_update;
+                 DROP INDEX IF EXISTS idx_cloud_command_failures_command;
+                 DROP TABLE IF EXISTS cloud_command_failures;
+                 DROP TRIGGER IF EXISTS cloud_outbox_identity_immutable;
+                 DROP TRIGGER IF EXISTS cloud_outbox_scope_matches_link;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_replace;
+                 DROP INDEX IF EXISTS idx_cloud_outbox_ready;
+                 DROP TABLE cloud_outbox;
+                 CREATE TABLE cloud_outbox (
+                     command_id TEXT PRIMARY KEY,
+                     project_id TEXT NOT NULL,
+                     origin_id TEXT NOT NULL,
+                     origin_seq INTEGER NOT NULL,
+                     schema_version INTEGER NOT NULL,
+                     body_hash TEXT NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     attempt_count INTEGER NOT NULL,
+                     last_attempt_at TEXT,
+                     in_flight_at TEXT,
+                     lease_expires_at TEXT,
+                     next_attempt_at TEXT,
+                     last_error_code TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(origin_id, origin_seq)
+                 );
+                 INSERT INTO cloud_outbox(
+                     command_id, project_id, origin_id, origin_seq, schema_version,
+                     body_hash, envelope_json, state, attempt_count, created_at, updated_at
+                 ) VALUES
+                     ('cmd_pending', 'prj_1', 'orgn_1', 1, 1, 'sha256:a', '{}',
+                      'PENDING', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                     ('cmd_ack', 'prj_1', 'orgn_1', 2, 1, 'sha256:b', '{}',
+                      'ACKNOWLEDGED', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 UPDATE meta SET value = '10' WHERE key = 'schema_version';",
+            )
+            .expect("rewind cloud outbox to schema 10");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 10 cloud outbox");
+        let conn = reopened.lock().expect("lock reopened store");
+        let active_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cloud_outbox", [], |row| row.get(0))
+            .expect("count active rows");
+        let quarantined: Vec<(String, String, String)> = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT command_id, legacy_state, quarantine_reason
+                     FROM cloud_outbox_legacy_quarantine ORDER BY command_id",
+                )
+                .expect("prepare quarantine query");
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("query quarantine")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("collect quarantine")
+        };
+        assert_eq!(active_rows, 0);
+        assert_eq!(
+            quarantined,
+            vec![
+                (
+                    "cmd_ack".to_string(),
+                    "ACKNOWLEDGED".to_string(),
+                    "LEGACY_LINK_SCOPE_UNKNOWN".to_string()
+                ),
+                (
+                    "cmd_pending".to_string(),
+                    "PENDING".to_string(),
+                    "LEGACY_LINK_SCOPE_UNKNOWN".to_string()
+                ),
+            ]
+        );
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn schema_eleven_verified_cache_is_not_guessed_to_have_been_projected() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO cloud_replication_state(
+                   project_id, tenant_id, cursor, head_hash, coverage_kind,
+                   coverage_start_seq, updated_at
+                 ) VALUES('prj_cached', 'ten_cached', 5, ?1,
+                          'verified_genesis_tail', 1, '2026-01-01T00:00:00Z')",
+                ["ab".repeat(32)],
+            )
+            .expect("seed verified schema-11 cache state");
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS cloud_projection_state_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_projection_state_tenant_immutable;
+                 DROP INDEX IF EXISTS idx_cloud_projection_entity_identity;
+                 DROP TABLE cloud_projection_entities;
+                 DROP TABLE cloud_projection_state;
+                 UPDATE meta SET value = '11' WHERE key = 'schema_version';",
+            )
+            .expect("rewind projection schema to 11");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 11 projection state");
+        let conn = reopened.lock().expect("lock reopened store");
+        let projection: (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT applied_cursor, applied_head_hash, last_applied_at
+                 FROM cloud_projection_state WHERE project_id = 'prj_cached'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read conservative projection migration");
+        assert_eq!(projection, (0, "GENESIS".to_string(), None));
+    }
+
+    #[test]
+    fn schema_twelve_outbox_rows_keep_their_cas_while_the_column_becomes_nullable() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO cloud_link_generations(
+                   link_id, config_version, base_url, tenant_id, project_id, origin_id,
+                   state, sequence_status, last_origin_seq, observed_project_version,
+                   linked_at, tenant_bound_at, created_at, updated_at
+                 ) VALUES('lnk_v12', 2, 'https://cloud.example/', 'ten_v12', 'prj_v12',
+                          'orgn_v12', 'ACTIVE', 'READY', 1, 7,
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("seed schema-12 link generation");
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_replace;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_no_update;
+                 DROP TRIGGER IF EXISTS cloud_origin_abandonments_valid_insert;
+                 DROP TABLE IF EXISTS cloud_origin_abandonments;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_replace;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_command_failures_no_update;
+                 DROP INDEX IF EXISTS idx_cloud_command_failures_command;
+                 DROP TABLE IF EXISTS cloud_command_failures;
+                 DROP INDEX IF EXISTS idx_cloud_outbox_ready;
+                 DROP TRIGGER IF EXISTS cloud_outbox_identity_immutable;
+                 DROP TRIGGER IF EXISTS cloud_outbox_scope_matches_link;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_delete;
+                 DROP TRIGGER IF EXISTS cloud_outbox_no_replace;
+                 ALTER TABLE cloud_outbox RENAME TO cloud_outbox_v13_empty;
+                 CREATE TABLE cloud_outbox (
+                     command_id TEXT PRIMARY KEY,
+                     link_id TEXT NOT NULL REFERENCES cloud_link_generations(link_id),
+                     tenant_id TEXT NOT NULL,
+                     project_id TEXT NOT NULL,
+                     origin_id TEXT NOT NULL,
+                     origin_seq INTEGER NOT NULL CHECK(origin_seq > 0),
+                     schema_version INTEGER NOT NULL,
+                     body_hash TEXT NOT NULL,
+                     expected_project_version INTEGER NOT NULL CHECK(expected_project_version >= 0),
+                     envelope_hash TEXT NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     state TEXT NOT NULL CHECK(
+                         state IN ('PENDING', 'IN_FLIGHT', 'ACKNOWLEDGED', 'FAILED')
+                     ),
+                     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+                     last_attempt_at TEXT,
+                     in_flight_at TEXT,
+                     lease_expires_at TEXT,
+                     next_attempt_at TEXT,
+                     last_error_code TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(link_id, origin_seq),
+                     UNIQUE(link_id, tenant_id, project_id, origin_id, origin_seq)
+                 );
+                 DROP TABLE cloud_outbox_v13_empty;
+                 INSERT INTO cloud_outbox(
+                     command_id, link_id, tenant_id, project_id, origin_id, origin_seq,
+                     schema_version, body_hash, expected_project_version, envelope_hash,
+                     envelope_json, state, attempt_count, created_at, updated_at
+                 ) VALUES('cmd_v12', 'lnk_v12', 'ten_v12', 'prj_v12', 'orgn_v12', 1,
+                          1, 'sha256:body', 7, 'sha256:envelope',
+                          '{\"expected_project_version\":7}', 'PENDING', 0,
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 UPDATE meta SET value = '12' WHERE key = 'schema_version';",
+            )
+            .expect("rewind outbox nullability to schema 12");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema-12 outbox");
+        let conn = reopened.lock().expect("lock reopened store");
+        let not_null: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('cloud_outbox')
+                 WHERE name = 'expected_project_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read migrated column constraint");
+        let preserved: (Option<i64>, String) = conn
+            .query_row(
+                "SELECT expected_project_version, envelope_json
+                 FROM cloud_outbox WHERE command_id = 'cmd_v12'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read preserved schema-12 row");
+        assert_eq!(not_null, 0);
+        assert_eq!(preserved.0, Some(7));
+        assert_eq!(preserved.1, r#"{"expected_project_version":7}"#);
+    }
+
+    #[test]
+    fn schema_thirteen_link_generations_gain_conservative_credential_state() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO cloud_link_generations(
+                   link_id, config_version, base_url, tenant_id, project_id, origin_id,
+                   state, sequence_status, linked_at, tenant_bound_at, created_at, updated_at
+                 ) VALUES('lnk_v13', 2, 'https://cloud.example', 'ten_v13', 'prj_v13',
+                          'orgn_v13', 'ACTIVE', 'READY', '2026-01-01T00:00:00Z',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                          '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("seed link generation");
+            conn.execute_batch(
+                "DROP TRIGGER cloud_link_generation_connector_immutable;
+                 DROP TRIGGER cloud_link_generation_refresh_lease_coherent_insert;
+                 DROP TRIGGER cloud_link_generation_refresh_lease_coherent_update;
+                 ALTER TABLE cloud_link_generations DROP COLUMN credential_refresh_lease_expires_at;
+                 ALTER TABLE cloud_link_generations DROP COLUMN credential_refresh_lease_id;
+                 ALTER TABLE cloud_link_generations DROP COLUMN connector_id;
+                 UPDATE meta SET value = '13' WHERE key = 'schema_version';",
+            )
+            .expect("rewind credential schema to 13");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 13 credential state");
+        let conn = reopened.lock().expect("lock reopened store");
+        let row: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT connector_id, credential_refresh_lease_id,
+                        credential_refresh_lease_expires_at
+                 FROM cloud_link_generations WHERE link_id = 'lnk_v13'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read migrated credential fields");
+        assert_eq!(row, (None, None, None));
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn schema_fourteen_gains_append_only_cloud_failure_and_abandonment_evidence() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO cloud_link_generations(
+                   link_id, config_version, base_url, tenant_id, connector_id, project_id,
+                   origin_id, state, sequence_status, last_origin_seq,
+                   observed_project_version, linked_at, tenant_bound_at, created_at, updated_at
+                 ) VALUES('lnk_v14', 2, 'https://cloud.example/', 'ten_v14', 'con_v14',
+                          'prj_v14', 'orgn_v14', 'ACTIVE', 'READY', 1, 1,
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("seed v14 generation");
+            conn.execute(
+                "INSERT INTO cloud_outbox(
+                   command_id, link_id, tenant_id, project_id, origin_id, origin_seq,
+                   schema_version, body_hash, expected_project_version, envelope_hash,
+                   envelope_json, state, attempt_count, last_error_code, created_at, updated_at
+                 ) VALUES('cmd_v14', 'lnk_v14', 'ten_v14', 'prj_v14', 'orgn_v14', 1,
+                          1, 'sha256:body', NULL, 'sha256:envelope', '{\"stable\":true}',
+                          'FAILED', 1, 'PROJECT_VERSION_CONFLICT',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("seed v14 command");
+            conn.execute_batch(
+                "DROP TRIGGER cloud_origin_abandonments_no_replace;
+                 DROP TRIGGER cloud_origin_abandonments_no_delete;
+                 DROP TRIGGER cloud_origin_abandonments_no_update;
+                 DROP TRIGGER cloud_origin_abandonments_valid_insert;
+                 DROP TABLE cloud_origin_abandonments;
+                 DROP TRIGGER cloud_command_failures_no_replace;
+                 DROP TRIGGER cloud_command_failures_no_delete;
+                 DROP TRIGGER cloud_command_failures_no_update;
+                 DROP INDEX idx_cloud_command_failures_command;
+                 DROP TABLE cloud_command_failures;
+                 UPDATE meta SET value = '14' WHERE key = 'schema_version';",
+            )
+            .expect("rewind cloud recovery schema to 14");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 14 command recovery");
+        let conn = reopened.lock().expect("lock reopened store");
+        let preserved: String = conn
+            .query_row(
+                "SELECT envelope_json FROM cloud_outbox WHERE command_id = 'cmd_v14'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read preserved command envelope");
+        assert_eq!(preserved, r#"{"stable":true}"#);
+        conn.execute(
+            "INSERT INTO cloud_command_failures(
+               failure_id, command_id, attempt_count, error_code, http_status, retryable,
+               message, details_json, retry_after, occurred_at
+             ) VALUES('cmdf_v14', 'cmd_v14', 1, 'PROJECT_VERSION_CONFLICT', 409, 0,
+                      'stale head', '{\"expected\":1,\"actual\":2}', NULL,
+                      '2026-01-01T00:00:01Z')",
+            [],
+        )
+        .expect("record migrated structured failure");
+        conn.execute(
+            "INSERT INTO cloud_origin_abandonments(
+               link_id, failed_command_id, failed_origin_seq, failure_code,
+               unresolved_count, reason, abandoned_at
+             ) VALUES('lnk_v14', 'cmd_v14', 1, 'PROJECT_VERSION_CONFLICT', 1,
+                      'cannot reconcile', '2026-01-01T00:00:02Z')",
+            [],
+        )
+        .expect("record migrated abandonment");
+        assert!(
+            conn.execute(
+                "UPDATE cloud_command_failures SET message = 'changed' WHERE failure_id = 'cmdf_v14'",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM cloud_origin_abandonments WHERE link_id = 'lnk_v14'",
+                [],
+            )
+            .is_err()
+        );
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn schema_fifteen_gains_immutable_cloud_conflict_aliases() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute_batch(
+                "DROP TRIGGER cloud_conflict_status_cloud_authoritative;
+                 DROP TRIGGER cloud_conflict_alias_no_replace;
+                 DROP TRIGGER cloud_conflict_alias_no_delete;
+                 DROP TRIGGER cloud_conflict_alias_matches_local_insert;
+                 DROP TRIGGER cloud_conflict_alias_identity_immutable;
+                 DROP INDEX idx_cloud_conflict_alias_local_id;
+                 DROP INDEX idx_cloud_conflict_alias_global_id;
+                 DROP TABLE cloud_conflict_aliases;
+                 UPDATE meta SET value = '15' WHERE key = 'schema_version';",
+            )
+            .expect("rewind conflict alias schema to 15");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 15 conflict aliases");
+        let conn = reopened.lock().expect("lock reopened store");
+        conn.execute_batch(
+            "INSERT INTO agents(
+               id, name, capabilities_json, status, registered_at, last_seen_at
+             ) VALUES
+               ('agt_v16_a', 'a', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('agt_v16_b', 'b', '[]', 'ACTIVE', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO tasks(id, task_key, title, created_by_agent_id, created_at) VALUES
+               ('tsk_v16_a', 'task-a', 'task a', 'agt_v16_a', '2026-01-01T00:00:00Z'),
+               ('tsk_v16_b', 'task-b', 'task b', 'agt_v16_b', '2026-01-01T00:00:00Z');
+             INSERT INTO intents(
+               id, agent_id, task_id, summary, scopes_json, depends_on_json,
+               metadata_json, status, created_at, updated_at
+             ) VALUES
+               ('int_v16_a', 'agt_v16_a', 'tsk_v16_a', 'a', '[]', '[]', '{}', 'INTENT',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('int_v16_b', 'agt_v16_b', 'tsk_v16_b', 'b', '[]', '[]', '{}', 'INTENT',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO conflicts(
+               id, kind, severity, score, source_intent_id, target_intent_id,
+               scope_json, scope_identity, explanation, suggestion, evidence_json,
+               status, detected_at
+             ) VALUES(
+               'cfl_v16_local', 'shared_contract', 'MEDIUM', 0.8,
+               'int_v16_a', 'int_v16_b',
+               '{\"kind\":\"component\",\"key\":\"alias\"}', 'component:alias',
+               'same contract', 'coordinate', '{}', 'OPEN', '2026-01-01T00:00:00Z'
+             );
+             INSERT INTO cloud_replication_state(
+               project_id, tenant_id, cursor, head_hash, coverage_kind, updated_at
+             ) VALUES('prj_v16', 'ten_v16', 1, 'hash', 'verified_genesis_tail',
+                      '2026-01-01T00:00:00Z');
+             INSERT INTO cloud_projection_state(
+               project_id, tenant_id, applied_cursor, applied_head_hash, updated_at
+             ) VALUES('prj_v16', 'ten_v16', 1, 'hash', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed conflict alias dependencies");
+        conn.execute(
+            "INSERT INTO cloud_conflict_aliases(
+               tenant_id, project_id, cloud_conflict_id, local_conflict_id, provenance,
+               source_intent_id, target_intent_id, kind, scope_identity,
+               first_applied_seq, last_applied_seq, source_kind, canonical_json,
+               first_applied_at, last_applied_at
+             ) VALUES(
+               'ten_v16', 'prj_v16', 'cfl_v16_cloud', 'cfl_v16_local',
+               'LOCAL_RECONCILED', 'int_v16_a', 'int_v16_b', 'shared_contract',
+               'component:alias', 1, 1, 'EVENT', '{}',
+               '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             )",
+            [],
+        )
+        .expect("insert valid conflict alias");
+        assert!(
+            conn.execute(
+                "UPDATE cloud_conflict_aliases SET canonical_json = '{\"changed\":true}'",
+                [],
+            )
+            .is_err(),
+            "canonical conflict material must be immutable in the schema"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE conflicts SET status = 'RESOLVED' WHERE id = 'cfl_v16_local'",
+                [],
+            )
+            .is_err(),
+            "aliased conflict lifecycle status must remain cloud-authoritative"
+        );
+        conn.execute_batch("PRAGMA recursive_triggers = OFF;")
+            .expect("disable recursive triggers for replacement bypass regression");
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflicts(
+                   id, kind, severity, score, source_intent_id, target_intent_id,
+                   scope_json, scope_identity, explanation, suggestion, evidence_json,
+                   status, detected_at
+                 ) SELECT id, kind, severity, score, source_intent_id, target_intent_id,
+                          scope_json, scope_identity, explanation, suggestion, evidence_json,
+                          'RESOLVED', detected_at
+                   FROM conflicts WHERE id = 'cfl_v16_local'",
+                [],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite an aliased conflict"
+        );
+        conn.execute(
+            r#"INSERT INTO conflicts(
+               id, kind, severity, score, source_intent_id, target_intent_id,
+               scope_json, scope_identity, explanation, suggestion, evidence_json,
+               status, detected_at
+             ) SELECT 'cfl_v16_other', kind, severity, score, source_intent_id,
+                      target_intent_id, '{"kind":"component","key":"other"}',
+                      'component:other', explanation, suggestion, evidence_json,
+                      status, detected_at
+               FROM conflicts WHERE id = 'cfl_v16_local'"#,
+            [],
+        )
+        .expect("insert unaliased replacement source");
+        assert!(
+            conn.execute(
+                "UPDATE OR REPLACE conflicts SET id = 'cfl_v16_local'
+                 WHERE id = 'cfl_v16_other'",
+                [],
+            )
+            .is_err(),
+            "UPDATE OR REPLACE must not collide with an aliased conflict id"
+        );
+        assert!(
+            conn.execute("DELETE FROM cloud_conflict_aliases", [])
+                .is_err(),
+            "cloud conflict aliases must be durable"
+        );
+        let source_not_null: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('cloud_conflict_aliases')
+                 WHERE name = 'source_intent_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read source intent constraint");
+        assert_eq!(source_not_null, 1);
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn schema_sixteen_gains_digest_bound_immutable_conflict_approvals() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        {
+            let store = Store::open_and_migrate(&path).expect("create current store");
+            let conn = store.lock().expect("lock");
+            conn.execute_batch(
+                "DROP TRIGGER conflict_resolution_generic_decisions_no_update;
+                 DROP TRIGGER conflict_resolution_generic_decisions_no_delete;
+                 DROP TRIGGER conflict_resolution_generic_decisions_no_replace;
+                 DROP TRIGGER conflict_resolution_decisions_validate_evidence;
+                 DROP TRIGGER conflict_resolution_decisions_finalize_status;
+                 DROP TABLE conflict_resolution_decision_finalizations;
+                 DROP TABLE conflict_resolution_decision_messages;
+                 DROP TABLE conflict_resolution_decision_approvals;
+                 DROP TABLE conflict_resolution_decisions;
+                 DROP TABLE conflict_resolution_approvals;
+                 DROP INDEX idx_conflicts_id_status_unique;
+                 DROP INDEX idx_coordination_messages_conflict_identity;
+                 UPDATE meta SET value = '16' WHERE key = 'schema_version';",
+            )
+            .expect("rewind approval schema to 16");
+        }
+
+        let reopened = Store::open_and_migrate(&path).expect("upgrade schema 16 approvals");
+        let mut conn = reopened.lock().expect("lock reopened store");
+        seed_intents(&conn);
+        conn.execute(
+            "INSERT INTO agents(id, name, model, capabilities_json, worktree, git_branch,
+             git_head, status, registered_at, last_seen_at)
+             VALUES('agt_y', 'other fixture', 'test', '[]', NULL, NULL, NULL, 'ACTIVE',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("seed other endpoint owner");
+        conn.execute(
+            "UPDATE intents SET agent_id = 'agt_y' WHERE id = 'int_b'",
+            [],
+        )
+        .expect("give the target intent a distinct owner");
+        seed_conflict(&conn, "cfl_v17", "2026-01-01T00:00:00Z");
+        let digest = conflict_resolution_proposal_digest("cfl_v17", "sequence", "because")
+            .expect("compute canonical proposal digest");
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_approvals(
+                   approval_id, conflict_id, approver_agent_id, resolution, rationale,
+                   proposal_digest, approved_at
+                 ) VALUES('apr_bad/id', 'cfl_v17', 'agt_y', 'sequence', 'because', ?1,
+                          '2026-01-01T00:00:00Z')",
+                [&digest],
+            )
+            .is_err(),
+            "same-version approval guards must reject noncanonical ids"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_decisions(
+                   decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                 ) VALUES('dec_bad/id', 'cfl_v17', 'agt_x', ?1,
+                          '2026-01-01T00:00:00Z')",
+                [&digest],
+            )
+            .is_err(),
+            "same-version decision guards must reject noncanonical ids"
+        );
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_v17', 'cfl_v17', 'agt_y', 'sequence', 'because', ?1,
+                      '2026-01-01T00:00:00Z')",
+            [&digest],
+        )
+        .expect("insert approval");
+        for (decision_id, intent_id, title, expected_reason) in [
+            (
+                "dec_v17_wrong_intent",
+                "int_b",
+                "sequence",
+                "an approval cannot settle a generic decision linked to another intent",
+            ),
+            (
+                "dec_v17_wrong_terms",
+                "int_a",
+                "different outcome",
+                "an approval cannot settle a generic decision with different terms",
+            ),
+        ] {
+            let tx = Store::immediate_tx(&mut conn).expect("begin invalid decision binding test");
+            tx.execute(
+                "INSERT INTO decisions(
+                   id, changeset_id, intent_id, title, rationale, alternatives_json,
+                   provenance_json, created_at
+                 ) VALUES(?1, NULL, ?2, ?3, 'because', '[]', '{}',
+                          '2026-01-01T00:00:00Z')",
+                params![decision_id, intent_id, title],
+            )
+            .expect("insert invalid generic decision fixture");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES(?1, 'cfl_v17', ?2, 'apr_v17')",
+                params![decision_id, digest],
+            )
+            .expect("stage authentic approval against invalid generic decision");
+            assert!(
+                tx.execute(
+                    "INSERT INTO conflict_resolution_decisions(
+                       decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                     ) VALUES(?1, 'cfl_v17', 'agt_x', ?2, '2026-01-01T00:00:00Z')",
+                    params![decision_id, digest],
+                )
+                .is_err(),
+                "{expected_reason}"
+            );
+            tx.rollback()
+                .expect("roll back invalid decision binding test");
+        }
+        conn.execute(
+            "INSERT INTO coordination_messages(
+               id, from_agent_id, to_agent_id, conflict_id, changeset_id, message, status,
+               created_at
+             ) VALUES('msg_v17', 'agt_x', 'agt_y', 'cfl_v17', NULL, 'discussed', 'UNREAD',
+                      '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert linked message");
+        conn.execute(
+            "INSERT INTO decisions(
+               id, changeset_id, intent_id, title, rationale, alternatives_json,
+               provenance_json, created_at
+             ) VALUES('dec_v17', NULL, 'int_a', 'sequence', 'because', '[]', '{}',
+                      '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert compatibility decision");
+        {
+            let tx = Store::immediate_tx(&mut conn).expect("begin finalized decision fixture");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_v17', 'cfl_v17', ?1, 'apr_v17')",
+                [&digest],
+            )
+            .expect("bind cited approval before finalization");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_messages(
+                   decision_id, conflict_id, message_id
+                 ) VALUES('dec_v17', 'cfl_v17', 'msg_v17')",
+                [],
+            )
+            .expect("bind cited message before finalization");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decisions(
+                   decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                 ) VALUES('dec_v17', 'cfl_v17', 'agt_x', ?1,
+                          '2026-01-01T00:00:00Z')",
+                [&digest],
+            )
+            .expect("finalize resolution decision");
+            tx.execute(
+                "UPDATE conflicts SET status = 'RESOLVED' WHERE id = 'cfl_v17'",
+                [],
+            )
+            .expect("settle the finalized conflict");
+            tx.commit().expect("commit finalized decision fixture");
+        }
+        conn.execute(
+            "INSERT INTO decisions(
+               id, changeset_id, intent_id, title, rationale, alternatives_json,
+               provenance_json, created_at
+             ) VALUES('dec_other', NULL, 'int_a', 'other', 'other', '[]', '{}',
+                      '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert unprotected decision collision source");
+        conn.execute_batch("PRAGMA recursive_triggers = OFF;")
+            .expect("simulate an outside SQLite connection");
+
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_approvals(
+                   approval_id, conflict_id, approver_agent_id, resolution, rationale,
+                   proposal_digest, approved_at
+                 ) VALUES('apr_bad/id', 'cfl_v17', 'agt_x', 'x', 'y', ?1,
+                          '2026-01-01T00:00:00Z')",
+                [&digest],
+            )
+            .is_err(),
+            "approval ids must contain only canonical ASCII characters"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE conflict_resolution_approvals SET rationale = 'rewritten'
+                 WHERE approval_id = 'apr_v17'",
+                [],
+            )
+            .is_err(),
+            "approvals must be immutable"
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM conflict_resolution_approvals WHERE approval_id = 'apr_v17'",
+                [],
+            )
+            .is_err(),
+            "approvals must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_resolution_approvals(
+                   approval_id, conflict_id, approver_agent_id, resolution, rationale,
+                   proposal_digest, approved_at
+                 ) VALUES('apr_v17', 'cfl_v17', 'agt_x', 'changed', 'changed', ?1,
+                          '2026-01-02T00:00:00Z')",
+                [&digest],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite approvals"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE decisions SET rationale = 'rewritten' WHERE id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "the generic decision backing a resolution must be immutable"
+        );
+        assert!(
+            conn.execute("DELETE FROM decisions WHERE id = 'dec_v17'", [])
+                .is_err(),
+            "the generic decision backing a resolution must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO decisions(
+                   id, changeset_id, intent_id, title, rationale, alternatives_json,
+                   provenance_json, created_at
+                 ) VALUES('dec_v17', NULL, 'int_a', 'changed', 'changed', '[]', '{}',
+                          '2026-01-02T00:00:00Z')",
+                [],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite the backing generic decision"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE OR REPLACE decisions SET id = 'dec_v17', title = 'rewritten'
+                 WHERE id = 'dec_other'",
+                [],
+            )
+            .is_err(),
+            "an unprotected decision cannot replace a protected id through UPDATE OR REPLACE"
+        );
+        let protected_title: String = conn
+            .query_row(
+                "SELECT title FROM decisions WHERE id = 'dec_v17'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read protected decision after collision attempt");
+        let other_title: String = conn
+            .query_row(
+                "SELECT title FROM decisions WHERE id = 'dec_other'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read unprotected decision after collision attempt");
+        assert_eq!(
+            (protected_title.as_str(), other_title.as_str()),
+            ("sequence", "other")
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM conflict_resolution_decisions WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "resolution sidecars must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_resolution_decisions(
+                   decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                 ) VALUES('dec_v17', 'cfl_v17', 'agt_x', ?1,
+                          '2026-01-02T00:00:00Z')",
+                [&digest],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite resolution sidecars"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE conflict_resolution_decision_finalizations
+                 SET required_status = 'OPEN' WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "resolution finalization guards must be immutable"
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM conflict_resolution_decision_finalizations
+                 WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "resolution finalization guards must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_resolution_decision_finalizations(
+                   decision_id, conflict_id, required_status
+                 ) VALUES('dec_v17', 'cfl_v17', 'RESOLVED')",
+                [],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite resolution finalization guards"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE conflict_resolution_decision_messages SET message_id = 'missing'
+                 WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "citation links must be immutable"
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM conflict_resolution_decision_approvals
+                 WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "approval citation links must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_v17', 'cfl_v17', ?1, 'apr_v17')",
+                [&digest],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite approval links"
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM conflict_resolution_decision_messages
+                 WHERE decision_id = 'dec_v17'",
+                [],
+            )
+            .is_err(),
+            "message citation links must be durable"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO conflict_resolution_decision_messages(
+                   decision_id, conflict_id, message_id
+                 ) VALUES('dec_v17', 'cfl_v17', 'msg_v17')",
+                [],
+            )
+            .is_err(),
+            "INSERT OR REPLACE must not rewrite message links"
+        );
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_v17_late', 'cfl_v17', 'agt_y', 'sequence', 'because', ?1,
+                      '2026-01-02T00:00:00Z')",
+            [&digest],
+        )
+        .expect("insert a second matching approval outside the service");
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_v17', 'cfl_v17', ?1, 'apr_v17_late')",
+                [&digest],
+            )
+            .is_err(),
+            "a committed resolution must reject a newly appended approval link"
+        );
+        conn.execute(
+            "INSERT INTO coordination_messages(
+               id, from_agent_id, to_agent_id, conflict_id, changeset_id, message, status,
+               created_at
+             ) VALUES('msg_v17_late', 'agt_y', 'agt_x', 'cfl_v17', NULL, 'late', 'UNREAD',
+                      '2026-01-02T00:00:00Z')",
+            [],
+        )
+        .expect("insert a late message outside the service");
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_decision_messages(
+                   decision_id, conflict_id, message_id
+                 ) VALUES('dec_v17', 'cfl_v17', 'msg_v17_late')",
+                [],
+            )
+            .is_err(),
+            "a committed resolution must reject a newly appended message link"
+        );
+        let other_digest = conflict_resolution_proposal_digest("cfl_v17", "other", "other")
+            .expect("compute differently bound approval digest");
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_other', 'cfl_v17', 'agt_x', 'other', 'other', ?1,
+                      '2026-01-02T00:00:00Z')",
+            [&other_digest],
+        )
+        .expect("insert differently bound approval");
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_v17', 'cfl_v17', ?1, 'apr_other')",
+                [&digest],
+            )
+            .is_err(),
+            "foreign keys must reject a citation with a different digest"
+        );
+        seed_conflict(&conn, "cfl_v17_other", "2026-01-02T00:00:00Z");
+        let cross_conflict_digest =
+            conflict_resolution_proposal_digest("cfl_v17_other", "sequence", "because")
+                .expect("compute other-conflict proposal digest");
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_cross_conflict', 'cfl_v17_other', 'agt_x', 'sequence', 'because',
+                      ?1, '2026-01-02T00:00:00Z')",
+            [&cross_conflict_digest],
+        )
+        .expect("insert approval for another conflict");
+        assert!(
+            conn.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_v17', 'cfl_v17', ?1, 'apr_cross_conflict')",
+                [&digest],
+            )
+            .is_err(),
+            "foreign keys must reject an approval from another conflict"
+        );
+
+        seed_conflict(&conn, "cfl_v17_wrong_owner", "2026-01-03T00:00:00Z");
+        let wrong_owner_digest =
+            conflict_resolution_proposal_digest("cfl_v17_wrong_owner", "sequence", "because")
+                .expect("compute wrong-owner proposal digest");
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_wrong_owner', 'cfl_v17_wrong_owner', 'agt_x', 'sequence',
+                      'because', ?1, '2026-01-03T00:00:00Z')",
+            [&wrong_owner_digest],
+        )
+        .expect("insert resolver-owned approval fixture");
+        conn.execute(
+            "INSERT INTO decisions(
+               id, changeset_id, intent_id, title, rationale, alternatives_json,
+               provenance_json, created_at
+             ) VALUES('dec_wrong_owner', NULL, 'int_a', 'sequence', 'because', '[]', '{}',
+                      '2026-01-03T00:00:00Z')",
+            [],
+        )
+        .expect("insert wrong-owner compatibility decision");
+        {
+            let tx = Store::immediate_tx(&mut conn).expect("begin wrong-owner evidence test");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', ?1,
+                          'apr_wrong_owner')",
+                [&wrong_owner_digest],
+            )
+            .expect("stage resolver-owned approval link");
+            assert!(
+                tx.execute(
+                    "INSERT INTO conflict_resolution_decisions(
+                       decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                     ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', 'agt_x', ?1,
+                              '2026-01-03T00:00:00Z')",
+                    [&wrong_owner_digest],
+                )
+                .is_err(),
+                "a distinct-owner resolution must cite the other endpoint owner's approval"
+            );
+            tx.rollback().expect("roll back wrong-owner evidence test");
+        }
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_wrong_owner_other', 'cfl_v17_wrong_owner', 'agt_y', 'sequence',
+                      'because', ?1, '2026-01-03T00:00:00Z')",
+            [&wrong_owner_digest],
+        )
+        .expect("insert second approval for cardinality test");
+        {
+            let tx = Store::immediate_tx(&mut conn).expect("begin approval cardinality test");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', ?1,
+                          'apr_wrong_owner')",
+                [&wrong_owner_digest],
+            )
+            .expect("stage first approval link");
+            assert!(
+                tx.execute(
+                    "INSERT INTO conflict_resolution_decision_approvals(
+                       decision_id, conflict_id, proposal_digest, approval_id
+                     ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', ?1,
+                              'apr_wrong_owner_other')",
+                    [&wrong_owner_digest],
+                )
+                .is_err(),
+                "a resolution decision may cite at most one approval"
+            );
+            tx.rollback().expect("roll back approval cardinality test");
+        }
+        conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;")
+            .expect("begin unsettled finalization test");
+        conn.execute(
+            "INSERT INTO conflict_resolution_decision_approvals(
+               decision_id, conflict_id, proposal_digest, approval_id
+             ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', ?1,
+                      'apr_wrong_owner_other')",
+            [&wrong_owner_digest],
+        )
+        .expect("stage valid other-owner approval link");
+        conn.execute(
+            "INSERT INTO conflict_resolution_decisions(
+               decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+             ) VALUES('dec_wrong_owner', 'cfl_v17_wrong_owner', 'agt_x', ?1,
+                      '2026-01-03T00:00:00Z')",
+            [&wrong_owner_digest],
+        )
+        .expect("stage otherwise valid resolution sidecar");
+        assert!(
+            conn.execute_batch("COMMIT;").is_err(),
+            "a resolution sidecar must not commit while its conflict remains unsettled"
+        );
+        conn.execute_batch("ROLLBACK;")
+            .expect("roll back unsettled finalization test");
+        let unsettled_sidecars: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM conflict_resolution_decisions
+                 WHERE decision_id = 'dec_wrong_owner'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count rolled-back unsettled sidecars");
+        assert_eq!(unsettled_sidecars, 0);
+
+        conn.execute(
+            "INSERT INTO intents(id, agent_id, task_id, summary, rationale, scopes_json,
+             depends_on_json, metadata_json, status, created_at, updated_at)
+             VALUES('int_same_owner', 'agt_x', 'tsk_x', 'same owner', NULL, '[]', '[]', '{}',
+                    'INTENT', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z')",
+            [],
+        )
+        .expect("insert same-owner endpoint intent");
+        conn.execute(
+            "INSERT INTO conflicts(
+               id, kind, severity, score, source_intent_id, target_intent_id, scope_json,
+               scope_identity, explanation, suggestion, evidence_json, status, detected_at
+             ) VALUES('cfl_v17_same_owner', 'replace_vs_extend', 'HIGH', 0.9, 'int_a',
+                      'int_same_owner', NULL, 'same-owner', 'shared scope', 'coordinate', '{}',
+                      'OPEN', '2026-01-03T00:00:00Z')",
+            [],
+        )
+        .expect("insert same-owner conflict");
+        let same_owner_digest =
+            conflict_resolution_proposal_digest("cfl_v17_same_owner", "sequence", "because")
+                .expect("compute same-owner proposal digest");
+        conn.execute(
+            "INSERT INTO conflict_resolution_approvals(
+               approval_id, conflict_id, approver_agent_id, resolution, rationale,
+               proposal_digest, approved_at
+             ) VALUES('apr_same_owner_extra', 'cfl_v17_same_owner', 'agt_y', 'sequence',
+                      'because', ?1, '2026-01-03T00:00:00Z')",
+            [&same_owner_digest],
+        )
+        .expect("insert unnecessary same-owner approval fixture");
+        conn.execute(
+            "INSERT INTO decisions(
+               id, changeset_id, intent_id, title, rationale, alternatives_json,
+               provenance_json, created_at
+             ) VALUES('dec_same_owner', NULL, 'int_a', 'sequence', 'because', '[]', '{}',
+                      '2026-01-03T00:00:00Z')",
+            [],
+        )
+        .expect("insert same-owner compatibility decision");
+        {
+            let tx = Store::immediate_tx(&mut conn).expect("begin same-owner evidence test");
+            tx.execute(
+                "INSERT INTO conflict_resolution_decision_approvals(
+                   decision_id, conflict_id, proposal_digest, approval_id
+                 ) VALUES('dec_same_owner', 'cfl_v17_same_owner', ?1,
+                          'apr_same_owner_extra')",
+                [&same_owner_digest],
+            )
+            .expect("stage unnecessary same-owner approval link");
+            assert!(
+                tx.execute(
+                    "INSERT INTO conflict_resolution_decisions(
+                       decision_id, conflict_id, resolver_agent_id, proposal_digest, resolved_at
+                     ) VALUES('dec_same_owner', 'cfl_v17_same_owner', 'agt_x', ?1,
+                              '2026-01-03T00:00:00Z')",
+                    [&same_owner_digest],
+                )
+                .is_err(),
+                "a same-owner resolution must reject every approval link"
+            );
+            tx.rollback().expect("roll back same-owner evidence test");
+        }
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+
+        conn.execute_batch(
+            "DROP TRIGGER conflict_resolution_generic_decisions_no_update;
+             DROP TRIGGER conflict_resolution_decisions_finalize_status;
+             DROP TABLE conflict_resolution_decision_finalizations;
+             CREATE TRIGGER conflict_resolution_generic_decisions_no_update
+             BEFORE UPDATE ON decisions
+             WHEN EXISTS(
+                 SELECT 1 FROM conflict_resolution_decisions resolution
+                 WHERE resolution.decision_id = OLD.id
+             )
+             BEGIN SELECT RAISE(ABORT, 'old schema 17 guard'); END;",
+        )
+        .expect("simulate the early schema 17 update guard");
+        drop(conn);
+        drop(reopened);
+
+        let repaired =
+            Store::open_and_migrate(&path).expect("repair an early same-version schema 17 store");
+        let repaired_conn = repaired.lock().expect("lock repaired store");
+        repaired_conn
+            .execute_batch("PRAGMA recursive_triggers = OFF;")
+            .expect("keep replacement recursion disabled");
+        assert!(
+            repaired_conn
+                .execute(
+                    "UPDATE OR REPLACE decisions SET id = 'dec_v17', title = 'rewritten'
+                     WHERE id = 'dec_other'",
+                    [],
+                )
+                .is_err(),
+            "opening an early schema 17 store must repair the protected-id collision guard"
+        );
+        let backfilled_finalization: (String, String) = repaired_conn
+            .query_row(
+                "SELECT finalization.required_status, conflict.status
+                 FROM conflict_resolution_decision_finalizations finalization
+                 JOIN conflicts conflict ON conflict.id = finalization.conflict_id
+                 WHERE finalization.decision_id = 'dec_v17'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("backfill the finalization guard for an early schema 17 sidecar");
+        assert_eq!(
+            backfilled_finalization,
+            ("RESOLVED".to_string(), "RESOLVED".to_string())
+        );
+
+        repaired_conn
+            .execute_batch(
+                "DROP TRIGGER conflict_resolution_decisions_finalize_status;
+                 DROP TRIGGER conflict_resolution_decision_approvals_no_delete;
+                 DROP TABLE conflict_resolution_decision_finalizations;
+                 DELETE FROM conflict_resolution_decision_approvals
+                 WHERE decision_id = 'dec_v17';",
+            )
+            .expect("simulate an early schema 17 sidecar missing bilateral approval evidence");
+        drop(repaired_conn);
+        drop(repaired);
+        let error = Store::open_and_migrate(&path)
+            .err()
+            .expect("an early schema 17 sidecar with missing approval evidence must fail closed");
+        assert!(format!("{error:#}").starts_with("CORRUPT_STORE:"));
+    }
+
+    #[test]
+    fn schema_seventeen_gains_canonical_cloud_lifecycle_projection_storage() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        let store = Store::open_and_migrate(&path).expect("create current store");
+        {
+            let conn = store.lock().expect("lock store");
+            conn.execute_batch(
+                "DROP TABLE cloud_conflict_lifecycle_entities;
+                 UPDATE meta SET value = '17' WHERE key = 'schema_version';",
+            )
+            .expect("simulate schema 17 store");
+        }
+        drop(store);
+
+        let migrated = Store::open_and_migrate(&path).expect("migrate schema 17 store");
+        let conn = migrated.lock().expect("lock migrated store");
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM sqlite_master
+                   WHERE type = 'table' AND name = 'cloud_conflict_lifecycle_entities'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect lifecycle projection table");
+        assert!(table_exists);
+        let stamped: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema stamp");
+        assert_eq!(stamped, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn schema_eighteen_gains_separate_provider_evidence_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.sqlite3");
+        let store = Store::open_and_migrate(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE cloud_provider_observations;
+             UPDATE meta SET value = '18' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        drop(store);
+        let migrated = Store::open_and_migrate(&path).unwrap();
+        let conn = migrated.lock().unwrap();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='cloud_provider_observations')",
+            [], |row| row.get(0)).unwrap();
+        assert!(exists);
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, DATABASE_SCHEMA_VERSION.to_string());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM cloud_projection_entities",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn connector_binding_is_write_once_and_refresh_leases_are_coherent() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let store = Store::open_and_migrate(temp.path().join("state.sqlite3")).expect("store");
+        let conn = store.lock().expect("lock");
+        conn.execute(
+            "INSERT INTO cloud_link_generations(
+               link_id, config_version, base_url, tenant_id, project_id, origin_id,
+               state, sequence_status, linked_at, tenant_bound_at, created_at, updated_at
+             ) VALUES('lnk_guard', 2, 'https://cloud.example', 'ten_guard', 'prj_guard',
+                      'orgn_guard', 'ACTIVE', 'READY', '2026-01-01T00:00:00Z',
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                      '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("seed link generation");
+        conn.execute(
+            "UPDATE cloud_link_generations SET connector_id = 'conn_guard'
+             WHERE link_id = 'lnk_guard'",
+            [],
+        )
+        .expect("bind connector once");
+        assert!(
+            conn.execute(
+                "UPDATE cloud_link_generations SET connector_id = 'conn_other'
+                 WHERE link_id = 'lnk_guard'",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE cloud_link_generations SET connector_id = NULL
+                 WHERE link_id = 'lnk_guard'",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE cloud_link_generations SET credential_refresh_lease_id = 'lease_bad'
+                 WHERE link_id = 'lnk_guard'",
+                [],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "UPDATE cloud_link_generations
+             SET credential_refresh_lease_id = 'lease_guard',
+                 credential_refresh_lease_expires_at = '2026-01-01T00:02:00Z'
+             WHERE link_id = 'lnk_guard'",
+            [],
+        )
+        .expect("coherent lease is allowed");
+        assert!(
+            conn.execute(
+                "UPDATE cloud_link_generations SET state = 'UNLINKED'
+                 WHERE link_id = 'lnk_guard'",
+                [],
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2506,7 +5485,7 @@ mod schema_repair_tests {
 
     /// Conflicts reference intents, which reference a task and an agent, so a
     /// fixture needs the whole chain before it can seed a detection.
-    fn seed_intents(conn: &Connection) {
+    pub(super) fn seed_intents(conn: &Connection) {
         conn.execute(
             "INSERT INTO agents(id, name, model, capabilities_json, worktree, git_branch,
              git_head, status, registered_at, last_seen_at)
@@ -2539,7 +5518,7 @@ mod schema_repair_tests {
     /// intent pair and kind share an identity and the uniqueness index refuses
     /// them both. Giving every row its own scope keeps these fixtures to states
     /// the running system can actually reach.
-    fn seed_conflict(conn: &Connection, id: &str, detected_at: &str) {
+    pub(super) fn seed_conflict(conn: &Connection, id: &str, detected_at: &str) {
         let scope = Scope::new("path", format!("src/{id}.rs"));
         conn.execute(
             "INSERT INTO conflicts(id, kind, severity, score, source_intent_id, target_intent_id,
@@ -2708,6 +5687,175 @@ mod schema_repair_tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("read claim")
+    }
+
+    /// A ledger from the pre-1.0 Cloud-enabled builds is stamped 10 to 19 on
+    /// a line of its own and never ran the public schema 10 recompute. Treating
+    /// its stamp as the public one would skip that recompute and leave a dotted
+    /// member key in its schema 9 form, never meeting the same method written
+    /// with `::`.
+    #[test]
+    fn a_cloud_line_ledger_runs_the_public_migrations_it_never_had() {
+        let store = Store::in_memory().expect("open store");
+        let conn = store.lock().expect("lock");
+        seed_intents(&conn);
+        seed_claim(
+            &conn,
+            "clm_dot",
+            "int_a",
+            "CheckoutController.checkout",
+            "2026-03-01T00:00:00Z",
+        );
+        conn.execute_batch(
+            "UPDATE claims SET canonical_scope = 'symbol:checkout',
+                               precise_scope = 'symbol:checkoutcontroller.checkout'
+             WHERE id = 'clm_dot';
+             UPDATE meta SET value = '19' WHERE key = 'schema_version';",
+        )
+        .expect("rewind to a Cloud-line schema 19 ledger");
+        assert!(Store::has_cloud_tables(&conn).expect("census"));
+        Store::migrate(&conn, Migration::Apply).expect("migrate the Cloud-line ledger");
+        let precise: String = conn
+            .query_row(
+                "SELECT precise_scope FROM claims WHERE id = 'clm_dot'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read claim");
+        assert_eq!(precise, "symbol:checkoutcontroller::checkout");
+        let stamp: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read stamp");
+        assert_eq!(stamp, DATABASE_SCHEMA_VERSION.to_string());
+    }
+
+    /// A Cloud-linked conflict keeps the identity Cloud first reported it
+    /// under. Recomputing its dotted member key would leave its link pointing
+    /// at an identity that no longer exists, so a Cloud-line ledger holding one
+    /// is refused, untouched, with what to do instead. The same ledger with an
+    /// unlinked dotted conflict migrates.
+    #[test]
+    fn a_cloud_line_ledger_with_a_linked_dotted_conflict_is_refused_untouched() {
+        let store = Store::in_memory().expect("open store");
+        let conn = store.lock().expect("lock");
+        seed_intents(&conn);
+        seed_symbol_conflict(
+            &conn,
+            "cfl_dot",
+            "CheckoutController.checkout",
+            "symbol:checkoutcontroller.checkout",
+            "OPEN",
+            "2026-02-01T00:00:00Z",
+        );
+        {
+            let _guard = store.permit_cloud_projection_writes().expect("guard");
+            conn.execute_batch(
+                "INSERT INTO cloud_replication_state(project_id, tenant_id, updated_at)
+                   VALUES('prj_dot', 'ten_dot', '2026-02-01T00:00:00Z');
+                 INSERT INTO cloud_projection_state(project_id, tenant_id, updated_at)
+                   VALUES('prj_dot', 'ten_dot', '2026-02-01T00:00:00Z');
+                 INSERT INTO cloud_conflict_aliases(
+                   tenant_id, project_id, cloud_conflict_id, local_conflict_id, provenance,
+                   source_intent_id, target_intent_id, kind, scope_identity,
+                   first_applied_seq, last_applied_seq, source_kind, canonical_json,
+                   first_applied_at, last_applied_at
+                 ) VALUES('ten_dot', 'prj_dot', 'cfl_cloud_dot', 'cfl_dot', 'LOCAL_RECONCILED',
+                          'int_a', 'int_b', 'replace_vs_extend',
+                          'symbol:checkoutcontroller.checkout', 1, 1, 'EVENT', '{}',
+                          '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z');",
+            )
+            .expect("link the conflict to Cloud");
+        }
+        conn.execute(
+            "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("rewind to a Cloud-line schema 19 ledger");
+        let refused = Store::migrate(&conn, Migration::Apply).unwrap_err();
+        assert!(
+            format!("{refused:#}").starts_with("MIGRATION_BLOCKED:")
+                && format!("{refused:#}").contains("cfl_dot"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            conflict_identity(&conn, "cfl_dot"),
+            "symbol:checkoutcontroller.checkout"
+        );
+        let stamp: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read stamp");
+        assert_eq!(stamp, "19", "a refused migration changes nothing");
+
+        // Without the link the same conflict is recomputed as usual.
+        let store = Store::in_memory().expect("open store");
+        let conn = store.lock().expect("lock");
+        seed_intents(&conn);
+        seed_symbol_conflict(
+            &conn,
+            "cfl_dot",
+            "CheckoutController.checkout",
+            "symbol:checkoutcontroller.checkout",
+            "OPEN",
+            "2026-02-01T00:00:00Z",
+        );
+        conn.execute(
+            "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+            [],
+        )
+        .expect("rewind");
+        Store::migrate(&conn, Migration::Apply).expect("an unlinked conflict migrates");
+        assert_eq!(
+            conflict_identity(&conn, "cfl_dot"),
+            "symbol:checkoutcontroller::checkout"
+        );
+    }
+
+    /// Only a ledger that holds Cloud tables is read as the Cloud line. A
+    /// public schema 10 ledger has already run the dotted-key recompute and
+    /// must not run it again, and 1.0's own stamp is above both lines.
+    #[test]
+    fn only_a_ledger_with_cloud_tables_is_read_as_the_cloud_line() {
+        assert_eq!(public_lineage_version(10, false), 10);
+        assert_eq!(public_lineage_version(10, true), 9);
+        assert_eq!(public_lineage_version(19, true), 9);
+        assert_eq!(public_lineage_version(9, true), 9);
+        assert_eq!(public_lineage_version(0, false), 0);
+        assert_eq!(
+            public_lineage_version(DATABASE_SCHEMA_VERSION, true),
+            DATABASE_SCHEMA_VERSION
+        );
+    }
+
+    /// A plain open refuses a Cloud-line ledger rather than migrating it as a
+    /// side effect, as it does any older ledger; the operator's explicit
+    /// migration brings it to this build's schema.
+    #[test]
+    fn a_cloud_line_ledger_waits_for_an_explicit_migration() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("state.sqlite3");
+        drop(Store::open(&path).expect("create store"));
+        Connection::open(&path)
+            .expect("open raw")
+            .execute(
+                "UPDATE meta SET value = '19' WHERE key = 'schema_version'",
+                [],
+            )
+            .expect("rewind to schema 19");
+        let refused = Store::open(&path).err().expect("a plain open refuses");
+        assert!(
+            format!("{refused:#}").starts_with("MIGRATION_REQUIRED"),
+            "{refused:#}"
+        );
+        drop(Store::open_and_migrate(&path).expect("explicit migration"));
+        drop(Store::open(&path).expect("opens once migrated"));
     }
 
     /// Schema 10 (I-066, COR-1226). A schema 9 ledger stored
