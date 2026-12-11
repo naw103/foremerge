@@ -880,7 +880,7 @@ fn publish_reports_scope_drift_and_unmet_scopes_without_changing_acceptance() {
     // Published from a clean worktree, as acceptance requires: the paths come
     // from the candidate's commit, not from uncommitted changes.
     let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
-    let check = &changeset["scope_check"];
+    let check = &changeset["provenance"]["scope_check"];
     assert_eq!(check["advisory"], true, "{changeset}");
     assert_eq!(
         check["changed_files"],
@@ -892,7 +892,9 @@ fn publish_reports_scope_drift_and_unmet_scopes_without_changing_acceptance() {
     assert_eq!(check["not_checked"], json!([]));
     assert_eq!(changeset["status"], "PROVISIONAL");
 
-    // The stored copy is readable later; the top-level field is response-only.
+    // The result lives in one place, provenance.scope_check, in the publish
+    // response and in every later read alike.
+    assert!(changeset.get("scope_check").is_none(), "{changeset}");
     let changeset_id = changeset["id"].as_str().unwrap().to_string();
     let shown = cli_success(&repo.root, None, ["changeset", "show", &changeset_id]);
     assert_eq!(shown["data"]["provenance"]["scope_check"], *check);
@@ -941,7 +943,7 @@ fn changes_inside_declared_file_scopes_are_not_drift() {
     fs::write(repo.root.join("docs/guide.md"), "# Guide\n").unwrap();
 
     let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
-    let check = &changeset["scope_check"];
+    let check = &changeset["provenance"]["scope_check"];
     assert_eq!(
         check["changed_files"],
         json!(["docs/guide.md", "src/lib.rs", "src/nested/mod.rs"]),
@@ -951,6 +953,29 @@ fn changes_inside_declared_file_scopes_are_not_drift() {
     assert_eq!(check["scope_unmet"], json!([]));
     assert_eq!(check["empty_changeset"], false);
     assert_eq!(check["not_checked"], json!([]));
+}
+
+/// Regression: Git's paths are compared as Git reports them. A committed file
+/// whose name differs from a declared file scope only by a leading space is a
+/// different file, so it is drift and the declared scope stays unmet.
+#[test]
+fn a_changed_file_differing_only_by_whitespace_is_drift() {
+    let repo = create_repo();
+    let (agent_id, intent_id) =
+        start_scoped_work(&repo.root, "spacey-agent", &["file:allowed.txt=modify"]);
+    fs::write(repo.root.join(" allowed.txt"), "not the declared file\n").unwrap();
+    git(&repo.root, ["add", "-A"]);
+    git(&repo.root, ["commit", "--quiet", "-m", "a look-alike file"]);
+
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let check = &changeset["provenance"]["scope_check"];
+    assert_eq!(
+        check["changed_files"],
+        json!([" allowed.txt"]),
+        "{changeset}"
+    );
+    assert_eq!(check["scope_drift"], json!([" allowed.txt"]));
+    assert_eq!(check["scope_unmet"], json!(["file:allowed.txt"]));
 }
 
 /// Without a `file:` scope there is nothing to compare files with: drift is
@@ -967,7 +992,7 @@ fn an_intent_without_file_scopes_reports_drift_as_not_checked() {
     fs::write(repo.root.join("billing.rs"), "fn charge() {}\n").unwrap();
 
     let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
-    let check = &changeset["scope_check"];
+    let check = &changeset["provenance"]["scope_check"];
     assert!(
         check["changed_files"]
             .as_array()
@@ -1006,7 +1031,7 @@ fn an_empty_changeset_is_flagged_and_still_follows_validation() {
     );
 
     let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
-    let check = &changeset["scope_check"];
+    let check = &changeset["provenance"]["scope_check"];
     assert_eq!(check["empty_changeset"], true, "{changeset}");
     assert_eq!(check["changed_files"], json!([]));
     assert_eq!(check["scope_drift"], json!([]));
@@ -2201,10 +2226,13 @@ async fn mcp_exposes_the_complete_work_lifecycle_with_named_verification() {
     // The scope check reaches MCP clients: a symbol-only intent on a root
     // commit compares the root commit's files and reports drift as not checked.
     assert_eq!(
-        changeset["scope_check"]["changed_files"],
+        changeset["provenance"]["scope_check"]["changed_files"],
         json!(["README.md"])
     );
-    assert_eq!(changeset["scope_check"]["scope_drift"], Value::Null);
+    assert_eq!(
+        changeset["provenance"]["scope_check"]["scope_drift"],
+        Value::Null
+    );
     let changeset_id = changeset["id"].as_str().unwrap();
     checks::set(
         &repo.root,

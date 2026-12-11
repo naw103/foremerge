@@ -396,12 +396,12 @@ paths:
         shallow_boundary, or unborn_worktree), and diff_hash over the actual
         patch bytes. The response also carries an open_conflicts snapshot
         (count and ids of OPEN or COORDINATING conflicts touching the intent
-        at that moment, and the as_of_event they were read at), and
-        scope_check, an advisory comparison of the files the ChangeSet
-        changed, derived from Git, with the intent's declared file: scopes
-        (changed_files, empty_changeset, scope_drift, scope_unmet and
-        not_checked). scope_check never refuses the publish or gates
-        acceptance; its stored copy is provenance.scope_check.
+        at that moment, and the as_of_event they were read at).
+        provenance.scope_check is an advisory comparison of the files the
+        ChangeSet changed, derived from Git, with the intent's declared file:
+        scopes (changed_files, empty_changeset, scope_drift, scope_unmet and
+        not_checked). It never refuses the publish or gates acceptance, and
+        later reads return the same object.
       requestBody:
         required: true
         content:

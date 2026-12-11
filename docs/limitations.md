@@ -117,8 +117,9 @@ sanitize it before sharing benchmark data or exports.
 
 An intent's scopes are what its agent declared before the work existed, and
 nothing stops the work from changing more or less than that. `publish_changeset`
-compares the two for `file:` scopes and returns the result as `scope_check`
-(see [Scope check](protocol.md#scope-check)): `scope_drift` names changed files
+compares the two for `file:` scopes and records the result as
+`provenance.scope_check` (see [Scope check](protocol.md#scope-check)):
+`scope_drift` names changed files
 no declared `file:` scope covers, `scope_unmet` names declared `file:` scopes
 nothing changed, and `empty_changeset` says the ChangeSet changed no files at
 all.
