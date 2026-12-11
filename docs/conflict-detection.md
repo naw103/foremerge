@@ -170,13 +170,14 @@ through tiers 1 to 3. Against a key of another kind, tier 4 still applies,
 because there the shared words are the name of the thing one key refers to:
 `migration:users-email-unique` still meets `schema:users.email`.
 
-**Paths.** Keys of the `file` and `test` kinds are paths, and so is a key of
-any other kind written with `/`, except a symbol, whose separators the alias
-already folds together, and an API route, whose last segment is more often a
-parameter or a verb than a name. Compared whole, two files side by side in a
-deep directory share most of their tokens: `resources/js/views/Knowledge.vue`
-and `resources/js/views/Conversation.vue` share four of six, and passed the
-threshold on location alone. So two paths are compared on their last segments:
+**Paths.** Keys of the `file` kind are paths, and so is a key of any other
+kind written with `/`, a `test` key written as a path included, except a
+symbol, whose separators the alias already folds together, and an API route,
+whose last segment is more often a parameter or a verb than a name. Compared
+whole, two files side by side in a deep directory share most of their tokens:
+`resources/js/views/Knowledge.vue` and `resources/js/views/Conversation.vue`
+share four of six, and passed the threshold on location alone. So two paths
+are compared on their last segments:
 
 - Different names are compared on their own tokens. `package.json` and
   `package-lock.json`, or `useMessageSending.js` and
