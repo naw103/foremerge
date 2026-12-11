@@ -7283,7 +7283,12 @@ mod tests {
         };
         share_through_cloud(&service, &conflict.target_intent_id, "prj_one");
         let refused = service
-            .adopt_intent(&adopter.id, &conflict.target_intent_id, "its owner stopped")
+            .adopt_intent(
+                &adopter.id,
+                &conflict.target_intent_id,
+                "its owner stopped",
+                false,
+            )
             .unwrap_err();
         assert!(
             format!("{refused:#}").starts_with("CLOUD_SHARED_INTENT:"),
@@ -8485,7 +8490,9 @@ mod tests {
         let publish = |agent: &Agent, symbol: &str| {
             service
                 .publish_intent(PublishIntentRequest {
+                    intent_id: None,
                     agent_id: agent.id.clone(),
+                    task_id: None,
                     task: symbol.into(),
                     summary: format!("Change {symbol}"),
                     rationale: None,

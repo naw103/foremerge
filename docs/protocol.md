@@ -42,7 +42,7 @@ integrate with ordinary Git or a pull request
 record the integration commit
 ```
 
-The complete lifecycle and core read parity are available through 21 MCP tools:
+The complete lifecycle and core read parity are available through 22 MCP tools:
 
 - `accept_changeset`
 - `adopt_work`
