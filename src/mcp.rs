@@ -1265,7 +1265,7 @@ fn scope_claim_schema() -> Value {
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["symbol", "api", "schema", "config", "infra", "test", "migration", "env", "file", "component", "contract", "domain"],
+                "enum": scope_kind_names(),
                 "description": SCOPE_KIND_DESCRIPTION
             },
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION },
@@ -1280,7 +1280,7 @@ fn scope_claim_schema() -> Value {
     })
 }
 
-const SCOPE_KIND_DESCRIPTION: &str = "What sort of thing the scope names: a code symbol, an API route, a data schema, a config key, infrastructure, a test, a migration, an environment variable, a file path, a component, a contract, or a broader domain.";
+const SCOPE_KIND_DESCRIPTION: &str = "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change.";
 const SCOPE_KEY_DESCRIPTION: &str = "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive.";
 
 fn scope_schema() -> Value {
@@ -1289,7 +1289,7 @@ fn scope_schema() -> Value {
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["symbol", "api", "schema", "config", "infra", "test", "migration", "env", "file", "component", "contract", "domain"],
+                "enum": scope_kind_names(),
                 "description": SCOPE_KIND_DESCRIPTION
             },
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION }
@@ -1652,6 +1652,24 @@ pub fn tool_catalog() -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    /// The kind description is all an MCP client sees of the vocabulary, so
+    /// it must say something about every kind the enum offers.
+    #[test]
+    fn the_scope_kind_description_covers_every_kind() {
+        for name in scope_kind_names() {
+            assert!(
+                SCOPE_KIND_DESCRIPTION.contains(name),
+                "SCOPE_KIND_DESCRIPTION never mentions `{name}`"
+            );
+        }
+        for schema in [scope_schema(), scope_claim_schema()] {
+            assert_eq!(
+                schema["properties"]["kind"]["enum"],
+                json!(scope_kind_names())
+            );
+        }
+    }
 
     /// Claude Code rejected every query_work and list_agents call while their
     /// array results were sent as structuredContent, which MCP defines as an object.

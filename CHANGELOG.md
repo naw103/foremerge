@@ -55,6 +55,16 @@ changes when they are called out here with a migration note.
 
 ### Changed
 
+- Each of the twelve scope kinds now has a published definition, fixed from
+  1.0: a table in `docs/protocol.md` under "Scope kinds", the MCP `kind`
+  description, the OpenAPI spec and the skill. A path is always `file`, test
+  and configuration files included, because only `file` scopes are compared
+  with what a ChangeSet changed; `test` and `config` name a test or a setting.
+  `api` is an entry point that is called and `contract` is what is sent or
+  emitted across a boundary; `schema` is stored data. No kind was added,
+  removed or renamed, and no stored scope or matching rule changed. A kind may
+  be added in a minor release, so a client reading scopes should accept one
+  it does not know.
 - An MCP tool call with a missing required field, a value outside an enum or a
   value of the wrong type is still refused, and the refusal now says what to
   send: an `INVALID_INPUT` error that names the tool, each field by its path

@@ -601,6 +601,10 @@ components:
       properties:
         kind:
           type: string
+          description: >
+            What sort of thing the scope names; docs/protocol.md#scope-kinds
+            defines each kind. A kind may be added in a minor release, so a
+            client reading scopes should accept a kind it does not know.
           enum: [symbol, api, schema, config, infra, test, migration, env, file, component, contract, domain]
         key:
           type: string
@@ -620,6 +624,10 @@ components:
       properties:
         kind:
           type: string
+          description: >
+            What sort of thing the scope names; docs/protocol.md#scope-kinds
+            defines each kind. A kind may be added in a minor release, so a
+            client reading scopes should accept a kind it does not know.
           enum: [symbol, api, schema, config, infra, test, migration, env, file, component, contract, domain]
         key:
           type: string

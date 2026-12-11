@@ -221,11 +221,45 @@ assessment is stored, linked in the graph, and appended to the event log, so a
 later reader sees not only that two intents overlapped but what was decided and
 why.
 
-The CLI string parser and MCP schema currently recognize these scope kinds:
+### Scope kinds
 
-```text
-symbol api schema config infra test migration env file component contract domain
-```
+The CLI string parser, the MCP schema and the HTTP API recognize these scope
+kinds. Each one names one sort of thing:
+
+| Kind | What it names |
+| --- | --- |
+| `symbol` | A named code construct: a type, function, method or member, written Class::method. |
+| `api` | An entry point that is called: an HTTP route such as POST /orders, an RPC method, an MCP tool or a CLI command. |
+| `schema` | A stored data structure: a table, column, index or persisted document format. |
+| `config` | A configuration setting, by its key, such as services.mail.driver. The file that holds it is a file scope. |
+| `infra` | Build, CI, deployment or runtime infrastructure: a pipeline, container, server or queue. |
+| `test` | A test, suite or fixture, by its name, such as CheckoutTest::refund. The test file is a file scope. |
+| `migration` | A named, ordered change between versions of stored data or a format. |
+| `env` | An environment variable, by its name and never its value. |
+| `file` | A repository-relative file or directory path. Every path is a file scope, tests and configuration files included. |
+| `component` | A unit of implementation larger than one symbol: a module, service, UI component or subsystem, by name. |
+| `contract` | What is sent, received or emitted across a boundary that both sides depend on: a payload, event, message format, protocol, error code or provider interface. |
+| `domain` | A product or feature area that spans components, such as payments. Not a ticket or issue id. |
+
+Where two kinds seem to fit, these rules decide:
+
+- A path is always `file`. The ChangeSet scope check and directory
+  containment read only `file` scopes, so a test file or configuration file
+  declared under another kind covers nothing: it is reported as drift when the
+  intent declares other `file` scopes, and the changed files go unchecked when
+  it declares none. Declare the path as `file` and, when it helps, the test or
+  setting by name as well.
+- `api` is what is called; `contract` is what is sent, received or emitted.
+  A desktop app command is `api` and the event it emits is `contract`; a
+  webhook's route is `api` and its payload is `contract`.
+- `schema` is data at rest; a message in flight is `contract`.
+- An environment variable is `env`, never `config`.
+- The operation is never part of the key. Send it in its own field, or after
+  `=` on the CLI: `file:src/app.rs=modify`, not `file:src/app.rs:modify`.
+
+These meanings are fixed from 1.0. A kind may be added in a minor release; an
+existing kind keeps what it names. A client reading scopes from the API should
+accept a kind it does not know.
 
 Canonical comparison lowercases both kind and key. The stored key spelling is
 retained for display; parsed kinds are normalized to lowercase. CLI, MCP, and

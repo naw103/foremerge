@@ -349,6 +349,10 @@ Supported scope kinds are:
 symbol api schema config infra test migration env file component contract domain
 ```
 
+[Scope kinds](docs/protocol.md#scope-kinds) defines what each one names. A
+path is always `file`, test and configuration files included; `api` is what is
+called and `contract` is what is sent or emitted across a boundary.
+
 Publish the narrowest useful semantic scope. File paths alone miss API,
 configuration, schema, infrastructure, and cross-language collisions.
 
