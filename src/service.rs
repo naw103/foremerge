@@ -548,6 +548,9 @@ impl Foremerge {
                     .collect::<Vec<_>>(),
             ));
         }
+        warnings.extend(operation_in_key_warnings(
+            intent.scopes.iter().map(|claim| &claim.scope),
+        ));
         tx.commit()?;
         let stopped = set_aside.len();
         let assessment_required = related_work.len() > stopped;
@@ -839,6 +842,7 @@ impl Foremerge {
                 }
             }
         }
+        let operation_warnings = operation_in_key_warnings(&request.scopes);
         // IN_PROGRESS is claimable by the owner so that an agent whose work
         // outlasts its lease can renew it. Without this a long task silently
         // loses the very protection it asked for, with no way to hold it.
@@ -998,7 +1002,7 @@ impl Foremerge {
             claims,
             warnings,
             advisory_only: true,
-            scope_warnings,
+            scope_warnings: [scope_warnings, operation_warnings].concat(),
         })
     }
 
@@ -4110,6 +4114,27 @@ fn restated_operation_error(
     )
 }
 
+/// Advisory notes for scope keys that end with an operation, such as
+/// `file:src/app.rs:modify`. Publish accepts such a key, because it is the
+/// declaration that makes a name real, so a mistaken one would otherwise be
+/// stored silently: it never meets `file:src/app.rs`, and the ChangeSet scope
+/// check then reports the path as drift and the key as unmet. A warning, never
+/// a rejection or a rewrite; see [`Scope::trailing_operation`] for what counts.
+fn operation_in_key_warnings<'a>(scopes: impl IntoIterator<Item = &'a Scope>) -> Vec<String> {
+    scopes
+        .into_iter()
+        .filter_map(|scope| {
+            let (key, operation) = scope.trailing_operation()?;
+            Some(format!(
+                "scope `{kind}:{written}` ends with an operation, which is read as part of the key, so it never meets `{kind}:{key}`; declare `{kind}:{key}` with the operation `{operation}` in its own field (on the CLI, `{kind}:{key}={operation}`)",
+                kind = scope.kind,
+                written = scope.key.trim(),
+                operation = operation.as_str(),
+            ))
+        })
+        .collect()
+}
+
 /// Build the caller-facing view of one related intent.
 ///
 /// Everything here is either stored fact or a comparison of two declared
@@ -6658,5 +6683,55 @@ mod tests {
             stopped_work_conflicts_between(&service, &mine.id, &abandoned.id) > 0,
             "the adopter must see the overlap recorded against the work it took on"
         );
+    }
+
+    /// I-010 follow-up. Sixteen GPTree keys were published as
+    /// `file:<path>:modify` and the like, which never meet the path itself.
+    /// Publish and claim name the key that was meant without refusing or
+    /// rewriting it; a symbol method and a plain path stay silent.
+    #[test]
+    fn a_key_ending_with_an_operation_warns_on_publish_and_claim_without_being_rewritten() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = quickwin_agent(&service, "extension-agent");
+        let expected = "scope `file:ChromeExtension/src/content.js:modify` ends with an operation, which is read as part of the key, so it never meets `file:ChromeExtension/src/content.js`; declare `file:ChromeExtension/src/content.js` with the operation `modify` in its own field (on the CLI, `file:ChromeExtension/src/content.js=modify`)";
+
+        let published = quickwin_publish(
+            &service,
+            &agent,
+            "Change the content script",
+            vec![
+                ScopeClaim::new(
+                    Scope::new("file", "ChromeExtension/src/content.js:modify"),
+                    Operation::Modify,
+                ),
+                ScopeClaim::new(Scope::new("symbol", "Cart::remove"), Operation::Modify),
+                ScopeClaim::new(
+                    Scope::new("file", "ChromeExtension/src/background.js"),
+                    Operation::Modify,
+                ),
+            ],
+        );
+        assert_eq!(published.warnings, vec![expected.to_string()]);
+        assert_eq!(
+            published.intent.scopes[0].scope.key,
+            "ChromeExtension/src/content.js:modify"
+        );
+
+        let claimed = service
+            .claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: published.intent.id.clone(),
+                scopes: vec![
+                    Scope::new("file", "ChromeExtension/src/content.js:modify"),
+                    Scope::new("symbol", "Cart::remove"),
+                    Scope::new("file", "ChromeExtension/src/background.js"),
+                ],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        assert_eq!(claimed.claims.len(), 3);
+        assert_eq!(claimed.scope_warnings, vec![expected.to_string()]);
+        assert!(claimed.warnings.is_empty());
     }
 }

@@ -200,7 +200,9 @@ When there is something to say about the intent itself, `data` also carries
 warning that no scope-based conflict can be detected for it, and a `symbol:`
 key such as `CheckoutController.checkout`, whose matching alias
 `symbol:checkout` drops the class, is published with a warning suggesting
-`CheckoutController::checkout`. Neither
+`CheckoutController::checkout`. A key that ends with an operation, such as
+`file:src/app.rs:modify`, is published with a warning naming `file:src/app.rs`
+and the operation to declare instead. None of these
 refuses the publish. See [Protocol](protocol.md#intent-publication).
 
 `related_work` states what overlaps. Deciding what the overlap means is the
@@ -239,12 +241,14 @@ fm_curl \
 
 Claims are always advisory. The response contains `claims`, `warnings` (the
 overlap conflicts), and `"advisory_only": true`, plus `scope_warnings` when a
-claimed `symbol:` key loses its class to canonicalization.
+claimed `symbol:` key loses its class to canonicalization or a claimed key ends
+with an operation.
 
 A claimed scope carries no operation, because the intent already declared one.
 A `key` that ends in `=OPERATION`, such as `PaymentService=replace`, is rejected
 with `400 INVALID_INPUT` rather than claimed as a symbol by that name, and so is
-a `scope` query parameter on `GET /v1/work` written that way. Any other `=` is
+a `scope` query parameter on `GET /v1/work` written that way, unless some intent
+declares that exact scope, which proves it is a real name. Any other `=` is
 part of the key, as in `config:FEATURE=on`.
 
 ## Query work
