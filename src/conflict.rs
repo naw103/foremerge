@@ -500,7 +500,10 @@ fn jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
 const OPAQUE_KINDS: &[&str] = &["env", "migration"];
 
 /// Scope kinds whose keys are file-system paths however they are written.
-const PATH_KINDS: &[&str] = &["file", "test"];
+/// Only `file`: a `test` key names a test, its file being a `file` scope (see
+/// the scope kinds in `docs/protocol.md`), and one written as a path is still
+/// compared as one because it contains `/`.
+const PATH_KINDS: &[&str] = &["file"];
 
 /// Whether the token tier compares this key as a path. Keys of the path kinds
 /// always are, and so is a key of any other kind written with `/`, except a
