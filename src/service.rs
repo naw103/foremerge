@@ -906,9 +906,19 @@ impl Foremerge {
         // IN_PROGRESS is claimable by the owner so that an agent whose work
         // outlasts its lease can renew it. Without this a long task silently
         // loses the very protection it asked for, with no way to hold it.
+        // PROVISIONAL and VALIDATED are claimable for the same reason once a
+        // ChangeSet is out: an agent revising it, or one that adopted it,
+        // must be able to hold its scopes before editing. A claim never moves
+        // those states; editing and publishing again is what revises the work.
         require_state(
             &intent.status,
-            &["INTENT", "CLAIMED", "IN_PROGRESS"],
+            &[
+                "INTENT",
+                "CLAIMED",
+                "IN_PROGRESS",
+                "PROVISIONAL",
+                "VALIDATED",
+            ],
             "claim work",
         )?;
         // A claim or a renewal is activity on the intent, and claiming again

@@ -78,7 +78,7 @@ changes when they are called out here with a migration note.
   it. The wait ends when the intent is committed or discarded, or when its
   owner resumes it (`mark_waiting` with `waiting: false`; CLI:
   `foremerge work resume`; HTTP: `POST /v1/work/{id}/resume`; or a claim on
-  it, before a ChangeSet is published). Nothing ends it on a timer. A person
+  it). Nothing ends it on a timer. A person
   can end a wait whose owner will not return with
   `foremerge work resume INTENT_ID --human`; that records no activity, so
   untouched work then reads as stopped. Every running Foremerge process on a
@@ -128,8 +128,15 @@ changes when they are called out here with a migration note.
   over an intent whose agent has stopped. Adoption was reachable only from the
   CLI, although the MCP setup guide told MCP agents to adopt stopped work
   rather than duplicate it. Both call the same service as
-  `foremerge work adopt`, with the same three gates (an adoptable state, no
-  live claim, an owner silent for two hours) and the same required reason.
+  `foremerge work adopt`, with the same gates (an adoptable state, no live
+  claim, two quiet hours on the intent and its owner, and no waiting mark) and
+  the same required reason. A state outside the adoptable ones is refused with
+  `INVALID_TRANSITION`, the others with `FORBIDDEN` naming the gate.
+- `claim_work` now also renews leases on PROVISIONAL and VALIDATED intents,
+  without changing their status, so an agent that adopted published work, or
+  is revising its own, can claim its scopes before editing. It used to refuse
+  them with `INVALID_TRANSITION`, which left adopted published work with no way
+  to follow the claim-before-editing step.
 
 ### Changed
 
