@@ -763,3 +763,194 @@ fn update_refuses_a_development_build_without_asking_anything() {
     assert_eq!(fs::read(&binary).unwrap(), before);
     assert_eq!(server.connections(), 0, "a refusal needs no network");
 }
+
+fn status(sandbox: &Sandbox, url: &str, extra: &[&str]) -> Output {
+    sandbox
+        .command(foremerge_bin(), url)
+        .arg("--json")
+        .arg("status")
+        .args(extra)
+        .output()
+        .expect("run status")
+}
+
+#[test]
+fn status_adds_the_update_line_only_when_asked() {
+    let sandbox = Sandbox::new();
+    let server = ReleaseServer::latest_only(NEWER_TAG);
+
+    let report = succeeded(&status(&sandbox, &server.url, &[]));
+    assert!(
+        report["data"].get("update_check").is_none(),
+        "status reported a version check nobody asked for: {report}"
+    );
+    let text = sandbox
+        .command(foremerge_bin(), &server.url)
+        .env("FOREMERGE_CHECK_UPDATES", "0")
+        .arg("status")
+        .output()
+        .expect("run status");
+    assert!(text.status.success());
+    assert!(
+        !String::from_utf8_lossy(&text.stdout).contains("\nUpdate\n"),
+        "{}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+    assert_eq!(
+        server.connections(),
+        0,
+        "status connected to the release server without being asked"
+    );
+
+    let report = succeeded(&status(&sandbox, &server.url, &["--check-updates"]));
+    let check = &report["data"]["update_check"];
+    assert_eq!(check["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(check["latest"], NEWER_VERSION);
+    assert_eq!(check["update_available"], true);
+    // The rest of the status report is unchanged.
+    assert!(report["data"]["agents"].is_array(), "{report}");
+
+    // The environment variable opts in as the flag does, here from the cache.
+    let text = sandbox
+        .command(foremerge_bin(), &server.url)
+        .env("FOREMERGE_CHECK_UPDATES", "1")
+        .arg("status")
+        .output()
+        .expect("run status");
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains(&format!(
+            "\nUpdate\n  Foremerge {NEWER_VERSION} is available"
+        )),
+        "{text}"
+    );
+    assert_eq!(server.requests(), vec!["/latest".to_string()]);
+}
+
+/// A process holding `path` open until dropped.
+#[cfg(unix)]
+struct OpenFileHolder(std::process::Child);
+
+#[cfg(unix)]
+impl OpenFileHolder {
+    fn hold(path: &Path) -> Self {
+        use std::io::BufRead;
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3<\"$0\"; echo ready; exec sleep 120")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn holder");
+        // The file is open once the shell says so.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("holder stdout"))
+            .read_line(&mut line)
+            .expect("read holder");
+        assert_eq!(line.trim(), "ready");
+        Self(child)
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OpenFileHolder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
+    let sandbox = Sandbox::new();
+    let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
+        return;
+    };
+    let server = ReleaseServer::start(release.routes(NEWER_TAG, release.published_checksum()));
+    let bin = sandbox.path("tools/bin");
+    let binary = install_copies(&bin);
+    // The sandbox's working directory is not a repository, so its ledger is
+    // .foremerge/state.sqlite3 there. update never opens it, so its contents
+    // do not matter.
+    let database = sandbox.work().join(".foremerge").join("state.sqlite3");
+    fs::create_dir_all(database.parent().expect("ledger directory")).expect("create ledger dir");
+    fs::write(&database, b"not opened by update").expect("write ledger");
+    let database = database.canonicalize().expect("canonical ledger path");
+
+    // Negative control: a ledger nobody holds is named, with no holders and
+    // no step about them.
+    let data = succeeded(
+        &sandbox
+            .isolated(&binary, &server.url)
+            .args(["--json", "update", "--check"])
+            .output()
+            .expect("run update --check"),
+    )["data"]
+        .clone();
+    assert_eq!(data["ledger"], database.display().to_string());
+    assert!(data.get("ledger_holders").is_none(), "{data}");
+    assert!(
+        !data["next_steps"].to_string().contains("ledger at"),
+        "{data}"
+    );
+
+    let holder = OpenFileHolder::hold(&database);
+    let data = succeeded(
+        &sandbox
+            .isolated(&binary, &server.url)
+            .args(["--json", "update", "--check"])
+            .output()
+            .expect("run update --check"),
+    )["data"]
+        .clone();
+    assert_eq!(data["action"], "would_replace", "{data}");
+    let pids: Vec<u64> = data["ledger_holders"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ledger_holders: {data}"))
+        .iter()
+        .filter_map(|holder| holder["pid"].as_u64())
+        .collect();
+    assert!(
+        pids.contains(&u64::from(holder.pid())),
+        "pid {} is missing from {pids:?}",
+        holder.pid()
+    );
+    let steps = data["next_steps"].to_string();
+    assert!(steps.contains(&format!("pid {}", holder.pid())), "{steps}");
+    assert!(
+        steps.contains("Only this repository's ledger was checked"),
+        "{steps}"
+    );
+    assert!(
+        steps.contains("restart every agent client that uses this installation"),
+        "{steps}"
+    );
+    // A pid is not evidence of a version, so the step claims none.
+    assert!(
+        !steps.contains(&format!("running Foremerge {}", env!("CARGO_PKG_VERSION"))),
+        "{steps}"
+    );
+
+    // The real update goes ahead while the ledger is held, and says so.
+    let output = sandbox
+        .isolated(&binary, &server.url)
+        .arg("update")
+        .output()
+        .expect("run update");
+    assert!(
+        output.status.success(),
+        "update refused while the ledger was held: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(&format!("pid {}", holder.pid())), "{text}");
+    assert_eq!(fs::read_to_string(&binary).unwrap(), release.foremerge);
+    drop(holder);
+}

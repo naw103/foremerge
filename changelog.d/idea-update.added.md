@@ -10,8 +10,15 @@
   Cargo build directory is refused. Update then reads each agent client's MCP
   entry in the repository it runs in and says which clients to restart, and
   whether `foremerge setup` must run again because an entry pins a path that
-  is gone or that the upgrade moves. `--check` reports all of this and changes
-  nothing. Update never opens a ledger.
+  is gone or that the upgrade moves. Before replacing anything it also names
+  each process that has the repository's ledger open, in `ledger_holders` and
+  a next step, and says to restart every agent client that uses the
+  installation, since a running session keeps the version it loaded. It checks
+  only that repository's ledger, and does not claim to know what a listed
+  process runs. It warns and goes ahead: replacing the binary does not disturb
+  those processes, and `foremerge ledger migrate` already refuses while the
+  ledger is held. `--check` reports all of this and changes nothing. Update
+  never opens a ledger.
 - `foremerge doctor --check-updates`, or `FOREMERGE_CHECK_UPDATES=1`, asks
   GitHub's releases API whether a newer release exists, reports the answer in
   `update_check` and prints one line about it. It is off by default: without
@@ -20,6 +27,9 @@
   `$XDG_CACHE_HOME/foremerge` or `~/.cache/foremerge` elsewhere on Unix,
   `%LOCALAPPDATA%\foremerge` on Windows), never in a ledger. A check that fails
   prints one line, and doctor reports everything else as before.
+  `foremerge status --check-updates`, or the same variable, adds the same
+  answer to `status`: an `update_check` field with `--json`, and an Update line
+  on the screen. The HTTP and MCP status answers do not change.
 - `FOREMERGE_RELEASES_URL` points both at a mirror, or a test server, instead
   of GitHub: `{url}/latest` answers as GitHub's latest-release endpoint does,
   and `{url}/download/{tag}/{file}` serves the archives and their checksums.

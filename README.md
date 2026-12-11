@@ -151,11 +151,13 @@ To update later, run `foremerge update`. On macOS and Linux it replaces a
 binary from the install script or a release archive in place, once the archive
 matches the SHA-256 published beside it. A cargo or npm install gets the
 command that upgrades it instead, and Windows gets the download link and steps.
-It then names the agent clients to restart and says whether `foremerge setup`
-needs to run again; `foremerge update --check` reports all of that and changes
+It then names the agent clients to restart, says whether `foremerge setup`
+needs to run again, and lists any process that still has this repository's
+ledger open; `foremerge update --check` reports all of that and changes
 nothing. [Upgrading Foremerge](docs/mcp-setup.md#upgrading-foremerge) explains
-why each step matters. `foremerge doctor --check-updates` says whether a newer
-release exists; without that flag, doctor makes no network request.
+why each step matters. `foremerge doctor --check-updates` and
+`foremerge status --check-updates` say whether a newer release exists; without
+that flag, neither makes a network request.
 
 Then, inside the repository you want to coordinate:
 
