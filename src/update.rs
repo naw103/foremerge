@@ -17,6 +17,7 @@
 //! its tool's back would leave that tool's own record of the install wrong.
 
 use crate::integrations::{self, Client, Installation};
+use crate::ledger::{self, HolderCheck};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -842,6 +843,15 @@ pub struct ClientLaunch {
     pub advice: String,
 }
 
+/// A process that had the repository's ledger open when `update` ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerHolder {
+    pub pid: u32,
+    /// The process's command line, where the platform reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
 /// The result of `foremerge update`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateReport {
@@ -873,6 +883,15 @@ pub struct UpdateReport {
     /// Agent clients configured in the repository update ran in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientLaunch>,
+    /// The ledger of the repository update ran in, when one exists there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<String>,
+    /// Processes that had that ledger open, checked before anything was
+    /// replaced. A pid does not show what a process runs: it may be an old
+    /// Foremerge session, or another program such as a database viewer.
+    /// `update` warns about them and does not refuse.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ledger_holders: Vec<LedgerHolder>,
     pub next_steps: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -890,6 +909,9 @@ pub struct UpdateRequest {
     pub start: PathBuf,
     /// The clients to inspect there.
     pub clients: Vec<Client>,
+    /// That repository's ledger, checked for processes holding it open.
+    /// `update` never opens it.
+    pub database: PathBuf,
     /// `--check`: report, change nothing.
     pub dry_run: bool,
 }
@@ -913,6 +935,8 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
         sha256: None,
         files: Vec::new(),
         clients: Vec::new(),
+        ledger: None,
+        ledger_holders: Vec::new(),
         next_steps: Vec::new(),
         warnings: Vec::new(),
     };
@@ -967,6 +991,9 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
         detected.moves_binary,
     );
     report.warnings = other_installations(&installations, &files);
+    // Before anything is replaced, and with no connection of this process's
+    // own to the ledger, so the check cannot see `update` itself.
+    check_ledger(&mut report, &request.database);
 
     match (detected.method, release_target()) {
         (InstallMethod::ReleaseArchive, Some(target)) if cfg!(windows) => {
@@ -1181,6 +1208,43 @@ fn other_installations(installations: &[Installation], files: &[PathBuf]) -> Vec
         .collect()
 }
 
+/// Names the processes that have the repository's ledger open. Replacing the
+/// binary does not disturb them, and a Foremerge session among them keeps the
+/// version it loaded until it restarts. Only this repository's ledger is
+/// checked. A platform that cannot list them gets a warning instead.
+fn check_ledger(report: &mut UpdateReport, database: &Path) {
+    if ledger::ledger_files(database).is_empty() {
+        return;
+    }
+    report.ledger = Some(database.display().to_string());
+    match ledger::holders(database) {
+        HolderCheck::Checked(found) => {
+            report.ledger_holders = found
+                .into_iter()
+                .map(|holder| LedgerHolder {
+                    pid: holder.pid,
+                    command: holder.command,
+                })
+                .collect();
+        }
+        HolderCheck::Unavailable(reason) => report.warnings.push(format!(
+            "Could not check which processes have the ledger at {} open ({reason}). A Foremerge session keeps the version it loaded until it restarts, so restart every agent client that uses this installation.",
+            database.display()
+        )),
+    }
+}
+
+fn describe_holders(holders: &[LedgerHolder]) -> String {
+    holders
+        .iter()
+        .map(|holder| match holder.command.as_deref() {
+            Some(command) => format!("pid {} ({command})", holder.pid),
+            None => format!("pid {}", holder.pid),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn next_steps(report: &UpdateReport, root: &Path, latest: &Version) -> Vec<String> {
     let mut steps = Vec::new();
     match (report.action, report.command.as_deref()) {
@@ -1193,6 +1257,12 @@ fn next_steps(report: &UpdateReport, root: &Path, latest: &Version) -> Vec<Strin
         _ => {}
     }
     steps.extend(report.clients.iter().map(|client| client.advice.clone()));
+    if let (false, Some(database)) = (report.ledger_holders.is_empty(), report.ledger.as_deref()) {
+        steps.push(format!(
+            "These processes have this repository's ledger at {database} open: {}. Only this repository's ledger was checked, and a pid does not show which Foremerge version a process runs, or whether it is Foremerge at all. A Foremerge session keeps the version it loaded until it restarts, so restart every agent client that uses this installation before you rely on {latest}. If a ledger needs migrating, stop the processes holding it first: `foremerge ledger migrate` refuses while any do.",
+            describe_holders(&report.ledger_holders)
+        ));
+    }
     if report.clients.is_empty() {
         steps.push(format!(
             "No agent client configured in {} launches Foremerge. Restart any client session that runs it elsewhere: it keeps the old binary until it relaunches.",

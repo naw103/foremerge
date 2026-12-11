@@ -86,7 +86,9 @@ enum Commands {
     /// by cargo or npm is left to that tool: update prints the command to run.
     /// On Windows it prints the download link and the steps. It then names the
     /// agent clients to restart and says whether `foremerge setup` needs to run
-    /// again. It never opens a ledger, and never replaces a development build.
+    /// again, and names any process that has this repository's ledger open,
+    /// since each keeps the old version until its client restarts it. It never
+    /// opens a ledger, and never replaces a development build.
     Update {
         /// Report what update would do without changing anything.
         #[arg(long)]
@@ -158,7 +160,17 @@ enum Commands {
     /// Export the current semantic dependency graph.
     Graph,
     /// Show what every agent is doing right now on one screen.
-    Status,
+    Status {
+        /// Also say whether a newer release exists, as `doctor --check-updates`
+        /// does. Off by default, because it is a network request; the answer is
+        /// cached for a day. FOREMERGE_CHECK_UPDATES=1 does the same.
+        #[arg(
+            long,
+            env = "FOREMERGE_CHECK_UPDATES",
+            value_parser = clap::builder::FalseyValueParser::new()
+        )]
+        check_updates: bool,
+    },
     /// See a finding in a throwaway sandbox, with nothing to set up.
     ///
     /// Creates a new directory under the system temporary directory holding a
@@ -1439,6 +1451,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 start: cwd.clone(),
                 clients: ClientArg::All.clients(),
                 dry_run: check,
+                database: database.clone(),
             })
             .await?;
             if cli.json {
@@ -2845,13 +2858,29 @@ async fn execute_service(
             serde_json::to_value(service.store().audit_event_chain(page_size)?)?
         }
         Commands::Graph => service.graph()?,
-        Commands::Status => {
+        Commands::Status { check_updates } => {
             let report = service.status()?;
+            // Only on request, as in doctor: the default local workflow makes
+            // no network call. The field is added here, not to StatusReport,
+            // so the HTTP and MCP status answers stay as they are.
+            let update_check = if check_updates {
+                Some(update::check_for_update().await)
+            } else {
+                None
+            };
             if !json_mode {
-                write_stdout_line(render_status(&report).trim_end())?;
+                let mut screen = render_status(&report).trim_end().to_string();
+                if let Some(check) = &update_check {
+                    screen.push_str(&format!("\n\nUpdate\n  {}", check.summary()));
+                }
+                write_stdout_line(&screen)?;
                 return Ok(());
             }
-            serde_json::to_value(report)?
+            let mut value = serde_json::to_value(report)?;
+            if let (Some(check), Some(object)) = (update_check, value.as_object_mut()) {
+                object.insert("update_check".to_string(), serde_json::to_value(check)?);
+            }
+            value
         }
         _ => bail!("unsupported command dispatch"),
     };
