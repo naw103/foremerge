@@ -698,7 +698,10 @@ pub fn render(report: &Report, program: &str) -> String {
         line(&mut out, "To explore it:");
         line(
             &mut out,
-            &format!("  cd {}", shell_quoted(&report.sandbox.join("repo"))),
+            &format!(
+                "  cd {}",
+                crate::integrations::shell_quoted(&report.sandbox.join("repo"))
+            ),
         );
         line(&mut out, &format!("  {program} status"));
         line(&mut out, &format!("  {program} conflicts list"));
@@ -792,45 +795,9 @@ fn wrap(value: &str, first: &str, rest: &str, width: usize) -> String {
     out
 }
 
-/// A path as the user's shell needs it on a `cd` line: as is when it holds
-/// only characters no shell treats specially, and quoted otherwise, with
-/// single quotes on Unix and double quotes on Windows.
-fn shell_quoted(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = text.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, '/' | '.' | '_' | '-' | ':' | '+')
-            || (cfg!(windows) && c == '\\')
-    });
-    if plain {
-        text
-    } else if cfg!(windows) {
-        format!("\"{text}\"")
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_path_the_shell_would_split_is_quoted() {
-        let plain = Path::new("/tmp/foremerge-demo-abc/repo");
-        assert_eq!(shell_quoted(plain), "/tmp/foremerge-demo-abc/repo");
-        if cfg!(windows) {
-            assert_eq!(
-                shell_quoted(Path::new("C:\\Temp Dir\\repo")),
-                "\"C:\\Temp Dir\\repo\""
-            );
-        } else {
-            assert_eq!(
-                shell_quoted(Path::new("/tmp/with space/it's/repo")),
-                "'/tmp/with space/it'\\''s/repo'"
-            );
-        }
-    }
 
     #[test]
     fn a_variable_that_points_git_elsewhere_is_refused_by_name() {
