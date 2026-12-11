@@ -39,7 +39,9 @@ own `-wal` and `-shm` sidecars while the connection is open. So a false answer
 here is trustworthy. A Foremerge tool that answers `Foremerge unavailable: ...`
 is the same situation seen from the MCP server: tell the user the error and its
 remedy, leave the store and the MCP configuration alone, and do not assume other
-agents can see your work. So is a tool that starts failing mid-session with
+agents can see your work. Once the user says it is fixed, call a Foremerge tool
+again: the server retries the store and serves normally once it opens, with no
+restart. Fixing, initializing or migrating the ledger stays the user's job. So is a tool that starts failing mid-session with
 `UNSUPPORTED_SCHEMA` or `LEDGER_REPLACED`: the ledger changed underneath this
 session's server, which stops rather than writing to it.
 

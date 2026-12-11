@@ -260,8 +260,11 @@ changes when they are called out here with a migration note.
   once a second, and the first success serves that request and every later one
   as a server that started ready would. A failed attempt is answered with its
   own code and message, not the startup ones. A retry runs the same steps as
-  startup, so it never creates the default repository store before
-  `foremerge init` and never migrates a ledger. An attempt queued behind
+  startup, so it never migrates a ledger and never creates the default
+  repository store: that ledger is opened only if it exists, so one moved or
+  deleted while the server looks at it is refused with `NOT_INITIALIZED`
+  rather than recreated empty. The skill now tells agents to call a Foremerge
+  tool again once the user says the ledger is fixed. An attempt queued behind
   another process's lock keeps running in the background, but a call waits for
   it at most two seconds and then answers `ERROR`, saying the attempt is still
   waiting; later calls answer at once, and only one attempt runs at a time. The

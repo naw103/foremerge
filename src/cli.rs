@@ -1258,7 +1258,19 @@ fn open_mcp_service(
             return Err(mcp::StoreUnavailable::new(code, reason, &database));
         }
     }
-    open_service(&database, cwd).map_err(|error| {
+    // The default ledger is opened existing-only, so one that disappears
+    // after the check above is refused rather than recreated empty. An
+    // explicit --database keeps `Store::open`'s behavior.
+    let opened = if database_override.is_none() {
+        Store::open_existing(&database).and_then(|store| {
+            let service = Foremerge::new(store);
+            service.bind_repository_cwd(cwd)?;
+            Ok(service)
+        })
+    } else {
+        open_service(&database, cwd)
+    };
+    opened.map_err(|error| {
         mcp::StoreUnavailable::new(error_code(&error), format!("{error:#}"), &database)
     })
 }

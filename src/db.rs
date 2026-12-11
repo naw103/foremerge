@@ -137,6 +137,13 @@ pub struct Store {
     identity: Option<FileIdentity>,
 }
 
+/// Whether opening a ledger may create it when it does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Create {
+    Allowed,
+    Refused,
+}
+
 /// Whether opening a ledger may migrate it to this build's schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Migration {
@@ -162,7 +169,20 @@ impl Store {
     /// busy timeout. A separate read first would wait less long for a lock and
     /// leave a window in which another process could swap in an older ledger.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path, Migration::Refuse)
+        Self::open_with(path, Migration::Refuse, Create::Allowed)
+    }
+
+    /// Open a ledger that must already exist, never creating one.
+    ///
+    /// For the implicit default repository ledger, which only `foremerge
+    /// init` creates. Checking that the file exists and then opening it with
+    /// [`Store::open`] left a window: a ledger moved or deleted in between was
+    /// recreated empty, and the MCP server reported itself ready with no
+    /// history. Here SQLite opens the file without permission to create it,
+    /// so a ledger that vanishes is refused with `NOT_INITIALIZED` however
+    /// late it goes. No directory or file is created either way.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, Migration::Refuse, Create::Refused)
     }
 
     /// Open a ledger and migrate it to this build's schema if it is older.
@@ -172,12 +192,21 @@ impl Store {
     /// a library caller opening a ledger must not migrate it as a side effect
     /// any more than a command may.
     pub(crate) fn open_and_migrate(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path, Migration::Apply)
+        Self::open_with(path, Migration::Apply, Create::Allowed)
     }
 
-    fn open_with(path: impl AsRef<Path>, migration: Migration) -> Result<Self> {
+    fn open_with(path: impl AsRef<Path>, migration: Migration, create: Create) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
+        let not_initialized = || {
+            anyhow::anyhow!(
+                "NOT_INITIALIZED: no Foremerge ledger at {}; run `foremerge init` to create one",
+                path.display()
+            )
+        };
+        if create == Create::Refused && std::fs::symlink_metadata(&path).is_err() {
+            return Err(not_initialized());
+        }
+        if let (Create::Allowed, Some(parent)) = (create, path.parent()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create database directory {}", parent.display()))?;
             #[cfg(unix)]
@@ -193,7 +222,7 @@ impl Store {
         {
             use std::io::ErrorKind;
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            if !path.exists() {
+            if create == Create::Allowed && !path.exists() {
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true).create_new(true).mode(0o600);
                 match options.open(&path) {
@@ -202,7 +231,13 @@ impl Store {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let metadata = std::fs::symlink_metadata(&path)?;
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound && create == Create::Refused => {
+                    return Err(not_initialized());
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 anyhow::bail!(
                     "INVALID_INPUT: database path must be a regular file: {}",
@@ -211,13 +246,27 @@ impl Store {
             }
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-        )
-        .with_context(|| format!("open SQLite database {}", path.display()))?;
+        let flags = match create {
+            Create::Allowed => {
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_FULL_MUTEX
+            }
+            Create::Refused => {
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_FULL_MUTEX
+            }
+        };
+        let conn = match Connection::open_with_flags(&path, flags) {
+            Ok(conn) => conn,
+            // Gone since the check above: refused, never recreated.
+            Err(_) if create == Create::Refused && std::fs::symlink_metadata(&path).is_err() => {
+                return Err(not_initialized());
+            }
+            Err(error) => {
+                return Err(anyhow::Error::from(error)
+                    .context(format!("open SQLite database {}", path.display())));
+            }
+        };
         Self::configure(&conn)?;
         Self::migrate(&conn, migration)?;
         // Only after the schema check: unlike the settings in `configure`, the
@@ -2223,6 +2272,62 @@ mod tests {
             )
             .unwrap();
         assert!(!store.verify_event_chain().unwrap());
+    }
+
+    fn events_in(store: &Store) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Codex review of I-074: the MCP server's default ledger is opened
+    /// existing-only. A missing ledger is refused and nothing is created, not
+    /// even its directory.
+    #[test]
+    fn opening_an_existing_ledger_never_creates_one() {
+        let temp = TempDir::new().unwrap();
+        let database = temp.path().join("foremerge").join("state.sqlite3");
+        let error = Store::open_existing(&database).err().expect("refused");
+        assert!(
+            format!("{error:#}").starts_with("NOT_INITIALIZED:"),
+            "{error:#}"
+        );
+        assert!(!database.exists());
+        assert!(!database.parent().unwrap().exists());
+    }
+
+    /// The race the review reproduced: a ledger moved aside after the server
+    /// checked for it. Opening it existing-only refuses instead of creating a
+    /// fresh empty ledger in its place, and the moved ledger keeps its history.
+    /// Control: the same ledger left in place opens with its history.
+    #[test]
+    fn a_ledger_moved_aside_is_refused_not_recreated() {
+        let temp = TempDir::new().unwrap();
+        let database = temp.path().join("foremerge").join("state.sqlite3");
+        {
+            let store = Store::open(&database).unwrap();
+            let mut conn = store.lock().unwrap();
+            let tx = Store::immediate_tx(&mut conn).unwrap();
+            Store::append_event(&tx, "audit.fixture", "Intent", "int_1", None, &json!({})).unwrap();
+            tx.commit().unwrap();
+        }
+        let before = events_in(&Store::open_existing(&database).unwrap());
+        assert!(
+            before > 0,
+            "control: the ledger in place opens with its history"
+        );
+
+        let aside = temp.path().join("foremerge").join("moved-aside.sqlite3");
+        std::fs::rename(&database, &aside).unwrap();
+        let error = Store::open_existing(&database).err().expect("refused");
+        assert!(
+            format!("{error:#}").starts_with("NOT_INITIALIZED:"),
+            "{error:#}"
+        );
+        assert!(!database.exists(), "nothing was recreated in its place");
+        assert_eq!(events_in(&Store::open_existing(&aside).unwrap()), before);
     }
 
     #[test]
