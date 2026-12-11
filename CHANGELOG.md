@@ -226,24 +226,36 @@ changes when they are called out here with a migration note.
   compared; neither binary is run.
 - `docs/agent-clients.md` has a worktree section: run setup in each worktree,
   do not commit the generated files, and what doctor reports.
-- A failure of Foremerge itself now says how to report it. An MCP tool error
-  with no typed code that does not come from the machine (a file or permission,
-  a locked, read-only or damaged database) or from arguments that did not parse
-  carries `"code": "INTERNAL_ERROR"` and a `defect_report` with a hint and a
-  prefilled GitHub issue link; a `--json` CLI error carries the same
-  `defect_report`, and the CLI prints it to stderr. A server that could not
-  open its store for such a reason adds it to its instructions and tool
-  results. The link names only the Foremerge version, the code, the tool or
-  command, and the OS and architecture, never the error message or anything
-  from the ledger, and nothing is sent unless someone opens it and submits the
-  issue. Refusals and operator states, such as `INVALID_INPUT`, `NOT_FOUND` or
-  `MIGRATION_REQUIRED`, get none. Agents met these failures, worked around them
-  or stopped, and the defect never reached the issue tracker.
+- A failure of Foremerge itself now says how to report it. The error carries a
+  `defect_report` with a hint, a prefilled GitHub issue link and `confirmed`,
+  in MCP tool results, in `--json` CLI errors (the CLI also prints it to
+  stderr), and in the instructions and tool results of a server that could not
+  open its store. A confirmed defect (an `INTERNAL_ERROR`, a panic, or a SQL
+  statement SQLite refused for a reason that is not the file or the machine)
+  has `confirmed: true` and the code `INTERNAL_ERROR` on every one of those
+  surfaces. Any other error with no typed code that does not come from the
+  machine (a file or permission, a locked, read-only or damaged database) or
+  from arguments that did not parse has `confirmed: false`, and its hint says
+  it may be a defect rather than asserting one. Refusals and operator states,
+  such as `INVALID_INPUT`, `NOT_FOUND` or `MIGRATION_REQUIRED`, get none,
+  including when other context wraps them. The link names only the Foremerge
+  version, the code, the tool or command, and the OS and architecture, never
+  the error message or anything from the ledger. Opening it sends those fields
+  to GitHub; submitting the issue publishes it. HTTP API errors, findings
+  `doctor` returns as data, and a panic outside a coordinator task do not
+  carry a report. Agents met these failures, worked around them or stopped,
+  and the defect never reached the issue tracker.
 - The skill tells agents to offer their user that link, and not to file the
   issue themselves.
 
 ### Changed
 
+- A path that is not inside a Git worktree, such as a ChangeSet's
+  `worktree`, is refused with `INVALID_INPUT` naming the path. Before, the CLI
+  reported it as `ERROR` and MCP without a code.
+- A `--json` CLI error for a confirmed Foremerge defect has the code
+  `INTERNAL_ERROR`, as MCP and the JSON API already report it, instead of
+  `ERROR`. So does a server that could not open its store because of one.
 - Each of the twelve scope kinds now has a published definition, fixed from
   1.0: a table in `docs/protocol.md` under "Scope kinds", the MCP `kind`
   description, the OpenAPI spec and the skill. A path is always `file`, test
