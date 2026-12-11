@@ -6889,6 +6889,92 @@ async fn containment_collides_a_destroyed_container_with_work_inside_it() {
     }
 }
 
+/// Publish an intent over the CLI with a summary of the caller's choosing, so a
+/// scope given without `=operation` gets its operation inferred, then claim
+/// and start it.
+fn start_work_with_summary(
+    cwd: &Path,
+    name: &str,
+    summary: &str,
+    scopes: &[&str],
+) -> (String, String) {
+    let agent_id = register_test_agent(cwd, name);
+    let mut args = vec![
+        "intent",
+        "publish",
+        "--agent",
+        agent_id.as_str(),
+        "--task",
+        name,
+        "--summary",
+        summary,
+    ];
+    for scope in scopes {
+        args.extend(["--scope", scope]);
+    }
+    let published = cli_success(cwd, None, args);
+    let intent_id = published["data"]["intent"]["id"]
+        .as_str()
+        .expect("published intent id")
+        .to_string();
+    let first = scopes[0].split('=').next().expect("scope key");
+    claim_test_scope(cwd, &agent_id, &intent_id, first);
+    start_test_work(cwd, &agent_id, &intent_id);
+    (agent_id, intent_id)
+}
+
+/// Codex review of I-002: whether a destroyed class blocks work on one of its
+/// methods must not depend on the order an intent lists its scopes. Each
+/// intent pairs an inferred scope with a declared one, so the asserted
+/// containment (B removes `Ledger`, A modifies `Ledger::post`) shares a scope
+/// pair with an unasserted one (A's `Ledger` over B's `Ledger::post`). In
+/// both orders B's validated ChangeSet is refused; against an unrelated class
+/// the same shapes are accepted.
+#[test]
+fn a_destroyed_class_blocks_acceptance_whatever_the_scope_order() {
+    for (class, expect_blocked) in [("Ledger", true), ("Journal", false)] {
+        let inferred = format!("symbol:{class}::post");
+        let declared = format!("symbol:{class}=remove");
+        for b_scopes in [
+            [inferred.as_str(), declared.as_str()],
+            [declared.as_str(), inferred.as_str()],
+        ] {
+            let repo = create_repo();
+            start_work_with_summary(
+                &repo.root,
+                "poster",
+                "Ledger work",
+                &["symbol:Ledger", "symbol:Ledger::post=modify"],
+            );
+            let (agent_id, intent_id) =
+                start_work_with_summary(&repo.root, "remover", "Ledger work", &b_scopes);
+            fs::write(repo.root.join("removed.txt"), "gone\n").unwrap();
+            git(&repo.root, ["add", "-A"]);
+            git(&repo.root, ["commit", "--quiet", "-m", "remove the type"]);
+            let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+            let changeset_id = changeset["id"].as_str().unwrap().to_string();
+            assert_eq!(
+                validate_with(&repo.root, &changeset_id, "true")["passed"],
+                true
+            );
+            if expect_blocked {
+                let refused = cli_failure(&repo.root, None, ["changeset", "accept", &changeset_id]);
+                assert_eq!(
+                    refused["error"]["code"], "BLOCKING_CONFLICT",
+                    "{class}, scopes {b_scopes:?}: {refused}"
+                );
+            } else {
+                let accepted =
+                    cli_success(&repo.root, None, ["changeset", "accept", &changeset_id]);
+                assert_eq!(
+                    accepted["data"]["status"], "ACCEPTED",
+                    "{class}, scopes {b_scopes:?}: {accepted}"
+                );
+            }
+        }
+    }
+}
+
 /// I-002, negative control: two independent intents whose names share a
 /// string prefix but not a `::` segment or a path segment.
 #[tokio::test]
