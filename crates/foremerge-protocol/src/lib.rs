@@ -795,6 +795,14 @@ pub struct IntentDetail {
     /// already ACCEPTED, COMMITTED or DISCARDED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<BaseDrift>,
+    /// The latest assessment this intent recorded of each related intent,
+    /// with its verdict, action and rationale: what its owner decided, for
+    /// example `waiting`, read back after a context summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assessments: Vec<Assessment>,
+    /// The latest assessment each other intent recorded of this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assessed_by: Vec<Assessment>,
 }
 
 /// An intent's recorded base commit against its owner's worktree `HEAD` now.
@@ -891,10 +899,80 @@ pub struct WorkQuery {
     pub scope: Option<Scope>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Only intents that are neither COMMITTED nor DISCARDED, applied before
+    /// `limit`, so finished work cannot crowd open work out of the result.
+    #[serde(default)]
+    pub open: bool,
 }
 
 fn default_limit() -> usize {
     50
+}
+
+/// What changed for an agent's open work since a cursor: `read_updates`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Updates {
+    /// Oldest first.
+    pub entries: Vec<UpdateEntry>,
+    /// Pass back as `after` to read on from here. Opaque: compare it only for
+    /// equality.
+    pub next_cursor: String,
+    /// True when the read stopped at `limit` or its scan bound before reaching
+    /// the end of the log; read again from `next_cursor`.
+    pub more: bool,
+}
+
+/// One change that touches an agent's open work, made by someone else.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateEntry {
+    /// `conflict`, `conflict_settled`, `message`, `assessed`,
+    /// `related_landed`, `related_discarded` or `adopted`.
+    pub kind: String,
+    pub at: String,
+    pub event_id: String,
+    /// The agent this entry is for.
+    pub agent_id: String,
+    /// That agent's intent it concerns, when it concerns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    /// The other intent involved: the other party, the landed or discarded
+    /// intent, or the intent whose owner assessed this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_intent_id: Option<String>,
+    /// Who made the change, when one agent did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// For a conflict: its severity as detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// For a conflict: its kind, such as `shared_contract`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    /// For `conflict_settled`: RESOLVED, DISMISSED or OVERRIDDEN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The words someone wrote: a message, an assessment's or resolution's
+    /// rationale, or a discard reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For `assessed`: the verdict and action the other owner recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<AssessmentVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<AssessmentAction>,
+    /// For `related_landed`: the accepted or integration commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// One sentence saying what changed, for a person or a context window.
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -124,6 +124,14 @@ paths:
           description: A KIND:KEY semantic scope
           schema:
             type: string
+        - name: open
+          in: query
+          description: >-
+            Only intents that are neither COMMITTED nor DISCARDED, applied
+            before limit.
+          schema:
+            type: boolean
+            default: false
         - name: limit
           in: query
           schema:
@@ -300,6 +308,36 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/agents/{id}/updates:
+    get:
+      operationId: getAgentUpdates
+      summary: Read what other agents changed around an agent's open work
+      description: >-
+        Read-only. Entries come from the event log after the cursor, oldest
+        first, for the agent's intents that are neither COMMITTED nor
+        DISCARDED, leaving out what the agent did itself. The data is an
+        Updates object. Unknown query parameters are refused.
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+        - name: after
+          in: query
+          description: A next_cursor from an earlier read. Omit to read from the agent's registration.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/intents:
     post:
       operationId: publishIntent
@@ -331,7 +369,7 @@ paths:
   /v1/intents/{id}:
     get:
       operationId: getIntent
-      summary: Read one intent, its agent, and current open conflicts
+      summary: Read one intent, its agent, current open conflicts, and assessments
       description: >-
         open_conflicts carries count, ids and as_of_event, the ledger event
         seq the ids were read at. waiting_on_human (a WaitingOnHuman) is set
@@ -342,6 +380,9 @@ paths:
         moved, commits_since_base and, when the intent declares file scopes,
         commits_touching_scopes. It is absent for ACCEPTED, COMMITTED and
         DISCARDED work.
+        assessments holds the latest Assessment this intent recorded of
+        each related intent, and assessed_by the latest each other intent
+        recorded of it; each is omitted when empty.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       responses:
@@ -889,6 +930,54 @@ components:
           type: string
           enum: [proceeding, rescoping, waiting, abandoning]
         created_at: { type: string }
+    Updates:
+      type: object
+      required: [entries, next_cursor, more]
+      properties:
+        entries:
+          type: array
+          items: { $ref: "#/components/schemas/UpdateEntry" }
+        next_cursor:
+          type: string
+          description: Opaque. Pass back as after to read on.
+        more:
+          type: boolean
+          description: True when the read stopped at limit or its scan bound.
+    UpdateEntry:
+      type: object
+      required: [kind, at, event_id, agent_id, summary]
+      properties:
+        kind:
+          type: string
+          enum: [conflict, conflict_settled, message, assessed, related_landed, related_discarded, adopted]
+        at: { type: string }
+        event_id: { type: string }
+        agent_id:
+          type: string
+          description: The agent the entry is for.
+        intent_id: { type: string }
+        other_intent_id: { type: string }
+        other_agent_id: { type: string }
+        conflict_id: { type: string }
+        changeset_id: { type: string }
+        message_id: { type: string }
+        severity: { type: string }
+        conflict_kind: { type: string }
+        scope: { $ref: "#/components/schemas/Scope" }
+        status:
+          type: string
+          enum: [RESOLVED, DISMISSED, OVERRIDDEN]
+        text:
+          type: string
+          description: Words someone wrote, such as a message or a rationale.
+        verdict:
+          type: string
+          enum: [conflicts, compatible, duplicate, depends_on]
+        action:
+          type: string
+          enum: [proceeding, rescoping, waiting, abandoning]
+        commit: { type: string }
+        summary: { type: string }
     RegisterAgentRequest:
       type: object
       required: [name]

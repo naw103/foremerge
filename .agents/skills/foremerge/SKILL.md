@@ -75,6 +75,18 @@ memory. `record_assessment` requires `action` and `claim_work` requires `scopes`
 and a guessed call is refused with `INVALID_INPUT`. That error names each field
 and what it takes; send what it names instead of guessing again.
 
+After a context summary or a resumed session, read your work back before
+editing again: `query_work` with your `agent_id` and `open: true`, `get_intent`
+for each intent (its `assessments` hold what you decided, such as `waiting`),
+and `read_updates` with no cursor for what other agents did since you
+registered.
+
+What other agents change around your work arrives as a second text block on
+your Foremerge calls, and before your next edit through the Claude Code
+plugin's hook: a HIGH conflict their publish created, a message, a conflict of
+yours they resolved, related work that landed. Read it, and stop to act on a
+HIGH conflict or a message before editing further.
+
 This applies before creating or changing any file meant to land in the
 repository, not only code: new files included, build and test output excluded.
 Plans, specs, runbooks, and other documents get the same steps, with `file:`
@@ -186,6 +198,7 @@ foremerge --json changeset show CHANGESET_ID
 foremerge --json changeset attempts CHANGESET_ID
 foremerge --json conflicts detections CONFLICT_ID
 foremerge --json coordinate inbox --agent AGENT_ID
+foremerge --json updates --agent AGENT_ID
 foremerge --json events list
 foremerge --json events audit
 foremerge --json graph
@@ -194,7 +207,7 @@ foremerge work watch
 ```
 
 The corresponding MCP reads are `list_agents`, `get_intent`, `get_changeset`,
-and `status`; prefer them when available.
+`read_updates` and `status`; prefer them when available.
 
 ## MCP tools
 
@@ -204,6 +217,6 @@ The complete lifecycle surface is:
 - `claim_work`, `start_work`, `coordinate_with_agent`, `resolve_conflict`
 - `publish_changeset`, `run_verification`, `accept_changeset`
 - `record_commit`, `discard_work`, `mark_waiting`, `adopt_work`
-- `list_agents`, `get_intent`, `get_changeset`, `status`
+- `list_agents`, `get_intent`, `get_changeset`, `read_updates`, `status`
 
 Do not expose the optional HTTP daemon beyond loopback, treat heuristic suggestions as authoritative architecture, accept stale evidence, delete coordination state, or use Foremerge to bypass ordinary Git review and integration.

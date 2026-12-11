@@ -180,44 +180,59 @@ Named checks are an interface boundary, not a sandbox. They execute with the
 Foremerge process's local permissions. Review them like any other repository
 automation.
 
-## Remind agents that edit without declaring
+## The Claude Code edit hook
 
 Foremerge only sees work that an agent declares, and one agent that skips it
-hides its work from everyone else's conflict check. The Claude Code plugin in
-`plugins/foremerge` ships a `PreToolUse` hook on `Edit`, `Write`, `MultiEdit`
-and `NotebookEdit` that catches this. Hooks run for subagents too. Before an
-edit, the hook asks:
+hides its work from everyone else's conflict check. And an agent that is busy
+editing does not call Foremerge, so it can miss a conflict another agent just
+created with its work. The Claude Code plugin in `plugins/foremerge` ships a
+`PreToolUse` hook on `Edit`, `Write`, `MultiEdit` and `NotebookEdit` for both.
+Hooks run for subagents too. Before an edit, the hook runs:
 
 ```bash
-foremerge --json intent active <file being edited>
+foremerge hook edit
 ```
 
-`intent active` reads the ledger read-only and never creates or migrates one.
-It answers whether an agent registered with that file's worktree has an intent
-that is not ACCEPTED, COMMITTED or DISCARDED. A linked worktree and the main
-checkout are different worktrees, and an agent registered without a worktree
-counts for none. When no agent has, the hook adds a short reminder to the
-agent's context naming `register_agent`, `publish_intent` and the skill's
-coordination steps. It reminds once per session and once per subagent, then
-stays silent.
+which reads Claude Code's hook input on stdin as JSON and adds to the agent's
+context, each only when there is something to say:
+
+- **A reminder**, once per session and once per subagent, to register its own
+  agent and publish its own intent. When no agent registered with the edited
+  file's worktree has an active intent, it says the edit is invisible to every
+  other agent. When some agent has, it says that another agent's intent does
+  not cover this session's or this subagent's work, because Foremerge cannot
+  tell which agent a session is.
+- **Updates**: what other agents changed around this worktree's open work
+  since the last edit, such as a HIGH conflict their publish created, a
+  message, a conflict of yours they resolved, or related work they landed or
+  dropped. It reads them with `foremerge updates` (see
+  [Updates](protocol.md#updates)) at most once every
+  `FOREMERGE_UPDATES_INTERVAL` seconds (default 15) per session and per
+  subagent, and keeps its place between edits.
+
+Both read the ledger read-only and never create or migrate one. A linked
+worktree and the main checkout are different worktrees, and an agent
+registered without a worktree counts for none.
 
 The hook never blocks an edit. It makes no permission decision and exits 0 on
 every path. It prints nothing when `foremerge` is not on `PATH`, when the
-installed release has no `intent active`, when the repository has no Foremerge
-ledger, or when the query cannot answer for any other reason: `intent active`
-then reports `active: null` and the reason in `unavailable`, and still exits 0.
+installed release has no `hook edit`, when the repository has no Foremerge
+ledger, or on any other error. Context added before an edit reaches the agent
+with that edit's result, so it changes what the agent does next, not the edit
+already sent. Edits made through a shell command are outside its matcher, and
+a reminder is not proof that the agent declared anything.
 
-Where work is declared the hook never reminds, so every edit costs one
-`foremerge` process, which runs one `git` process and reads the ledger. After a
-reminder, the session's later edits only check a marker directory under
-`$TMPDIR/foremerge-edit-reminder-<uid>/`.
+Each edit costs one `foremerge` process, which runs one `git` process and
+reads the ledger when it has something to check. Its markers and read
+positions live in a private directory under `$TMPDIR/foremerge-edit-hook-<uid>/`.
 
-To turn it off, set `FOREMERGE_EDIT_REMINDER=off` in the environment Claude Code
-runs hooks with, for example under `env` in `.claude/settings.json`. Disabling
-the plugin removes the hook along with its MCP server and skill, and
-`"disableAllHooks": true` turns off every hook. `foremerge setup` installs no
-hooks, so Codex, Cursor and a Claude Code configured by `foremerge setup claude`
-get no reminder.
+To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` or `FOREMERGE_UPDATES=off`
+in the environment Claude Code runs hooks with, for example under `env` in
+`.claude/settings.json`. Disabling the plugin removes the hook along with its
+MCP server and skill, and `"disableAllHooks": true` turns off every hook.
+`foremerge setup` installs no hooks, so Codex, Cursor and a Claude Code
+configured by `foremerge setup claude` get neither; agents there still receive
+updates with their Foremerge MCP calls.
 
 ## Source clone versus installed binary
 

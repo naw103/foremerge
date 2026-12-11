@@ -23,6 +23,7 @@ pub mod ledger;
 pub mod mcp;
 pub mod model;
 pub mod service;
+mod updates;
 
 pub use db::Store;
 pub use service::Foremerge;

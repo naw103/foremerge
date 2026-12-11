@@ -42,7 +42,7 @@ integrate with ordinary Git or a pull request
 record the integration commit
 ```
 
-The complete lifecycle and core read parity are available through 22 MCP tools:
+The complete lifecycle and core read parity are available through 23 MCP tools:
 
 - `accept_changeset`
 - `adopt_work`
@@ -59,6 +59,7 @@ The complete lifecycle and core read parity are available through 22 MCP tools:
 - `publish_changeset`
 - `publish_intent`
 - `query_work`
+- `read_updates`
 - `record_assessment`
 - `record_commit`
 - `register_agent`
@@ -92,8 +93,10 @@ foremerge mcp
 foremerge checks set|list|remove
 foremerge validation-exclusions show|set
 foremerge agent register|list
-foremerge intent publish|show
+foremerge intent publish|show|active
 foremerge work claim|query|start|adopt|wait|resume|watch|discard
+foremerge updates [--agent <id>]... [PATH] [--after <cursor>] [--limit <n>]
+foremerge hook edit
 foremerge conflicts check|list|detections|resolve
 foremerge changeset publish|show|attempts|validate|accept|commit
 foremerge coordinate send|inbox
@@ -123,6 +126,13 @@ summary: `sandbox`, `sandbox_removed`, `database`, `ignored_options`,
 `verification_policy`, `finding` (`id`, `kind`, `severity`, `scope`,
 `explanation`, `against_agent`), `assessment` (`verdict`, `action`) and
 `acceptance` (`changeset_id`, `accepted`, `code`, `message`).
+
+`intent active [PATH]` says whether an agent registered with the worktree
+holding `PATH` (default `--cwd`) has an intent that is not ACCEPTED,
+COMMITTED or DISCARDED. It reads the ledger read-only, never creates or
+migrates one, and always exits 0: when it cannot answer, `active` is null and
+`unavailable` gives the code and reason. `updates` and `hook edit` are
+described under [Updates](#updates).
 
 `agent list`, `intent show <INTENT_ID>`, `changeset show <CHANGESET_ID>`, and
 `status` have read-only HTTP and MCP equivalents. This keeps agents from
@@ -361,8 +371,11 @@ in their own field.
 
 ## Work queries
 
-Work can be filtered by agent, status, scope, and result limit (default 50, at
-most 500). The scope filter matches on the canonical alias, not the full name:
+Work can be filtered by agent, status, scope, `open`, and result limit
+(default 50, at most 500). `open` keeps only intents that are neither
+COMMITTED nor DISCARDED, and applies before the limit, so an agent's open work
+is never crowded out by its finished work; `query_work` with an `agent_id` and
+`open` lists an agent's own open intents. The scope filter matches on the canonical alias, not the full name:
 an intent matches when one of its declared scopes, or any claim it has ever
 held, reduces to the same alias as the queried scope. Kind and key compare
 case-insensitively, and a symbol key is reduced to `container::member` with
@@ -595,8 +608,97 @@ Agents can send a durable message referencing a conflict or ChangeSet:
 ```
 
 This operation records coordination and provenance. It does not interrupt or
-control the target process; the target discovers the message through its normal
-query loop or client integration.
+control the target process; the target sees the message in its
+[updates](#updates).
+
+## Updates
+
+Everything another agent does around your work is already in the event log:
+a conflict its publish or claim created with your intent, a message it sent
+you, a conflict of yours it resolved or dismissed (over MCP either party may
+resolve a conflict alone), its assessment of your intent, related work it
+accepted, landed or discarded, and an adoption of your intent. `read_updates`
+(MCP), `GET /v1/agents/{id}/updates` and `foremerge updates` read those events
+back for one agent's open intents, oldest first, and leave out what that agent
+did itself.
+
+```json
+{
+  "entries": [
+    {
+      "kind": "conflict",
+      "at": "2026-12-11T20:43:10Z",
+      "event_id": "evt_...",
+      "agent_id": "agt_alpha",
+      "intent_id": "int_alpha",
+      "other_intent_id": "int_beta",
+      "other_agent_id": "agt_beta",
+      "conflict_id": "cfl_...",
+      "severity": "HIGH",
+      "conflict_kind": "destructive_vs_additive",
+      "scope": { "kind": "symbol", "key": "Ledger::append" },
+      "summary": "HIGH destructive_vs_additive conflict cfl_... on symbol:Ledger::append detected against your intent int_alpha with int_beta (agent agt_beta)."
+    }
+  ],
+  "next_cursor": "u1.2401",
+  "more": false
+}
+```
+
+Entry kinds:
+
+| Kind | From | Concerns your intent when |
+| --- | --- | --- |
+| `conflict` | `conflict.detected`, and `conflict.redetected` that reopens a settled conflict | it is a party |
+| `conflict_settled` | `conflict.resolved`, `conflict.dismissed`, `conflict.overridden` | it is a party; `status` says which |
+| `message` | `coordination.sent` | the message is addressed to you |
+| `assessed` | `intent.assessed` | another owner assessed it; `verdict`, `action` and `text` say what they decided |
+| `related_landed` | `changeset.accepted`, `changeset.committed` | it is a party to a conflict with the landed intent, in any status, or either names the other in `depends_on`; `commit` names the commit |
+| `related_discarded` | `work.discarded` | related in the same way |
+| `adopted` | `intent.adopted` | it was yours and another agent took it over |
+
+Each entry carries the ids involved and a one-sentence `summary`; `text` holds
+any words someone wrote, such as a message or a rationale. A redetection that
+only repeats an open conflict is not reported, so a conflict whose severity
+rises on redetection is not reported again either; `check_conflicts` shows its
+current severity.
+
+Reading changes nothing. The cursor is the caller's: pass `next_cursor` back
+as `after` to read on, and reading twice from one cursor returns the same
+entries. `more` is true when a read stopped at `limit` (default 50, at most
+500) or after examining 5,000 events. Without a cursor the read starts where
+the agent registered. Cursors are opaque strings; compare them only for
+equality. An unknown agent is `NOT_FOUND` and a cursor this server did not
+issue is `INVALID_INPUT`.
+
+Agents need not remember to read. Over MCP, every successful tool call that
+names an `agent_id` (or `from_agent_id`) gets the entries that agent has not
+yet been shown in this session as a second text block, after the result's
+own block, which with `structuredContent` stays exactly as before. At most 10
+entries come this way; the block says when there are more. The first such call
+in a session reads from the agent's registration, so after a restart nothing
+is missed.
+
+`foremerge updates` without `--agent` reads for every live agent registered
+with the worktree holding `PATH`. It opens the ledger read-only, never creates
+or migrates one, and adds `agent_ids`, `worktree` and `notice`: the entries
+worth interrupting an agent for (HIGH conflicts, messages, settled conflicts,
+related work landed or discarded, adoption) as text an edit hook can show, or
+null when there are none.
+
+`foremerge hook edit` is the Claude Code PreToolUse hook the plugin runs
+before Edit, Write, MultiEdit and NotebookEdit. It reads the hook input on
+stdin as JSON and adds to the agent's context, each only when there is
+something to say: once per session and once per subagent, a reminder to
+register its own agent and publish its own intent, worded for whether the
+worktree already has declared work, since another agent's intent never covers
+yours; and the `updates` notice, read at most once every
+`FOREMERGE_UPDATES_INTERVAL` seconds (default 15) from where the session last
+read. It never blocks the edit, always exits 0, and prints nothing on any
+error. `FOREMERGE_EDIT_REMINDER=off` and `FOREMERGE_UPDATES=off` turn the two
+parts off. Context added before an edit reaches the agent with that edit's
+result, so it changes what the agent does next, not the edit already sent.
+Edits made through a shell command are outside the hook's matcher.
 
 ## Conflict resolution
 

@@ -121,6 +121,7 @@ The complete MVP MCP tool surface is:
 | `check_conflicts` | Preflight or re-evaluate semantic conflicts |
 | `publish_changeset` | Record implementation, tests, decisions, and Git provenance |
 | `coordinate_with_agent` | Store a durable message for another agent |
+| `read_updates` | Read what other agents changed around your open work |
 | `start_work` | Advance a claimed intent to `IN_PROGRESS` |
 | `resolve_conflict` | Record an audited decision for a durable `cfl_*` finding |
 | `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
@@ -132,7 +133,7 @@ The complete MVP MCP tool surface is:
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and linked blockers |
 | `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
-| `get_intent` | Read one intent, its agent, and current conflicts |
+| `get_intent` | Read one intent, its agent, current conflicts, and assessments |
 | `get_changeset` | Read one ChangeSet and its commit/provenance state |
 | `status` | Read one consistent current coordinator snapshot |
 
@@ -191,7 +192,8 @@ At a useful implementation boundary:
    dependencies, reported tests, decisions, and provenance.
 3. Re-run `check_conflicts`, then call `run_verification` with a trusted check
    name configured by a maintainer.
-4. Re-coordinate high conflicts with `coordinate_with_agent`, then call
+4. Re-coordinate high conflicts with `coordinate_with_agent`; the reply
+   arrives with your next Foremerge call or `read_updates`. Then call
    `resolve_conflict` for the durable decision. Over MCP only a party to the
    conflict may resolve it, after real agreement; name the coordination
    message in the rationale.
@@ -218,6 +220,22 @@ and reads do not. Before a long test run or wait, renew your claims with a
 longer `lease_seconds`, up to 24 hours.
 
 Do not call tools for every keystroke. Foremerge events are semantic boundaries.
+
+What other agents do around your work reaches you without polling: every
+successful call that names your `agent_id` carries, in a second text block,
+the [updates](protocol.md#updates) you have not been shown yet in this
+session, such as a HIGH conflict another agent's publish created with your
+intent, a message, or a conflict of yours the other party resolved. The
+Claude Code plugin's edit hook also shows them before your next edit.
+
+After a context summary or a resumed session you may no longer remember what
+you declared, assessed or agreed, but the ledger does. Before editing again,
+read it back: `query_work` with your `agent_id` and `open: true` for your open
+intents, `get_intent` for each (its `assessments` hold what you decided, for
+example `waiting`, and `assessed_by` what others decided about it), and
+`read_updates` with no cursor for everything others did since you registered.
+A restarted agent that registered again has a new id and cannot claim its
+earlier intents; use `foremerge work adopt` for those.
 
 ## Example tool inputs
 
@@ -287,8 +305,17 @@ operation on both sides can produce a HIGH finding.
 ```
 
 `get_intent` and `get_changeset` both accept the relevant domain `id`.
-`list_agents` and `status` accept `{}`. All four are marked read-only and
-idempotent in MCP annotations and return the same domain shapes as HTTP/CLI.
+`list_agents` and `status` accept `{}`. `read_updates` takes your agent id
+and, to read on, the `next_cursor` of the previous read:
+
+```json
+{"agent_id":"agt_...","after":"u1.2401","limit":50}
+```
+
+It returns `{entries, next_cursor, more}`, the same object as
+`foremerge updates --agent` and `GET /v1/agents/{id}/updates`, and refuses
+arguments it does not take. All five are marked read-only and idempotent in
+MCP annotations and return the same domain shapes as HTTP/CLI.
 
 ### `check_conflicts`
 

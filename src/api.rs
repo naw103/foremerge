@@ -185,6 +185,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/agents/register", post(register_agent))
         .route("/v1/agents", get(list_agents))
         .route("/v1/agents/{id}/inbox", get(inbox))
+        .route("/v1/agents/{id}/updates", get(updates))
         .route("/v1/intents", post(publish_intent))
         .route("/v1/intents/{id}", get(get_intent))
         .route("/v1/claims", post(claim_work))
@@ -478,6 +479,8 @@ struct WorkParams {
     agent_id: Option<String>,
     status: Option<String>,
     scope: Option<String>,
+    #[serde(default)]
+    open: bool,
     limit: Option<usize>,
 }
 
@@ -500,6 +503,7 @@ async fn query_work(
                 agent_id: params.agent_id,
                 status: params.status,
                 scope,
+                open: params.open,
                 limit: params.limit.unwrap_or(50),
             })
         })
@@ -839,6 +843,33 @@ async fn coordinate(
         api_blocking(move || service.coordinate_with_agent_publish_through(request)).await?;
     Ok(success(
         cloud::complete_routed_mutation(&store, attempt).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatesParams {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn updates(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiQuery(params): ApiQuery<UpdatesParams>,
+) -> ApiResult<Updates> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || {
+            service.read_updates(
+                &[id],
+                params.after.as_deref(),
+                params.limit.unwrap_or(crate::updates::DEFAULT_LIMIT),
+            )
+        })
+        .await?,
     ))
 }
 

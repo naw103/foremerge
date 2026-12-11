@@ -2,9 +2,10 @@ use crate::model::*;
 use crate::{Foremerge, cloud};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -92,7 +93,7 @@ Press Ctrl-C to exit.
 
 /// What a server with a working store tells the agent, in the `initialize`
 /// and the `server/discover` result alike.
-const INSTRUCTIONS: &str = "Publish intent and the scopes you will change, declaring what you do to each, before creating or editing any file meant for the repository. publish_intent returns related_work: assess each entry and call record_assessment before changing files. then claim and start work. Claims are advisory. Resolve durable HIGH conflicts, publish a clean ChangeSet, run a trusted named verification check, and accept before ordinary Git integration. Record the landing commit afterward.";
+const INSTRUCTIONS: &str = "Publish intent and the scopes you will change, declaring what you do to each, before creating or editing any file meant for the repository. publish_intent returns related_work: assess each entry and call record_assessment before changing files. then claim and start work. Claims are advisory. Resolve durable HIGH conflicts, publish a clean ChangeSet, run a trusted named verification check, and accept before ordinary Git integration. Record the landing commit afterward. After a context summary or a resumed session, read back your work before editing: query_work with your agent_id and open, get_intent for each, and read_updates.";
 
 /// Why the MCP server is running without its coordination store.
 ///
@@ -615,6 +616,9 @@ fn tool_error(tool: &str, error: &anyhow::Error) -> Value {
 #[derive(Clone, Copy)]
 enum Backend<'a> {
     Ready(&'a Foremerge),
+    /// A working store served to one client session over stdio, which also
+    /// remembers how far it has told each agent about updates.
+    Session(&'a Session),
     Unavailable(&'a StoreUnavailable),
 }
 
@@ -776,6 +780,23 @@ impl Recovery {
     }
 }
 
+/// One stdio server process serves one client session, so what it has
+/// already told each agent can live in the process.
+struct Session {
+    service: Foremerge,
+    /// The next_cursor of the last updates shown to each agent, by agent id.
+    told: Mutex<HashMap<String, String>>,
+}
+
+impl Session {
+    fn new(service: Foremerge) -> Self {
+        Self {
+            service,
+            told: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
 /// Write one line to the server's log, its stderr, which clients keep beside
 /// the session. `eprintln!` panics when the write fails, and a client that
 /// closed the pipe mid-session must cost the line, not the server.
@@ -791,7 +812,7 @@ fn log(line: std::fmt::Arguments<'_>) {
 /// `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA`, because reopening would quietly
 /// move the session onto a different ledger.
 enum State {
-    Ready(Foremerge),
+    Ready(Session),
     Unavailable(Box<Recovery>),
 }
 
@@ -812,12 +833,12 @@ impl State {
             "foremerge mcp: opened the coordination ledger at {}; serving every call normally",
             service.store().path().display()
         ));
-        *self = Self::Ready(service);
+        *self = Self::Ready(Session::new(service));
     }
 
     fn backend(&self) -> Backend<'_> {
         match self {
-            Self::Ready(service) => Backend::Ready(service),
+            Self::Ready(session) => Backend::Session(session),
             Self::Unavailable(recovery) => Backend::Unavailable(recovery.reason()),
         }
     }
@@ -842,7 +863,7 @@ fn reads_store(message: &Value) -> bool {
 }
 
 pub async fn run_stdio(service: Foremerge) -> anyhow::Result<()> {
-    serve_stdio(State::Ready(service)).await
+    serve_stdio(State::Ready(Session::new(service))).await
 }
 
 /// Serve MCP without a store, so the client can still tell the agent why.
@@ -1205,7 +1226,10 @@ async fn respond(backend: Backend<'_>, message: Value) -> Option<Value> {
             "cacheScope": "public"
         })),
         (_, "tools/call") => match backend {
-            Backend::Ready(service) => call_tool(service, params).await,
+            Backend::Ready(service) => call_tool(service, params, None).await,
+            Backend::Session(session) => {
+                call_tool(&session.service, params, Some(&session.told)).await
+            }
             Backend::Unavailable(unavailable) => unavailable.tool_call(&params),
         },
         // `initialize`, `notifications/initialized` and `ping` do not exist in
@@ -1244,7 +1268,7 @@ fn capabilities() -> Value {
 
 fn instructions(backend: Backend<'_>) -> String {
     match backend {
-        Backend::Ready(_) => INSTRUCTIONS.to_string(),
+        Backend::Ready(_) | Backend::Session(_) => INSTRUCTIONS.to_string(),
         Backend::Unavailable(unavailable) => unavailable.instructions(),
     }
 }
@@ -1257,7 +1281,7 @@ fn instructions(backend: Backend<'_>) -> String {
 /// after the fix.
 fn discover(backend: Backend<'_>) -> Value {
     let ttl_ms = match backend {
-        Backend::Ready(_) => CATALOG_TTL_MS,
+        Backend::Ready(_) | Backend::Session(_) => CATALOG_TTL_MS,
         Backend::Unavailable(_) => 0,
     };
     json!({
@@ -1367,7 +1391,25 @@ fn waiting_by_default() -> bool {
     true
 }
 
-async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, String)> {
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadUpdatesToolRequest {
+    agent_id: String,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Updates attached to an ordinary tool result: few enough to read at a
+/// glance, with a pointer to read_updates for the rest.
+const ATTACHED_UPDATES_LIMIT: usize = 10;
+
+async fn call_tool(
+    service: &Foremerge,
+    params: Value,
+    told: Option<&Mutex<HashMap<String, String>>>,
+) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1376,6 +1418,17 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // The agent a call acts for, whose updates ride along with its result.
+    // read_updates is the read itself, so nothing rides along with it.
+    let named_agent = arguments["agent_id"]
+        .as_str()
+        .or_else(|| arguments["from_agent_id"].as_str())
+        .map(str::to_string);
+    let (acting_agent, read_updates_agent) = if name == "read_updates" {
+        (None, named_agent)
+    } else {
+        (named_agent, None)
+    };
     let outcome: anyhow::Result<Value> = match name {
         "approve_conflict_resolution" => {
             let service = service.clone();
@@ -1671,6 +1724,25 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
             })
             .await
         }
+        "read_updates" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<ReadUpdatesToolRequest>("read_updates", arguments).and_then(|request| {
+                    service.read_updates(
+                        std::slice::from_ref(&request.agent_id),
+                        request.after.as_deref(),
+                        request.limit.unwrap_or(crate::updates::DEFAULT_LIMIT),
+                    )
+                })
+            })
+            .await
+            .and_then(|updates| {
+                if let (Some(told), Some(agent)) = (told, read_updates_agent) {
+                    remember_told(told, &agent, &updates.next_cursor);
+                }
+                to_value(updates)
+            })
+        }
         "status" => {
             let service = service.clone();
             mcp_blocking(move || service.status().and_then(to_value)).await
@@ -1678,7 +1750,22 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         _ => return Err((-32602, format!("unknown tool: {name}"))),
     };
     let mut result = match outcome {
-        Ok(value) => tool_result(value, false),
+        Ok(value) => {
+            let subject = acting_agent.or_else(|| {
+                (name == "register_agent")
+                    .then(|| value["id"].as_str().map(str::to_string))
+                    .flatten()
+            });
+            let mut result = tool_result(value, false);
+            if let (Some(told), Some(agent)) = (told, subject) {
+                if let Some(text) = attached_updates(service, told, &agent).await {
+                    if let Some(content) = result["content"].as_array_mut() {
+                        content.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+            }
+            result
+        }
         Err(error) => tool_result(tool_error(name, &error), true),
     };
     // A Cloud-linked repository whose sync needs a person says so on every
@@ -1689,6 +1776,69 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
     }
     Ok(result)
+}
+
+/// Record that `agent` has now been told everything up to `cursor`, unless it
+/// had already been told more.
+fn remember_told(told: &Mutex<HashMap<String, String>>, agent: &str, cursor: &str) {
+    let Ok(mut told) = told.lock() else { return };
+    let newer = match told.get(agent) {
+        Some(previous) => match (
+            crate::updates::decode_cursor(previous),
+            crate::updates::decode_cursor(cursor),
+        ) {
+            (Ok(previous), Ok(next)) => next > previous,
+            _ => true,
+        },
+        None => true,
+    };
+    if newer {
+        told.insert(agent.to_string(), cursor.to_string());
+    }
+}
+
+/// What changed for `agent`'s open work since this session last told it, as
+/// a second text block for the tool result, or None when nothing did. The
+/// first call for an agent reads from its registration. Any failure here is
+/// swallowed: these updates ride along with a call that already succeeded.
+async fn attached_updates(
+    service: &Foremerge,
+    told: &Mutex<HashMap<String, String>>,
+    agent: &str,
+) -> Option<String> {
+    let after = told.lock().ok()?.get(agent).cloned();
+    let service = service.clone();
+    let reader = agent.to_string();
+    let updates = mcp_blocking(move || {
+        service.read_updates(
+            std::slice::from_ref(&reader),
+            after.as_deref(),
+            ATTACHED_UPDATES_LIMIT,
+        )
+    })
+    .await
+    .ok()?;
+    remember_told(told, agent, &updates.next_cursor);
+    if updates.entries.is_empty() {
+        return None;
+    }
+    let mut text = format!("Foremerge updates for {agent} since your last Foremerge call:");
+    for entry in &updates.entries {
+        text.push_str("\n- ");
+        text.push_str(&entry.summary);
+        if let Some(words) = &entry.text {
+            let words: String = words.chars().take(300).collect();
+            text.push_str(&format!(" \"{words}\""));
+        }
+    }
+    if updates.more {
+        text.push_str(&format!(
+            "\nMore: call read_updates with after {}.",
+            updates.next_cursor
+        ));
+    }
+    text.push_str("\nAct on HIGH conflicts and messages before editing further.");
+    Some(text)
 }
 
 async fn mcp_blocking<T, F>(operation: F) -> anyhow::Result<T>
@@ -2179,7 +2329,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "coordinate_with_agent",
             "Coordinate with another agent",
-            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The message is appended to a durable log with status UNREAD; it does not interrupt or control the other agent. No MCP tool reads messages: the recipient reads them with the CLI, foremerge coordinate inbox. Returns the stored message, including its msg_ id.",
+            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The message is stored with status UNREAD; it does not interrupt or control the other agent, who sees it with its next Foremerge call or read_updates, as you see replies. Returns the stored message, including its msg_ id.",
             json!({
                 "from_agent_id": { "type": "string", "description": "Your agent id (agt_...)." },
                 "to_agent_id": { "type": "string", "description": "The recipient's agent id (agt_...), for example the owner of the conflicting intent." },
@@ -2217,7 +2367,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "get_intent",
             "Get an intent",
-            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
+            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), the latest assessment it recorded of each related intent (assessments: verdict, action such as waiting, rationale) and those others recorded of it (assessed_by), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
             json!({ "id": { "type": "string", "minLength": 1, "description": "The intent id (int_...)." } }),
             &["id"],
             true,
@@ -2337,7 +2487,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "query_work",
             "Query active work",
-            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, its claims, its latest ChangeSet (id and full object), the ids of intents that depend on it, and its count of OPEN or COORDINATING conflicts. Results are an array, capped by limit. With no filters it returns intents of every status, including finished ones. Use get_intent when you already have an id, and status for a grouped overview of everything at once.",
+            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, its claims, its latest ChangeSet (id and full object), the ids of intents that depend on it, and its count of OPEN or COORDINATING conflicts. Results are an array, capped by limit. With no filters it returns intents of every status, including finished ones; open drops those. Use get_intent when you already have an id, and status for a grouped overview of everything at once.",
             json!({
                 "agent_id": { "type": "string", "description": "Only intents owned by this agent (agt_...)." },
                 "status": { "type": "string", "description": "Only intents in this lifecycle status: INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED. Case-insensitive." },
@@ -2348,9 +2498,23 @@ pub fn tool_catalog() -> Vec<Value> {
                     "additionalProperties": false,
                     "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments ignoring namespace and case, so unrelated same-named symbols can appear."
                 },
+                "open": { "type": "boolean", "default": false, "description": "Only intents that are neither COMMITTED nor DISCARDED, applied before limit. Use with agent_id to list your own open work." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Maximum number of intents to return, from 1 to 500. Default 50." }
             }),
             &[],
+            true,
+            true,
+        ),
+        tool(
+            "read_updates",
+            "Read updates on your work",
+            "Read what other agents changed around your open intents since a cursor: conflicts they created with your work, messages to you, your conflicts they settled, their assessments of your intents, and related intents accepted, landed or discarded. New entries also arrive with your other Foremerge calls; read here after a context summary (no after) or to page on. Read-only: pass next_cursor back as after; more says whether entries remain. Returns {entries, next_cursor, more}, oldest first; each entry has kind, summary, the ids involved and any text written.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...)." },
+                "after": { "type": "string", "description": "A next_cursor from an earlier read. Omit to read from your registration." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Most entries to return, 1 to 500." }
+            }),
+            &["agent_id"],
             true,
             true,
         ),
@@ -2473,7 +2637,7 @@ pub fn tool_catalog() -> Vec<Value> {
             "status",
             "Read coordinator status",
             &format!(
-                "Get the whole coordination picture in one call, taken from a single consistent read: active agents, intents grouped by lifecycle status, unexpired claims, the OPEN or COORDINATING conflicts someone can act on with both parties named, and ChangeSets grouped by status. Every count is complete, but each list stops at {STATUS_LIST_LIMIT} entries and says how many it left out; COMMITTED and DISCARDED intents are counted, not listed, and conflicts below HIGH between work that has stopped are counted, not listed. wait_cycles lists open intents that are each waiting on the other, the way a stalled negotiation shows up. Read-only and takes no arguments. Use it to orient at the start of a session or before choosing work. Use query_work to filter by agent, status or scope, and get_intent or get_changeset for full detail on one item, including each party's scopes."
+                "Get the whole coordination picture in one call, taken from a single consistent read: active agents, intents grouped by lifecycle status, unexpired claims, the OPEN or COORDINATING conflicts someone can act on with both parties named, and ChangeSets grouped by status. Every count is complete, but each list stops at {STATUS_LIST_LIMIT} entries and says how many it left out; COMMITTED and DISCARDED intents are counted, not listed, and conflicts below HIGH between work that has stopped are counted, not listed. wait_cycles lists open intents that are each waiting on the other, the way a stalled negotiation shows up. Read-only and takes no arguments. Use it to orient at the start of a session or before choosing work; after a summary, read your own work back with query_work (agent_id, open), get_intent and read_updates. Use query_work to filter by agent, status or scope, and get_intent or get_changeset for full detail on one item, including each party's scopes."
             ),
             json!({}),
             &[],
@@ -2656,10 +2820,11 @@ mod tests {
     /// (`mark_waiting` among them) outgrew it and the descriptions had been
     /// tightened where that lost no accuracy. It went to 41,000, again by the
     /// maintainer's decision, for `adopt_work` and the Cloud connector's two
-    /// approval tools, after `resolve_conflict` was tightened.
+    /// approval tools, after `resolve_conflict` was tightened. It went to
+    /// 43,000, by the maintainer's decision again, for `read_updates`.
     #[test]
     fn the_tool_catalogue_stays_within_its_context_budget() {
-        const BUDGET_BYTES: usize = 41_000;
+        const BUDGET_BYTES: usize = 43_000;
         let size = serde_json::to_string(&Value::Array(tool_catalog()))
             .expect("serialize the catalogue")
             .len();
@@ -2750,6 +2915,7 @@ mod tests {
                 "publish_changeset",
                 "publish_intent",
                 "query_work",
+                "read_updates",
                 "record_assessment",
                 "record_commit",
                 "register_agent",
@@ -2805,6 +2971,7 @@ mod tests {
             "get_intent",
             "list_agents",
             "query_work",
+            "read_updates",
             "status",
         ] {
             assert_eq!(named(name)["annotations"]["readOnlyHint"], true);

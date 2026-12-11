@@ -14,9 +14,10 @@ merge. Local-first, deterministic, no cloud account and no API key.
   `register_agent`, `publish_intent`, `claim_work`, `check_conflicts`,
   `publish_changeset`, `run_verification`, `accept_changeset`, `record_commit`,
   and the read tools.
-- An edit reminder: a hook that tells an agent, or a subagent, that edits a
-  worktree with no active intent to declare its work first. It never blocks
-  the edit. See [Edit reminder](#edit-reminder).
+- An edit hook: before an edit it reminds each session and subagent once to
+  declare its own work, and shows what other agents changed around this
+  worktree's open work since the last edit. It never blocks the edit. See
+  [Edit hook](#edit-hook).
 
 ## Installing
 
@@ -85,27 +86,33 @@ is `NOT_INITIALIZED` when the repository has simply never run `foremerge init`.
 The MCP server starts either way and reports the same reason, so a plugin that
 connects is not by itself proof that coordination is active.
 
-## Edit reminder
+## Edit hook
 
-Foremerge only sees work an agent declares. Before every `Edit`, `Write`,
-`MultiEdit` or `NotebookEdit`, the plugin's `hooks/edit-reminder.sh` runs
-`foremerge --json intent active <file>`, a read-only query, to ask whether an
-agent registered with that file's worktree has an active intent. When none has,
-it adds a short reminder to the agent's context naming `register_agent` and
-`publish_intent`, once per session and once per subagent.
+Before every `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, the plugin's
+`hooks/edit-reminder.sh` hands the hook input to `foremerge hook edit`, which
+reads the ledger read-only and adds to the agent's context, only when there is
+something to say:
+
+- once per session and once per subagent, a reminder to register its own
+  agent and publish its own intent with `register_agent` and `publish_intent`;
+- what other agents changed around this worktree's open work since the last
+  edit, such as a HIGH conflict, a message, or related work that landed, read
+  at most once every 15 seconds.
 
 It never blocks or fails an edit. It stays silent when `foremerge` is not on
-`PATH`, when the installed release has no `intent active`, when the repository
-has not run `foremerge init`, and when anything else goes wrong.
+`PATH`, when the installed release has no `hook edit`, when the repository has
+not run `foremerge init`, and when anything else goes wrong.
 
-To turn it off, set `FOREMERGE_EDIT_REMINDER=off` in the environment Claude
-Code runs hooks with, for example:
+To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` or
+`FOREMERGE_UPDATES=off` in the environment Claude Code runs hooks with, for
+example:
 
 ```json
-{ "env": { "FOREMERGE_EDIT_REMINDER": "off" } }
+{ "env": { "FOREMERGE_UPDATES": "off" } }
 ```
 
-in `.claude/settings.json`. Disabling the plugin also removes it.
+in `.claude/settings.json`. `FOREMERGE_UPDATES_INTERVAL` sets the seconds
+between update reads. Disabling the plugin also removes it.
 
 ## Links
 

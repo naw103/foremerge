@@ -67,6 +67,7 @@ The machine-readable form of this contract is
 | `GET` | `/v1/changesets/{id}` | Read one ChangeSet |
 | `GET` | `/v1/changesets/{id}/validation-attempts` | Read all validation attempts |
 | `GET` | `/v1/agents/{id}/inbox` | Read coordination messages for an agent |
+| `GET` | `/v1/agents/{id}/updates` | Read what other agents changed around an agent's open work |
 | `POST` | `/v1/agents/register` | Register an agent session |
 | `POST` | `/v1/intents` | Publish an intent and detect conflicts |
 | `POST` | `/v1/claims` | Make advisory semantic claims |
@@ -289,8 +290,9 @@ fm_curl --get "$FOREMERGE_URL/v1/work" \
   --data-urlencode 'limit=50' | jq .
 ```
 
-All filters are optional. The default limit is 50 and the service clamps it to
-1–500. Each returned item includes the intent, registered agent, recorded
+All filters are optional. `open=true` keeps only intents that are neither
+COMMITTED nor DISCARDED, applied before the limit. The default limit is 50 and
+the service clamps it to 1–500. Each returned item includes the intent, registered agent, recorded
 claims, latest ChangeSet ID and object, reverse dependent intent IDs, and number
 of open or coordinating conflicts.
 
@@ -684,8 +686,19 @@ fm_curl \
   "$FOREMERGE_URL/v1/agents/agt_PAYPAL/inbox" | jq .
 ```
 
-Messages are durable polling state. The MVP does not push them to a running
-agent.
+Messages are durable state, and reading them changes nothing. An agent also
+sees them, with everything else other agents did around its open work, in its
+updates:
+
+```bash
+fm_curl --get "$FOREMERGE_URL/v1/agents/agt_PAYPAL/updates" \
+  --data-urlencode 'after=u1.2401' \
+  --data-urlencode 'limit=50' | jq .
+```
+
+It returns `{entries, next_cursor, more}`; pass `next_cursor` back as `after`
+to read on. Unknown query parameters are refused. See
+[Updates](protocol.md#updates) for the entry kinds.
 
 ## Events
 

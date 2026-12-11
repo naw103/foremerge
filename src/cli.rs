@@ -6,6 +6,7 @@ use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, m
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
+use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -88,6 +89,32 @@ enum Commands {
     /// Claim, query, start, watch, or discard work.
     #[command(subcommand)]
     Work(WorkCommand),
+    /// Hooks an agent client runs. They read the client's hook input on
+    /// stdin, never fail, and print only what the client should show.
+    #[command(subcommand)]
+    Hook(HookCommand),
+    /// Read what changed for open work since a cursor, made by someone else:
+    /// conflicts, messages, settled conflicts, assessments, and related work
+    /// accepted, landed or discarded.
+    ///
+    /// Read-only: it never creates, initializes or migrates a ledger, and
+    /// reading twice from one cursor returns the same entries. Pass the
+    /// returned next_cursor as --after to read on.
+    Updates {
+        /// Read for this agent; repeat for several. Without it, every live
+        /// agent registered with the worktree holding PATH.
+        #[arg(long = "agent")]
+        agent_ids: Vec<String>,
+        /// A file or directory in the worktree whose agents to read for. It
+        /// need not exist yet. Defaults to --cwd.
+        path: Option<PathBuf>,
+        /// A next_cursor from an earlier read. Without it, the read starts
+        /// where the earliest of the agents registered.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Check, list, and resolve intent conflicts.
     #[command(subcommand)]
     Conflicts(ConflictCommand),
@@ -391,6 +418,19 @@ enum AgentCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// A Claude Code PreToolUse hook for Edit, Write, MultiEdit and
+    /// NotebookEdit. It reminds each session and subagent once to declare its
+    /// own work, and shows what other agents changed around this worktree's
+    /// open work since the last edit. It reads the ledger read-only, never
+    /// blocks the edit, always exits 0, and prints nothing unless it has
+    /// something to add. FOREMERGE_EDIT_REMINDER=off and FOREMERGE_UPDATES=off
+    /// turn the two parts off; FOREMERGE_UPDATES_INTERVAL sets how many
+    /// seconds pass between update reads (default 15).
+    Edit,
+}
+
+#[derive(Debug, Subcommand)]
 enum IntentCommand {
     /// Publish intent, scopes, and dependencies; returns pre-code conflicts.
     Publish {
@@ -478,6 +518,10 @@ enum WorkCommand {
         /// Example: symbol:PaymentService
         #[arg(long, value_name = "KIND:KEY", verbatim_doc_comment)]
         scope: Option<String>,
+        /// Only intents that are neither COMMITTED nor DISCARDED, applied
+        /// before --limit.
+        #[arg(long)]
+        open: bool,
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
@@ -940,6 +984,35 @@ async fn execute(cli: Cli) -> Result<Completion> {
     // an edit hook runs it before every write, so it skips that lookup.
     if let Commands::Intent(IntentCommand::Active { path }) = &cli.command {
         let report = active_intent_report(&cwd, path.as_deref(), cli.database.as_deref());
+        emit(cli.json, serde_json::to_value(report)?)?;
+        return Ok(Completion::Normal);
+    }
+    // Never fails and never prints an error: a client hook must not break
+    // the edit it runs before.
+    if let Commands::Hook(HookCommand::Edit) = &cli.command {
+        let mut input = String::new();
+        let _ = io::Read::read_to_string(&mut io::stdin(), &mut input);
+        if let Some(output) = edit_hook(&input, &cwd, cli.database.as_deref()) {
+            let _ = write_stdout_line(&output);
+        }
+        return Ok(Completion::Normal);
+    }
+    // Read-only like `intent active`, and run by the same hook.
+    if let Commands::Updates {
+        agent_ids,
+        path,
+        after,
+        limit,
+    } = &cli.command
+    {
+        let report = updates_report(
+            &cwd,
+            path.as_deref(),
+            cli.database.as_deref(),
+            agent_ids,
+            after.as_deref(),
+            *limit,
+        )?;
         emit(cli.json, serde_json::to_value(report)?)?;
         return Ok(Completion::Normal);
     }
@@ -1700,6 +1773,323 @@ fn find_active_intents(
     Ok(())
 }
 
+/// Whether an environment variable turns a hook part off.
+fn hook_part_off(name: &str) -> bool {
+    matches!(
+        std::env::var(name).unwrap_or_default().as_str(),
+        "0" | "off" | "OFF" | "Off" | "false" | "no"
+    )
+}
+
+/// Keep only characters safe in a file name.
+fn marker_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        .collect()
+}
+
+/// A directory only this user can use, for the hook's per-session markers.
+/// None when one cannot be had safely, and the hook then stays silent.
+fn private_marker_directory() -> Option<PathBuf> {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // The uid of this process, read safely from a file it creates.
+        let probe = base.join(format!(".foremerge-hook-{}", std::process::id()));
+        let uid = fs::File::create(&probe)
+            .and_then(|_| fs::metadata(&probe))
+            .map(|metadata| metadata.uid())
+            .ok();
+        let _ = fs::remove_file(&probe);
+        let uid = uid?;
+        let directory = base.join(format!("foremerge-edit-hook-{uid}"));
+        let _ = fs::DirBuilder::new().mode(0o700).create(&directory);
+        let metadata = fs::symlink_metadata(&directory).ok()?;
+        (metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0)
+            .then_some(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let directory = base.join("foremerge-edit-hook");
+        fs::create_dir_all(&directory).ok()?;
+        Some(directory)
+    }
+}
+
+const REMINDER_UNDECLARED: &str = "Foremerge: no agent registered for this worktree{here} has an active intent, so this edit is invisible to every other agent's conflict check. Before changing files meant for the repository, follow the foremerge skill's 'Coordinate before editing' steps: register_agent with this worktree, publish_intent with the scopes you will change, then claim_work and start_work. If you already declared this work, check that your agent was registered with this worktree. This reminder never blocks the edit and appears once per session.";
+
+const REMINDER_OTHERS_DECLARED: &str = "Foremerge: agents registered for this worktree{here} have open intents, but each agent declares its own work and another agent's intent does not cover yours. If this session or subagent has not registered its own agent and published its own intent, follow the foremerge skill's 'Coordinate before editing' steps before changing more files: register_agent with this worktree, publish_intent with the scopes you will change, then claim_work and start_work. This reminder never blocks the edit and appears once per session and once per subagent.";
+
+/// Answer the Claude Code PreToolUse edit hook: the reminder and the
+/// updates notice, as hook output JSON, or None when there is nothing to say
+/// or anything went wrong.
+fn edit_hook(input: &str, process_cwd: &Path, database: Option<&Path>) -> Option<String> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    if !matches!(
+        input["tool_name"].as_str(),
+        Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+    ) {
+        return None;
+    }
+    let remind = !hook_part_off("FOREMERGE_EDIT_REMINDER");
+    let updates = !hook_part_off("FOREMERGE_UPDATES");
+    if !remind && !updates {
+        return None;
+    }
+    let session = marker_safe(input["session_id"].as_str()?);
+    if session.is_empty() {
+        return None;
+    }
+    let subagent = input["agent_id"]
+        .as_str()
+        .map(marker_safe)
+        .unwrap_or_default();
+    let target = input["tool_input"]["file_path"]
+        .as_str()
+        .or_else(|| input["tool_input"]["notebook_path"].as_str())
+        .map(PathBuf::from);
+    let cwd = input["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| process_cwd.to_path_buf());
+    let markers = private_marker_directory()?;
+    let name = if subagent.is_empty() {
+        session
+    } else {
+        format!("{session}-{subagent}")
+    };
+    let marker = markers.join(&name);
+    let mut context = Vec::<String>::new();
+
+    if remind && !marker.exists() {
+        let report = active_intent_report(&cwd, target.as_deref(), database);
+        if let Some(active) = report.active {
+            // One reminder per marker: create_dir is atomic, so parallel
+            // first edits remind once.
+            if fs::create_dir(&marker).is_ok() {
+                let here = report
+                    .worktree
+                    .as_ref()
+                    .map(|worktree| format!(" ({})", worktree.display()))
+                    .unwrap_or_default();
+                let text = if active {
+                    REMINDER_OTHERS_DECLARED
+                } else {
+                    REMINDER_UNDECLARED
+                };
+                context.push(text.replace("{here}", &here));
+            }
+        }
+    }
+
+    if updates {
+        let interval = std::env::var("FOREMERGE_UPDATES_INTERVAL")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(15);
+        let now = chrono::Utc::now().timestamp();
+        let state = markers.join(format!("{name}.updates"));
+        let previous = fs::read_to_string(&state).unwrap_or_default();
+        let mut fields = previous.split_whitespace();
+        let last = fields
+            .next()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        // A damaged position is dropped rather than refused on every edit:
+        // the read then starts again from the agents' registration.
+        let after = fields
+            .next()
+            .filter(|cursor| crate::updates::decode_cursor(cursor).is_ok())
+            .map(str::to_string);
+        if now - last >= interval {
+            let report = updates_report(
+                &cwd,
+                target.as_deref(),
+                database,
+                &[],
+                after.as_deref(),
+                crate::updates::DEFAULT_LIMIT,
+            );
+            // Recorded on failure too, keeping the old position, so a
+            // repository without a ledger is asked once per interval, not on
+            // every edit.
+            let position = match &report {
+                Ok(report) => Some(report.updates.next_cursor.clone()),
+                Err(_) => after.clone(),
+            };
+            let staged = markers.join(format!("{name}.updates.{}", std::process::id()));
+            let line = format!("{now} {}\n", position.unwrap_or_default());
+            if fs::write(&staged, line).is_ok() {
+                let _ = fs::rename(&staged, &state);
+            }
+            if let Ok(UpdatesReport {
+                notice: Some(notice),
+                ..
+            }) = report
+            {
+                context.push(notice);
+            }
+        }
+    }
+
+    if context.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": context.join("\n\n"),
+        }
+    }))
+    .ok()
+}
+
+/// The answer to `updates`: the read, and whom it was read for.
+#[derive(Debug, serde::Serialize)]
+struct UpdatesReport {
+    #[serde(flatten)]
+    updates: Updates,
+    /// The agents read for, in registration order when found by worktree.
+    agent_ids: Vec<String>,
+    /// The worktree whose agents were read for, when no --agent was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<PathBuf>,
+    /// The entries worth interrupting an agent for, as text an edit hook can
+    /// put in front of it: HIGH conflicts, messages, settled conflicts,
+    /// related work landed or discarded, adoption. Null when there are none.
+    notice: Option<String>,
+}
+
+/// Lines in a hook notice before the rest are counted instead.
+const NOTICE_LINES: usize = 8;
+
+fn updates_notice(updates: &Updates) -> Option<String> {
+    let urgent = updates
+        .entries
+        .iter()
+        .filter(|entry| match entry.kind.as_str() {
+            "conflict" => entry.severity.as_deref() == Some("HIGH"),
+            "message" | "conflict_settled" | "related_landed" | "related_discarded" | "adopted" => {
+                true
+            }
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    if urgent.is_empty() {
+        return None;
+    }
+    let mut notice =
+        "Foremerge: other agents changed things around your open work since you last checked:"
+            .to_string();
+    for entry in urgent.iter().take(NOTICE_LINES) {
+        notice.push_str("\n- ");
+        notice.push_str(&entry.summary);
+        if let Some(words) = &entry.text {
+            let words: String = words.chars().take(200).collect();
+            notice.push_str(&format!(" \"{words}\""));
+        }
+    }
+    if urgent.len() > NOTICE_LINES {
+        notice.push_str(&format!("\n- and {} more.", urgent.len() - NOTICE_LINES));
+    }
+    if updates.more {
+        notice.push_str("\nThere are more updates than fit here.");
+    }
+    notice.push_str(
+        "\nFinish the edit in hand, then read them in full with read_updates and act on any HIGH conflict (check_conflicts, coordinate_with_agent) before editing further. This notice never blocks the edit.",
+    );
+    Some(notice)
+}
+
+fn updates_report(
+    cwd: &Path,
+    path: Option<&Path>,
+    database: Option<&Path>,
+    agent_ids: &[String],
+    after: Option<&str>,
+    limit: usize,
+) -> Result<UpdatesReport> {
+    let target = match path {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => cwd.join(path),
+        None => cwd.to_path_buf(),
+    };
+    let directory = target
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .with_context(|| {
+            format!(
+                "INVALID_INPUT: no existing directory holds {}",
+                target.display()
+            )
+        })?;
+    let (root, common_dir) = worktree_and_common_dir(directory)
+        .map_err(|error| anyhow::anyhow!("NOT_A_REPOSITORY: {error:#}"))?;
+    let root = root.canonicalize().unwrap_or(root);
+    let database = match database {
+        Some(database) if database.is_absolute() => database.to_path_buf(),
+        Some(database) => cwd.join(database),
+        None => common_dir.join("foremerge").join("state.sqlite3"),
+    };
+    let store = Store::open_existing_read_only(&database)?;
+    store.ensure_current_schema()?;
+    crate::service::ensure_ledger_repository(&database, &common_dir)?;
+    let conn = store.lock()?;
+    let (agents, worktree) = if agent_ids.is_empty() {
+        let mut statement = conn.prepare(
+            "SELECT id, worktree, last_seen_at FROM agents WHERE worktree IS NOT NULL
+             ORDER BY registered_at, id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let live = rows
+            .into_iter()
+            .filter(|(_, worktree, last_seen_at)| {
+                let worktree = PathBuf::from(worktree);
+                worktree.canonicalize().unwrap_or(worktree) == root
+                    && !crate::service::is_stale(last_seen_at)
+            })
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>();
+        (live, Some(root))
+    } else {
+        for agent in agent_ids {
+            let known: Option<String> = conn
+                .query_row("SELECT id FROM agents WHERE id = ?1", [agent], |row| {
+                    row.get(0)
+                })
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    error => Err(error),
+                })?;
+            if known.is_none() {
+                bail!("NOT_FOUND: agent {agent}");
+            }
+        }
+        (agent_ids.to_vec(), None)
+    };
+    let tx = conn.unchecked_transaction()?;
+    let updates = crate::updates::collect(&tx, &agents, after, limit)?;
+    drop(tx);
+    let notice = updates_notice(&updates);
+    Ok(UpdatesReport {
+        updates,
+        agent_ids: agents,
+        worktree,
+        notice,
+    })
+}
+
 /// The root of the worktree holding `directory`, and its Git common
 /// directory, from one `git rev-parse`. `git::discover` also reads the branch
 /// and HEAD, which this query has no use for, at three more Git processes on
@@ -1950,11 +2340,13 @@ async fn execute_service(
             agent_id,
             status,
             scope,
+            open,
             limit,
         }) => serde_json::to_value(service.query_work(WorkQuery {
             agent_id,
             status,
             scope: scope.as_deref().map(Scope::parse).transpose()?,
+            open,
             limit,
         })?)?,
         Commands::Work(WorkCommand::Start {
