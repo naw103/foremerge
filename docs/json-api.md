@@ -445,12 +445,12 @@ The response also carries an `open_conflicts` snapshot (count and ids of OPEN
 or COORDINATING conflicts touching the intent at that moment), so an earlier
 publisher learns about conflicts that later publishes created against it.
 
-It also carries `scope_check`, an advisory comparison of the files the
+Its `provenance.scope_check` is an advisory comparison of the files the
 ChangeSet changed, derived from Git, with the intent's declared `file:` scopes:
 `changed_files`, `empty_changeset`, `scope_drift` (changed files no declared
 scope covers), `scope_unmet` (declared scopes nothing changed) and
 `not_checked` (what was not compared, and why). It never refuses the publish or
-gates acceptance. The stored copy is `provenance.scope_check`. See
+gates acceptance, and later reads return the same object. See
 [Scope check](protocol.md#scope-check).
 
 ## Validate a ChangeSet

@@ -784,12 +784,6 @@ pub struct ChangeSet {
     /// later publishes; absent on stored records and other reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_conflicts: Option<OpenConflicts>,
-    /// What this ChangeSet changed compared with the `file:` scopes its
-    /// intent declared. Advisory: it never refuses a publish and never gates
-    /// acceptance. Populated on `publish_changeset` responses; the stored
-    /// copy is `provenance.scope_check`, which every later read returns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_check: Option<ScopeCheck>,
 }
 
 /// The advisory comparison, made at `publish_changeset`, of the paths a
@@ -897,7 +891,7 @@ impl ScopeCheck {
         } else {
             let normalized_changed: Vec<String> = changed
                 .iter()
-                .map(|path| normalize_file_path(path))
+                .map(|path| normalize_git_path(path))
                 .collect();
             let drift = changed
                 .iter()
@@ -927,7 +921,18 @@ impl ScopeCheck {
     }
 }
 
-/// A file path or `file:` scope key in the form the scope check compares.
+/// A path Git reported as changed, in the form the scope check compares: only
+/// lowercased, to match file scopes' case folding. Git already reports every
+/// path from the repository root with `/` separators and no `./` prefix, so
+/// nothing else is rewritten. Whitespace and backslashes are part of the file
+/// name here, so ` a.txt` stays a different file from `a.txt`, and `a\b.rs`
+/// is not `a/b.rs`.
+pub fn normalize_git_path(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// A `file:` scope key, as an agent declared it, in the form the scope check
+/// compares.
 /// Lowercased, because file scopes compare case-insensitively everywhere (see
 /// [`Scope::canonical`]); `\` read as `/`; leading `./` and `/` and trailing
 /// `/` removed. The repository root (`.` or `/`) becomes the empty string.
@@ -1487,6 +1492,44 @@ mod scope_check_tests {
         let check = ScopeCheck::compare(
             &claims(&[("file", "./Src\\Lib.rs")]),
             files(&["src/lib.rs"]),
+        );
+        assert_eq!(check.scope_drift, Some(Vec::new()));
+        assert_eq!(check.scope_unmet, Some(Vec::new()));
+    }
+
+    #[test]
+    fn git_paths_keep_their_whitespace_and_backslashes() {
+        assert_eq!(normalize_git_path(" Allowed.txt"), " allowed.txt");
+        assert_eq!(normalize_git_path("allowed.txt "), "allowed.txt ");
+        assert_eq!(normalize_git_path("src\\lib.rs"), "src\\lib.rs");
+        assert_eq!(normalize_git_path("Src/Lib.rs"), "src/lib.rs");
+    }
+
+    /// Regression: a changed file whose name differs from a declared one only
+    /// by surrounding whitespace is a different file, so it is drift and the
+    /// declared scope stays unmet. Trimming Git's paths used to hide both.
+    #[test]
+    fn a_whitespace_difference_in_a_changed_file_is_drift() {
+        for changed in [" allowed.txt", "allowed.txt ", "\tallowed.txt"] {
+            let check = ScopeCheck::compare(&claims(&[("file", "allowed.txt")]), files(&[changed]));
+            assert_eq!(
+                check.scope_drift,
+                Some(vec![changed.to_string()]),
+                "{changed:?}"
+            );
+            assert_eq!(
+                check.scope_unmet,
+                Some(vec!["file:allowed.txt".to_string()]),
+                "{changed:?}"
+            );
+        }
+        // A backslash in a Git path is part of the name, not a separator.
+        let check = ScopeCheck::compare(&claims(&[("file", "src/")]), files(&["src\\lib.rs"]));
+        assert_eq!(check.scope_drift, Some(vec!["src\\lib.rs".to_string()]));
+        // Control: the ordinary path is covered and meets the scope.
+        let check = ScopeCheck::compare(
+            &claims(&[("file", " Allowed.txt ")]),
+            files(&["allowed.txt"]),
         );
         assert_eq!(check.scope_drift, Some(Vec::new()));
         assert_eq!(check.scope_unmet, Some(Vec::new()));

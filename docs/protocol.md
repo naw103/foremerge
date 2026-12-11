@@ -387,8 +387,10 @@ learns about conflicts that later publishes created against it.
 
 ### Scope check
 
-The publish response also carries `scope_check`, which compares what the
-ChangeSet changed with the `file:` scopes its intent declared:
+The ChangeSet's `provenance.scope_check` compares what the ChangeSet changed
+with the `file:` scopes its intent declared. It is written at publish, so the
+publish response, `get_changeset` and the `changeset.published` event all
+carry the same object, in that one place:
 
 ```json
 "scope_check": {
@@ -415,8 +417,10 @@ ChangeSet changed with the `file:` scopes its intent declared:
   scope covers a path when it is that path or a directory above it on a
   path-segment boundary, so `file:src/` and `file:src` cover `src/a.rs` while
   `file:src/a` does not cover `src/ab.rs`. Paths compare case-insensitively, as
-  file scopes do everywhere, with `\` read as `/` and a leading `./` ignored.
-  Glob characters are compared literally.
+  file scopes do everywhere. A declared key has surrounding whitespace trimmed,
+  `\` read as `/` and a leading `./` ignored; a changed path is compared
+  exactly as Git reports it, so ` a.txt` is not `a.txt` and `a\b.rs` is not
+  `a/b.rs`. Glob characters are compared literally.
 - `scope_unmet` lists declared `file:` scopes, as `file:KEY`, that no changed
   file falls under: what work that stopped halfway looks like from its
   declaration.
@@ -431,10 +435,7 @@ ChangeSet changed with the `file:` scopes its intent declared:
 
 `null` means not computed; an empty list means computed and found nothing. All
 three findings are advisory. They never refuse a publish and never gate
-validation or acceptance. The same object is stored as
-`provenance.scope_check`, so `get_changeset` and the `changeset.published`
-event keep it; the top-level `scope_check` field appears only on the publish
-response.
+validation or acceptance.
 
 Work spread over several commits and published without `base_ref` is measured
 against its last commit only, like `diff_hash`, so pass the fork point as

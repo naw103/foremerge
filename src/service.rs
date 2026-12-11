@@ -1436,7 +1436,6 @@ impl Foremerge {
             created_at: now.clone(),
             updated_at: now.clone(),
             open_conflicts: None,
-            scope_check: None,
         };
         Ok(PreparedChangeSet {
             agent,
@@ -1654,13 +1653,6 @@ impl Foremerge {
         // covering conflicts other agents created since this intent published.
         changeset.open_conflicts = Some(open_conflicts_for_intent(&tx, &intent.id)?);
         tx.commit()?;
-        // Surface the scope check at the top of the response too. The stored
-        // record and the event already carry it as provenance.scope_check.
-        changeset.scope_check = changeset
-            .provenance
-            .get("scope_check")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok());
         Ok(changeset)
     }
 
@@ -4581,7 +4573,6 @@ fn changeset_by_id(conn: &Connection, id: &str) -> Result<ChangeSet> {
                 created_at: row.get(21)?,
                 updated_at: row.get(22)?,
                 open_conflicts: None,
-                scope_check: None,
             })
         },
     )

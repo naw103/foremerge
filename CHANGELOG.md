@@ -13,21 +13,22 @@ changes when they are called out here with a migration note.
 
 - `publish_changeset` (CLI, MCP and `POST /v1/changesets`) now compares what
   the ChangeSet changed with the `file:` scopes its intent declared, and
-  returns the result as `scope_check`. `scope_drift` names changed files that
-  no declared `file:` scope covers, where a scope covers its own path and
-  everything under it as a directory. `scope_unmet` names declared `file:`
-  scopes that nothing changed, the sign of work that stopped halfway.
-  `empty_changeset` says the ChangeSet changed no files at all. The changed
-  files come from Git, not from the request's `files`: the candidate commit's
-  diff against the base `diff_hash` measures, plus uncommitted changes, so a
-  ChangeSet published from a clean worktree is measured by what it committed.
-  All three are findings only. They never refuse a publish and never gate
-  acceptance. Symbol and other non-file scopes are not compared, since they
-  cannot be mapped to files without a language adapter; `not_checked` lists
-  each one, and an intent that declares no `file:` scope gets drift reported as
-  not computed rather than every file flagged. The same object is stored in the
-  ChangeSet's `provenance.scope_check`, so later reads and the
-  `changeset.published` event keep it. No schema change.
+  records the result as `provenance.scope_check`, which the publish response,
+  later reads and the `changeset.published` event all carry. `scope_drift`
+  names changed files that no declared `file:` scope covers, where a scope
+  covers its own path and everything under it as a directory. `scope_unmet`
+  names declared `file:` scopes that nothing changed, the sign of work that
+  stopped halfway. `empty_changeset` says the ChangeSet changed no files at
+  all. The changed files come from Git, not from the request's `files`: the
+  candidate commit's diff against the base `diff_hash` measures, plus
+  uncommitted changes, so a ChangeSet published from a clean worktree is
+  measured by what it committed, and each path is compared exactly as Git
+  reports it, so ` a.txt` is not `a.txt`. All three are findings only. They
+  never refuse a publish and never gate acceptance. Symbol and other non-file
+  scopes are not compared, since they cannot be mapped to files without a
+  language adapter; `not_checked` lists each one, and an intent that declares
+  no `file:` scope gets drift reported as not computed rather than every file
+  flagged. No schema change.
 
 ### Changed
 
