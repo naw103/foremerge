@@ -1,6 +1,75 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Every scope kind Foremerge accepts, with what it names.
+///
+/// This table is the 1.0 vocabulary. Input is checked against it, the MCP
+/// schema's enum is built from it, and a test holds `docs/protocol.md`, the
+/// README, the OpenAPI spec and the skill to it. Adding a kind is additive;
+/// changing what an existing kind names is a breaking change, because agents
+/// that follow the old meaning stop meeting agents that follow the new one.
+///
+/// A path is always `file`, whatever the file holds: `file` is the only kind
+/// the ChangeSet scope check and directory containment read, so a test or
+/// configuration path filed under `test` or `config` covers nothing. It shows
+/// as drift when the intent declares other `file` scopes, and goes unchecked
+/// when it declares none. Those kinds name a test or a setting instead.
+pub const SCOPE_KINDS: &[(&str, &str)] = &[
+    (
+        "symbol",
+        "A named code construct: a type, function, method or member, written Class::method.",
+    ),
+    (
+        "api",
+        "An entry point that is called: an HTTP route such as POST /orders, an RPC method, an MCP tool or a CLI command.",
+    ),
+    (
+        "schema",
+        "A stored data structure: a table, column, index or persisted document format.",
+    ),
+    (
+        "config",
+        "A configuration setting, by its key, such as services.mail.driver. The file that holds it is a file scope.",
+    ),
+    (
+        "infra",
+        "Build, CI, deployment or runtime infrastructure: a pipeline, container, server or queue.",
+    ),
+    (
+        "test",
+        "A test, suite or fixture, by its name, such as CheckoutTest::refund. The test file is a file scope.",
+    ),
+    (
+        "migration",
+        "A named, ordered change between versions of stored data or a format.",
+    ),
+    (
+        "env",
+        "An environment variable, by its name and never its value.",
+    ),
+    (
+        "file",
+        "A repository-relative file or directory path. Every path is a file scope, tests and configuration files included.",
+    ),
+    (
+        "component",
+        "A unit of implementation larger than one symbol: a module, service, UI component or subsystem, by name.",
+    ),
+    (
+        "contract",
+        "What is sent, received or emitted across a boundary that both sides depend on: a payload, event, message format, protocol, error code or provider interface.",
+    ),
+    (
+        "domain",
+        "A product or feature area that spans components, such as payments. Not a ticket or issue id.",
+    ),
+];
+
+/// The names in [`SCOPE_KINDS`], in its order.
+pub fn scope_kind_names() -> Vec<&'static str> {
+    SCOPE_KINDS.iter().map(|(name, _)| *name).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Scope {
     pub kind: String,
@@ -25,24 +94,10 @@ impl Scope {
             anyhow::bail!("INVALID_INPUT: invalid scope '{value}'; kind and key must be non-empty");
         }
         let kind = kind.trim().to_lowercase();
-        const VALID: &[&str] = &[
-            "symbol",
-            "api",
-            "schema",
-            "config",
-            "infra",
-            "test",
-            "migration",
-            "env",
-            "file",
-            "component",
-            "contract",
-            "domain",
-        ];
-        if !VALID.contains(&kind.as_str()) {
+        if !SCOPE_KINDS.iter().any(|(name, _)| *name == kind) {
             anyhow::bail!(
                 "INVALID_INPUT: unknown scope kind '{kind}'; use one of {}",
-                VALID.join(", ")
+                scope_kind_names().join(", ")
             );
         }
         Ok(Self::new(kind, key.trim()))
@@ -1367,6 +1422,145 @@ pub fn empty_object() -> Value {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    fn read_repo_file(path: &str) -> String {
+        let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        std::fs::read_to_string(&full)
+            .unwrap_or_else(|error| panic!("read {}: {error}", full.display()))
+    }
+
+    /// The kind list is frozen at 1.0, so the order and set are pinned: a kind
+    /// added later goes on the end and an existing one is never renamed.
+    #[test]
+    fn the_scope_kinds_are_the_frozen_twelve() {
+        assert_eq!(
+            scope_kind_names(),
+            [
+                "symbol",
+                "api",
+                "schema",
+                "config",
+                "infra",
+                "test",
+                "migration",
+                "env",
+                "file",
+                "component",
+                "contract",
+                "domain",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_scope_kind_parses_and_an_unknown_one_names_them_all() {
+        for name in scope_kind_names() {
+            let scope = Scope::parse(&format!("{}:key", name.to_uppercase())).unwrap();
+            assert_eq!(scope.kind, name);
+        }
+        let rejected = Scope::parse("event:order.created").unwrap_err().to_string();
+        assert!(
+            rejected.contains("unknown scope kind 'event'"),
+            "{rejected}"
+        );
+        assert!(
+            rejected.contains(&scope_kind_names().join(", ")),
+            "{rejected}"
+        );
+    }
+
+    /// Agents read the definitions in protocol.md and the skill, and clients
+    /// read the enum in the README and the OpenAPI spec. Each must say the
+    /// same thing as the table the parser checks.
+    #[test]
+    fn every_published_kind_list_matches_the_definitions() {
+        let protocol = read_repo_file("docs/protocol.md");
+        for (name, definition) in SCOPE_KINDS {
+            let row = format!("| `{name}` | {definition} |");
+            assert!(
+                protocol.contains(&row),
+                "docs/protocol.md must define `{name}` exactly as SCOPE_KINDS does: {row}"
+            );
+        }
+
+        let names = scope_kind_names();
+        let readme = read_repo_file("README.md");
+        assert!(
+            readme.contains(&format!("```text\n{}\n```", names.join(" "))),
+            "README.md must list exactly the scope kinds, in order"
+        );
+
+        // The enum must be the live `enum:` of each schema's `kind` property,
+        // not merely text somewhere in the file, such as a comment.
+        let openapi = read_repo_file("docs/openapi.yaml");
+        let enum_line = format!("enum: [{}]", names.join(", "));
+        for schema in ["Scope", "ScopeClaim"] {
+            let kind_lines = openapi_property_lines(&openapi, schema, "kind");
+            assert!(
+                kind_lines.iter().any(|line| line.trim() == enum_line),
+                "docs/openapi.yaml {schema}.kind must carry `{enum_line}`"
+            );
+        }
+
+        // The tie-break rules are part of the vocabulary: rewording one
+        // changes what a kind names, so each must stay as written in both
+        // the protocol and the skill agents read.
+        for rule in [
+            "- A path is always `file`.",
+            "- `api` is what is called; `contract` is what is sent, received or emitted.",
+            "- `schema` is data at rest; a message in flight is `contract`.",
+            "- An environment variable is `env`, never `config`.",
+            "- The operation is never part of the key.",
+        ] {
+            assert!(
+                protocol.contains(rule),
+                "docs/protocol.md must keep the rule: {rule}"
+            );
+        }
+        let skill = read_repo_file(".codex/skills/foremerge/SKILL.md");
+        for rule in [
+            "- A path is always `file`, test and configuration files included.",
+            "`api` is an entry point that is called",
+            "`contract` is what is sent, received or emitted across a boundary",
+            "`schema` is stored data",
+            "`config` is a setting by its key, `env` an environment variable by its name (never its value), `test` a test by its name.",
+            "- The operation never goes in the key",
+        ] {
+            assert!(skill.contains(rule), "the skill must keep the rule: {rule}");
+        }
+        for name in names {
+            assert!(
+                skill.contains(&format!("`{name}`")),
+                "the skill must say when to use `{name}`"
+            );
+        }
+    }
+
+    /// The lines of one property of one component schema in the OpenAPI
+    /// file, read by indentation: schemas sit at four spaces, their
+    /// properties at eight.
+    fn openapi_property_lines<'a>(spec: &'a str, schema: &str, property: &str) -> Vec<&'a str> {
+        let schema_header = format!("    {schema}:");
+        let property_header = format!("        {property}:");
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let mut lines = spec.lines().skip_while(|line| *line != schema_header);
+        assert!(
+            lines.next().is_some(),
+            "docs/openapi.yaml has no schema {schema}"
+        );
+        let block: Vec<&str> = lines
+            .take_while(|line| line.trim().is_empty() || indent(line) > 4)
+            .collect();
+        let mut property_lines = block.iter().skip_while(|line| **line != property_header);
+        assert!(
+            property_lines.next().is_some(),
+            "docs/openapi.yaml {schema} has no property {property}"
+        );
+        property_lines
+            .take_while(|line| line.trim().is_empty() || indent(line) > 8)
+            .copied()
+            .collect()
+    }
 
     #[test]
     fn a_namespaced_symbol_and_a_bare_one_are_the_same_scope() {

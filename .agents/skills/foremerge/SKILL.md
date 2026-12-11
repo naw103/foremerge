@@ -95,7 +95,16 @@ publish for it, or tell it to, and put the agent and intent ids in its
 instructions. One undeclared participant hides its work from everyone else's
 publish, so two agents can build the same change at once with neither warned.
 
-Prefer semantic scopes such as `symbol:PaymentService`, `api:/payments`, `schema:billing.payments`, or `contract:payments.provider`; file scopes are weaker evidence.
+Prefer semantic scopes such as `symbol:PaymentService`, `api:POST /payments`, `schema:billing.payments`, or `contract:payments.provider`; file scopes are weaker evidence of a collision, so declare a file scope as well, not instead.
+
+Pick the kind by what the key names:
+
+- A path is always `file`, test and configuration files included. Only `file` scopes are compared with what a ChangeSet changed, so a path under any other kind covers nothing: it shows as drift beside your other `file` scopes, or goes unchecked when you declare none.
+- `api` is an entry point that is called (an HTTP route, RPC method, MCP tool or CLI command); `contract` is what is sent, received or emitted across a boundary (a payload, event, protocol or error code). A command is `api`; the event it emits is `contract`.
+- `schema` is stored data (a table, column or persisted format); a message in flight is `contract`.
+- `config` is a setting by its key, `env` an environment variable by its name (never its value), `test` a test by its name.
+- `symbol` is one code construct; `component` a larger unit by name; `domain` a feature area, never a ticket id; `infra` build, CI or deployment; `migration` an ordered data change.
+- The operation never goes in the key: `file:src/app.rs=modify`, not `file:src/app.rs:modify`.
 
 Write a method as `symbol:Class::method`. A dot reads as a namespace separator, so the matching alias of `symbol:Class.method` is `symbol:method`: its claims and work queries never meet `symbol:Class::method`.
 
