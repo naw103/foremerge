@@ -912,49 +912,7 @@ impl Foremerge {
     /// Every assessment this intent has recorded, oldest first.
     pub fn list_assessments(&self, intent_id: &str) -> Result<Vec<Assessment>> {
         let conn = self.store.lock()?;
-        let mut statement = conn.prepare(
-            "SELECT id, agent_id, intent_id, related_intent_id, verdict, rationale, action,
-                    created_at FROM assessments WHERE intent_id = ?1 ORDER BY created_at, id",
-        )?;
-        let rows = statement
-            .query_map([intent_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(
-                |(
-                    id,
-                    agent_id,
-                    intent_id,
-                    related_intent_id,
-                    verdict,
-                    rationale,
-                    action,
-                    created_at,
-                )| {
-                    Ok(Assessment {
-                        id,
-                        agent_id,
-                        intent_id,
-                        related_intent_id,
-                        verdict: serde_json::from_value(json!(verdict))?,
-                        rationale,
-                        action: serde_json::from_value(json!(action))?,
-                        created_at,
-                    })
-                },
-            )
-            .collect()
+        assessments_where(&conn, "intent_id", intent_id)
     }
 
     pub fn claim_work(&self, mut request: ClaimWorkRequest) -> Result<ClaimOutcome> {
@@ -1345,6 +1303,9 @@ impl Foremerge {
         if let Some(status) = query.status {
             bindings.push(status.to_uppercase().into());
             sql.push_str(&format!(" AND i.status = ?{}", bindings.len()));
+        }
+        if query.open {
+            sql.push_str(" AND i.status NOT IN ('COMMITTED', 'DISCARDED')");
         }
         if let Some(scope) = query.scope {
             bindings.push(scope.canonical().into());
@@ -3822,6 +3783,26 @@ impl Foremerge {
         Ok(messages)
     }
 
+    /// What changed for these agents' open intents after `after`, made by
+    /// someone else: conflicts, messages, settled conflicts, assessments,
+    /// related work landing or dropped, adoption. Read-only: the cursor is
+    /// the caller's to keep.
+    pub fn read_updates(
+        &self,
+        agent_ids: &[String],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Updates> {
+        let mut conn = self.store.lock()?;
+        let tx = conn.transaction()?;
+        for agent in agent_ids {
+            agent_by_id(&tx, agent)?;
+        }
+        let updates = crate::updates::collect(&tx, agent_ids, after, limit)?;
+        drop(tx);
+        Ok(updates)
+    }
+
     pub fn get_intent(&self, intent_id: &str) -> Result<Intent> {
         let conn = self.store.lock()?;
         intent_by_id(&conn, intent_id)
@@ -4741,6 +4722,69 @@ fn require_dependency_ancestry(
             "UNSATISFIED_DEPENDENCY: accepted ref for {intent} is not in the candidate ancestry; if that work landed through a squash or rebase merge, record its landing commit with record_commit and build on that commit"
         ),
     }
+}
+
+/// Assessments whose `column` (`intent_id` or `related_intent_id`) is
+/// `intent_id`, oldest first.
+fn assessments_where(conn: &Connection, column: &str, intent_id: &str) -> Result<Vec<Assessment>> {
+    debug_assert!(matches!(column, "intent_id" | "related_intent_id"));
+    let mut statement = conn.prepare(&format!(
+        "SELECT id, agent_id, intent_id, related_intent_id, verdict, rationale, action,
+                created_at FROM assessments WHERE {column} = ?1 ORDER BY created_at, id"
+    ))?;
+    let rows = statement
+        .query_map([intent_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                agent_id,
+                intent_id,
+                related_intent_id,
+                verdict,
+                rationale,
+                action,
+                created_at,
+            )| {
+                Ok(Assessment {
+                    id,
+                    agent_id,
+                    intent_id,
+                    related_intent_id,
+                    verdict: serde_json::from_value(json!(verdict))?,
+                    rationale,
+                    action: serde_json::from_value(json!(action))?,
+                    created_at,
+                })
+            },
+        )
+        .collect()
+}
+
+/// Keep the newest assessment for each pair of intents, oldest pair first.
+/// Each `record_assessment` appends, so the newest one is what was decided.
+fn latest_per_pair(assessments: Vec<Assessment>) -> Vec<Assessment> {
+    let mut latest: Vec<Assessment> = Vec::new();
+    for assessment in assessments {
+        latest.retain(|kept| {
+            kept.intent_id != assessment.intent_id
+                || kept.related_intent_id != assessment.related_intent_id
+        });
+        latest.push(assessment);
+    }
+    latest
 }
 
 fn open_conflicts_for_intent(conn: &Connection, intent_id: &str) -> Result<OpenConflicts> {
@@ -6011,7 +6055,7 @@ fn conflict_is_recorded(conn: &Connection, finding: &Conflict) -> Result<bool> {
 /// A timestamp that will not parse reads as *not* stale: refusing a handover on
 /// a damaged row costs an operator a message, while granting one takes an
 /// agent's work away.
-fn is_stale(last_seen_at: &str) -> bool {
+pub(crate) fn is_stale(last_seen_at: &str) -> bool {
     DateTime::parse_from_rfc3339(last_seen_at)
         .map(|seen| {
             Utc::now().signed_duration_since(seen).num_seconds() > AGENT_STALE_AFTER_SECONDS
@@ -6179,6 +6223,8 @@ fn intent_detail(conn: &Connection, intent_id: &str) -> Result<IntentDetail> {
         // Needs Git, so callers holding the store lock leave it out;
         // `show_intent` fills it in after releasing the lock.
         base: None,
+        assessments: latest_per_pair(assessments_where(conn, "intent_id", intent_id)?),
+        assessed_by: latest_per_pair(assessments_where(conn, "related_intent_id", intent_id)?),
     })
 }
 
@@ -7876,6 +7922,85 @@ mod tests {
     /// handover leaves behind rather than only its return value. A handover
     /// that completes and leaves the intent reading as stranded under a new
     /// owner, or a graph still naming the old one, has not rescued anything.
+    /// The previous owner of adopted work hears that it is no longer its own;
+    /// the adopter, who did it, hears nothing.
+    #[test]
+    fn adoption_is_an_update_for_the_previous_owner_only() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+        };
+        let owner = register("owner");
+        let rescuer = register("rescuer");
+        let intent = service
+            .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                agent_id: owner.id.clone(),
+                task_id: None,
+                task: "rescue".into(),
+                summary: "Add a greeting helper".into(),
+                rationale: None,
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("symbol", "Greeter::greet"),
+                    Operation::Modify,
+                )],
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent;
+        let long_ago =
+            (Utc::now() - chrono::Duration::seconds(AGENT_STALE_AFTER_SECONDS * 2)).to_rfc3339();
+        {
+            let conn = service.store.lock().unwrap();
+            conn.execute(
+                "UPDATE agents SET last_seen_at = ?1 WHERE id = ?2",
+                params![long_ago, owner.id],
+            )
+            .unwrap();
+            // Liveness is per intent, so the work itself has to be old too.
+            conn.execute(
+                "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+                params![long_ago, intent.id],
+            )
+            .unwrap();
+        }
+        let before = service
+            .read_updates(std::slice::from_ref(&owner.id), None, 50)
+            .unwrap();
+        assert!(before.entries.is_empty(), "{:?}", before.entries);
+        service
+            .adopt_intent(&rescuer.id, &intent.id, "owner stopped", false)
+            .unwrap();
+        let after = service
+            .read_updates(
+                std::slice::from_ref(&owner.id),
+                Some(&before.next_cursor),
+                50,
+            )
+            .unwrap();
+        assert_eq!(after.entries.len(), 1, "{:?}", after.entries);
+        assert_eq!(after.entries[0].kind, "adopted");
+        assert_eq!(
+            after.entries[0].intent_id.as_deref(),
+            Some(intent.id.as_str())
+        );
+        assert_eq!(after.entries[0].text.as_deref(), Some("owner stopped"));
+        let adopter = service
+            .read_updates(std::slice::from_ref(&rescuer.id), None, 50)
+            .unwrap();
+        assert!(adopter.entries.is_empty(), "{:?}", adopter.entries);
+    }
+
     #[test]
     fn adopting_a_stranded_intent_leaves_it_owned_live_and_projected() {
         let service = Foremerge::new(Store::in_memory().unwrap());

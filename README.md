@@ -472,6 +472,7 @@ adapters over the same database.
 | `check_conflicts` | Check a published or provisional intent before code changes |
 | `publish_changeset` | Record implementation, tests, decisions, and Git provenance |
 | `coordinate_with_agent` | Send a durable message linked to a conflict or ChangeSet |
+| `read_updates` | Read what other agents changed around your open work since a cursor |
 | `start_work` | Advance claimed work into implementation |
 | `resolve_conflict` | Record an audited resolution for a durable conflict |
 | `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
@@ -483,7 +484,7 @@ adapters over the same database.
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and blockers |
 | `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
-| `get_intent` | Read one intent and current conflict snapshot |
+| `get_intent` | Read one intent, its current conflicts, and the assessments recorded on it |
 | `get_changeset` | Read one ChangeSet and Git/provenance state |
 | `status` | Read one consistent coordinator status snapshot |
 
@@ -583,7 +584,7 @@ repository is linked nothing is sent anywhere. See the
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
 | [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, and Cursor discover the skill and MCP server? |
-| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 22 lifecycle/read tools? |
+| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 23 lifecycle/read tools? |
 | [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |

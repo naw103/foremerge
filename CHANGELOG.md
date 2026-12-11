@@ -250,15 +250,32 @@ changes when they are called out here with a migration note.
 - The Claude Code plugin reminds an agent that edits with no active intent.
   Detection only sees declared work, and an agent that skips declaring hides
   its work from everyone else: on Oct 24 one Claude session did, briefed
+- Agents now hear what other agents change around their work without
+  polling. `read_updates` (MCP), `GET /v1/agents/{id}/updates` and
+  `foremerge updates` read, from the event log after a cursor, what others
+  did around an agent's open intents: a conflict their publish or claim
+  created with it, a message, a conflict of its own they resolved or
+  dismissed (either party can resolve alone over MCP), their assessment of
+  it, related work accepted, landed or discarded, and adoption of its intent.
+  It leaves out the agent's own actions, writes nothing, and pages with an
+  opaque `next_cursor`. Over MCP the entries an agent has not yet been shown
+  in the session also arrive as a second text block on every successful call
+  that names its `agent_id`; the result's own block and `structuredContent`
+  are unchanged. No schema change.
+- The Claude Code plugin ships a `PreToolUse` hook on `Edit`, `Write`,
+  `MultiEdit` and `NotebookEdit`, which also runs for subagents, through the
+  new `foremerge hook edit`. It reminds each session and each subagent once
+  to register its own agent and publish its own intent, worded for whether
+  the worktree already has declared work, since another agent's intent never
+  covers yours: on Oct 24 a Claude session that skipped declaring briefed
   subagents that never heard of Foremerge, and an issue was implemented twice
-  in parallel. A `PreToolUse` hook on `Edit`, `Write`, `MultiEdit` and
-  `NotebookEdit`, which also runs for subagents, asks whether an agent
-  registered with the edited file's worktree has an active intent. When none
-  has, it adds a reminder naming `register_agent` and `publish_intent` to the
-  agent's context, once per session and once per subagent. It never blocks the
-  edit: it makes no permission decision, exits 0 on every path, and stays
-  silent without `foremerge` on `PATH`, in a repository without a ledger, or on
-  any error. `FOREMERGE_EDIT_REMINDER=off` turns it off. `foremerge setup`
+  in parallel. It also shows what other agents changed around the worktree's
+  open work since the last edit, at most once every 15 seconds. It reads the
+  hook input as JSON, so paths with quotes, backslashes or `\u` escapes are
+  read exactly. It never blocks the edit: it makes no permission decision,
+  exits 0 on every path, and stays silent without `foremerge` on `PATH`, in a
+  repository without a ledger, or on any error. `FOREMERGE_EDIT_REMINDER=off`
+  and `FOREMERGE_UPDATES=off` turn the two parts off. `foremerge setup`
   installs no hooks, so only the plugin carries it.
 - `foremerge intent active [PATH]` says whether an agent registered with the
   worktree holding `PATH` (default `--cwd`) has an intent that is not
@@ -277,6 +294,16 @@ changes when they are called out here with a migration note.
 - A `--json` CLI error for a confirmed Foremerge defect has the code
   `INTERNAL_ERROR`, as MCP and the JSON API already report it, instead of
   `ERROR`. So does a server that could not open its store because of one.
+- `query_work` (MCP, `foremerge work query --open`, `GET /v1/work?open=true`)
+  takes `open`, which keeps only intents that are neither COMMITTED nor
+  DISCARDED and applies before the limit. Without it, an agent with fifty
+  newer finished intents got only those back and could not find the one it
+  was still working on.
+- `get_intent` (and `foremerge intent show`, `GET /v1/intents/{id}`) carries
+  `assessments`, the latest assessment the intent recorded of each related
+  intent, and `assessed_by`, the latest each other intent recorded of it,
+  each omitted when empty. An agent resuming after a context summary could
+  not see over MCP that it had recorded `waiting`.
 - Each of the twelve scope kinds now has a published definition, fixed from
   1.0: a table in `docs/protocol.md` under "Scope kinds", the MCP `kind`
   description, the OpenAPI spec and the skill. A path is always `file`, test

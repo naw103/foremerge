@@ -1800,6 +1800,16 @@ fn path_without_foremerge() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 fn run_edit_reminder(input: &Value, path: &[PathBuf], markers: &Path, off: bool) -> Output {
+    let env: &[(&str, &str)] = if off {
+        &[("FOREMERGE_EDIT_REMINDER", "off")]
+    } else {
+        &[]
+    };
+    run_edit_hook(input, path, markers, env)
+}
+
+#[cfg(unix)]
+fn run_edit_hook(input: &Value, path: &[PathBuf], markers: &Path, env: &[(&str, &str)]) -> Output {
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/foremerge/hooks/edit-reminder.sh");
     let mut command = Command::new("sh");
@@ -1809,11 +1819,13 @@ fn run_edit_reminder(input: &Value, path: &[PathBuf], markers: &Path, off: bool)
         .env("TMPDIR", markers)
         .env_remove("FOREMERGE_DB")
         .env_remove("FOREMERGE_EDIT_REMINDER")
+        .env_remove("FOREMERGE_UPDATES")
+        .env_remove("FOREMERGE_UPDATES_INTERVAL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if off {
-        command.env("FOREMERGE_EDIT_REMINDER", "off");
+    for (name, value) in env {
+        command.env(name, value);
     }
     let mut child = command.spawn().expect("run the edit reminder hook");
     child
@@ -1964,16 +1976,729 @@ fn the_edit_reminder_hook_reminds_once_per_session_and_never_blocks() {
         "Add the new module",
         "file:src/new.rs=add",
     );
+    // Another agent's intent does not cover this session or a subagent:
+    // each is still reminded once, to declare its own work.
     let declared = run_edit_reminder(
         &write_hook_input("session-declared", &repo.root),
         &with_build,
         markers.path(),
         false,
     );
+    let declared: Value = serde_json::from_slice(&declared.stdout).unwrap_or_else(|error| {
+        panic!(
+            "a reminder beside declared work: {error}: {}",
+            String::from_utf8_lossy(&declared.stdout)
+        )
+    });
+    let context = declared["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("a reminder");
     assert!(
-        declared.stdout.is_empty(),
-        "declared work needs no reminder: {}",
-        String::from_utf8_lossy(&declared.stdout)
+        context.contains("another agent's intent does not cover yours"),
+        "{context}"
+    );
+    let mut fresh_subagent = write_hook_input("session-declared", &repo.root);
+    fresh_subagent["agent_id"] = json!("subagent-unregistered");
+    let sub = run_edit_reminder(&fresh_subagent, &with_build, markers.path(), false);
+    assert!(
+        String::from_utf8_lossy(&sub.stdout).contains("register_agent"),
+        "an undeclared subagent beside a declared parent is reminded"
+    );
+    let sub_again = run_edit_reminder(&fresh_subagent, &with_build, markers.path(), false);
+    assert!(sub_again.stdout.is_empty(), "once per subagent");
+}
+
+/// The hook reads its input as JSON, so a worktree whose path holds a quote,
+/// a backslash, a comma or a non-ASCII letter, written with JSON escapes, is
+/// still found and named.
+#[cfg(unix)]
+#[test]
+fn the_edit_hook_decodes_escaped_paths() {
+    let temp = tempfile::tempdir().expect("create a parent directory");
+    let root = temp.path().join("we\"ird,\\caf\u{e9}");
+    fs::create_dir_all(&root).expect("create the repository directory");
+    git(&root, ["init", "-q"]);
+    git(&root, ["config", "user.email", "e2e@example.invalid"]);
+    git(&root, ["config", "user.name", "Foremerge E2E"]);
+    git(&root, ["commit", "-q", "--allow-empty", "-m", "initial"]);
+    cli_success(&root, None, ["init"]);
+    let markers = tempfile::tempdir().expect("create a marker directory");
+    let build = foremerge_bin()
+        .parent()
+        .expect("the build directory")
+        .to_path_buf();
+    let with_build: Vec<PathBuf> = std::iter::once(build)
+        .chain(path_without_foremerge())
+        .collect();
+    let input = write_hook_input("session-escaped", &root);
+    // serde_json escapes the quote and backslash; force \u escapes too.
+    let encoded = input.to_string().replace('\u{e9}', "\\u00e9");
+    assert!(encoded.contains("\\u00e9"));
+    let mut child = Command::new("sh")
+        .arg(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("plugins/foremerge/hooks/edit-reminder.sh"),
+        )
+        .env("PATH", std::env::join_paths(&with_build).unwrap())
+        .env("TMPDIR", markers.path())
+        .env_remove("FOREMERGE_DB")
+        .env_remove("FOREMERGE_EDIT_REMINDER")
+        .env_remove("FOREMERGE_UPDATES")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(encoded.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "a reminder for the escaped worktree: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let context = value["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let canonical = root.canonicalize().unwrap();
+    assert!(
+        context.contains(canonical.to_str().unwrap()),
+        "names the worktree exactly: {context}"
+    );
+}
+
+fn updates_of(cwd: &Path, agent: &str, after: Option<&str>, limit: usize) -> Value {
+    let mut args = vec![
+        "updates".to_string(),
+        "--agent".to_string(),
+        agent.to_string(),
+        "--limit".to_string(),
+        limit.to_string(),
+    ];
+    if let Some(after) = after {
+        args.push("--after".to_string());
+        args.push(after.to_string());
+    }
+    cli_success(cwd, None, args)["data"].clone()
+}
+
+fn kinds(updates: &Value) -> Vec<String> {
+    updates["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Agent beta does everything one agent can do around alpha's open work;
+/// a bystander does unrelated work. Returns (alpha, beta, bystander, alpha's
+/// intent, beta's intent, the conflict, the message).
+struct UpdatesFixture {
+    repo: RepoFixture,
+    alpha: String,
+    beta: String,
+    bystander: String,
+    alpha_intent: String,
+    beta_intent: String,
+    conflict: String,
+    message: String,
+}
+
+fn updates_fixture() -> UpdatesFixture {
+    let repo = create_repo();
+    let alpha = register_test_agent(&repo.root, "alpha");
+    let beta = register_test_agent(&repo.root, "beta");
+    let bystander = register_test_agent(&repo.root, "bystander");
+    let alpha_intent = publish_test_intent(
+        &repo.root,
+        &alpha,
+        "ledger-timing",
+        "Time each ledger append",
+        "symbol:Ledger::append=modify",
+    );
+    publish_test_intent(
+        &repo.root,
+        &bystander,
+        "setup-docs",
+        "Document setup",
+        "file:docs/setup.md=modify",
+    );
+    let published = cli_success(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            beta.as_str(),
+            "--task",
+            "ledger-rewrite",
+            "--summary",
+            "Remove the old ledger append",
+            "--scope",
+            "symbol:Ledger::append=remove",
+        ],
+    );
+    let beta_intent = published["data"]["intent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conflict = published["data"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|conflict| conflict["severity"] == "HIGH")
+        .unwrap_or_else(|| panic!("removing what alpha modifies is HIGH: {published}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sent = cli_success(
+        &repo.root,
+        None,
+        [
+            "coordinate",
+            "send",
+            "--from",
+            beta.as_str(),
+            "--to",
+            alpha.as_str(),
+            "--message",
+            "I am removing Ledger::append; can you time append_batch instead?",
+            "--conflict",
+            conflict.as_str(),
+        ],
+    );
+    let message = data_string(&sent, "id").to_string();
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "assess",
+            "record",
+            "--agent-id",
+            beta.as_str(),
+            "--intent-id",
+            beta_intent.as_str(),
+            "--related-intent-id",
+            alpha_intent.as_str(),
+            "--verdict",
+            "conflicts",
+            "--rationale",
+            "alpha times the method beta deletes",
+            "--action",
+            "waiting",
+        ],
+    );
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "conflicts",
+            "resolve",
+            conflict.as_str(),
+            "--agent",
+            beta.as_str(),
+            "--resolution",
+            "beta goes first",
+            "--rationale",
+            "decided alone, see the message",
+        ],
+    );
+    discard_test_work(&repo.root, &beta, &beta_intent);
+    UpdatesFixture {
+        repo,
+        alpha,
+        beta,
+        bystander,
+        alpha_intent,
+        beta_intent,
+        conflict,
+        message,
+    }
+}
+
+/// What another agent did around alpha's open work reaches alpha, in order,
+/// with the words it wrote; nothing reaches the bystander; nobody hears about
+/// their own actions; and the read pages by cursor without writing anything.
+#[test]
+fn updates_report_what_others_changed_and_page_by_cursor() {
+    let fixture = updates_fixture();
+    let root = &fixture.repo.root;
+    let before = event_count(root);
+
+    let all = updates_of(root, &fixture.alpha, None, 50);
+    assert_eq!(
+        kinds(&all),
+        [
+            "conflict",
+            "message",
+            "assessed",
+            "conflict_settled",
+            "related_discarded"
+        ],
+        "{all}"
+    );
+    assert_eq!(all["more"], false);
+    let entries = all["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["severity"], "HIGH");
+    assert_eq!(entries[0]["conflict_id"], fixture.conflict.as_str());
+    assert_eq!(entries[0]["intent_id"], fixture.alpha_intent.as_str());
+    assert_eq!(entries[0]["other_intent_id"], fixture.beta_intent.as_str());
+    assert_eq!(entries[1]["message_id"], fixture.message.as_str());
+    assert!(
+        entries[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("append_batch")
+    );
+    assert_eq!(entries[2]["action"], "waiting");
+    assert_eq!(entries[2]["verdict"], "conflicts");
+    assert_eq!(entries[3]["status"], "RESOLVED");
+    assert_eq!(entries[3]["other_agent_id"], fixture.beta.as_str());
+    assert_eq!(entries[4]["other_intent_id"], fixture.beta_intent.as_str());
+    for entry in entries {
+        assert_eq!(entry["agent_id"], fixture.alpha.as_str());
+        assert!(!entry["summary"].as_str().unwrap().is_empty());
+    }
+
+    // Negative controls: unrelated work hears nothing, and beta is not told
+    // what it did itself.
+    assert_eq!(
+        kinds(&updates_of(root, &fixture.bystander, None, 50)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        kinds(&updates_of(root, &fixture.beta, None, 50)),
+        Vec::<String>::new()
+    );
+
+    // Paging: two, then the rest, then nothing; one cursor reads the same twice.
+    let first = updates_of(root, &fixture.alpha, None, 2);
+    assert_eq!(kinds(&first), ["conflict", "message"]);
+    assert_eq!(first["more"], true);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let rest = updates_of(root, &fixture.alpha, Some(cursor), 50);
+    assert_eq!(
+        kinds(&rest),
+        ["assessed", "conflict_settled", "related_discarded"]
+    );
+    assert_eq!(rest["more"], false);
+    assert_eq!(updates_of(root, &fixture.alpha, Some(cursor), 50), rest);
+    let done = updates_of(root, &fixture.alpha, rest["next_cursor"].as_str(), 50);
+    assert_eq!(kinds(&done), Vec::<String>::new());
+    assert_eq!(done["next_cursor"], rest["next_cursor"]);
+
+    // Reading wrote nothing.
+    assert_eq!(event_count(root), before);
+
+    let bad = cli_failure(
+        root,
+        None,
+        [
+            "updates",
+            "--agent",
+            fixture.alpha.as_str(),
+            "--after",
+            "42",
+        ],
+    );
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("INVALID_INPUT"),
+        "{bad}"
+    );
+    let unknown = cli_failure(root, None, ["updates", "--agent", "agt_nobody"]);
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("NOT_FOUND"),
+        "{unknown}"
+    );
+
+    // By worktree: every live agent registered here, each entry naming whom
+    // it is for, with a notice an edit hook can show.
+    let by_worktree = cli_success(root, None, ["updates"])["data"].clone();
+    assert_eq!(
+        by_worktree["agent_ids"].as_array().unwrap().len(),
+        3,
+        "{by_worktree}"
+    );
+    assert_eq!(kinds(&by_worktree), kinds(&all));
+    let notice = by_worktree["notice"].as_str().expect("a notice");
+    assert!(notice.contains(&fixture.conflict), "{notice}");
+    assert!(notice.contains("append_batch"), "{notice}");
+}
+
+/// After a context summary an MCP-only agent can read back what it decided
+/// and what others did: assessments ride on get_intent, updates arrive with
+/// its next call exactly once, and read_updates refuses arguments it does not
+/// take.
+#[test]
+fn mcp_agents_get_updates_with_their_calls_and_their_decisions_from_get_intent() {
+    let fixture = updates_fixture();
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    };
+    let responses = mcp_exchange(
+        &fixture.repo.root,
+        None,
+        &[
+            initialize_with(json!("2025-11-25")),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            call(
+                2,
+                "query_work",
+                json!({ "agent_id": fixture.alpha, "open": true }),
+            ),
+            call(
+                3,
+                "query_work",
+                json!({ "agent_id": fixture.alpha, "open": true }),
+            ),
+            call(4, "query_work", json!({ "agent_id": fixture.bystander })),
+            call(
+                5,
+                "read_updates",
+                json!({ "agent_id": fixture.alpha, "limit": 2 }),
+            ),
+            call(
+                6,
+                "read_updates",
+                json!({ "agent_id": fixture.alpha, "limit": 1, "since": "now" }),
+            ),
+            call(7, "get_intent", json!({ "id": fixture.beta_intent })),
+            call(8, "get_intent", json!({ "id": fixture.alpha_intent })),
+        ],
+    );
+    let result = |id: i64| {
+        responses
+            .iter()
+            .find(|response| response["id"] == id)
+            .unwrap_or_else(|| panic!("no response {id}: {responses:?}"))["result"]
+            .clone()
+    };
+
+    let first = result(2);
+    let content = first["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "updates ride along: {first}");
+    let attached = content[1]["text"].as_str().unwrap();
+    assert!(attached.contains(&fixture.conflict), "{attached}");
+    assert!(attached.contains(&fixture.message), "{attached}");
+    let listed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        1,
+        "open work only: {listed}"
+    );
+    assert_eq!(
+        result(3)["content"].as_array().unwrap().len(),
+        1,
+        "told once"
+    );
+    assert_eq!(
+        result(4)["content"].as_array().unwrap().len(),
+        1,
+        "bystander hears nothing"
+    );
+
+    let read = result(5);
+    assert_eq!(
+        read["structuredContent"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(read["structuredContent"]["more"], true);
+    let refused = result(6);
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("INVALID_INPUT")
+    );
+
+    let recorded = result(7)["structuredContent"].clone();
+    assert_eq!(
+        recorded["assessments"][0]["action"], "waiting",
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["assessments"][0]["related_intent_id"],
+        fixture.alpha_intent.as_str()
+    );
+    let received = result(8)["structuredContent"].clone();
+    assert_eq!(
+        received["assessed_by"][0]["agent_id"],
+        fixture.beta.as_str(),
+        "{received}"
+    );
+    assert!(received.get("assessments").is_none(), "{received}");
+}
+
+/// One open intent behind fifty discarded ones: the default query returns the
+/// fifty newest, all finished, and --open finds the one still under way.
+#[test]
+fn the_open_filter_finds_active_work_behind_a_page_of_finished_work() {
+    let repo = create_repo();
+    let agent = register_test_agent(&repo.root, "long-runner");
+    let active = publish_test_intent(
+        &repo.root,
+        &agent,
+        "still-going",
+        "Keep working",
+        "file:src/keep.rs=modify",
+    );
+    for index in 0..50 {
+        let intent = publish_test_intent(
+            &repo.root,
+            &agent,
+            &format!("done-{index}"),
+            "Finished work",
+            &format!("file:src/done_{index}.rs=modify"),
+        );
+        discard_test_work(&repo.root, &agent, &intent);
+    }
+    let everything = cli_success(
+        &repo.root,
+        None,
+        ["work", "query", "--agent", agent.as_str()],
+    );
+    let everything = everything["data"].as_array().unwrap();
+    assert_eq!(everything.len(), 50);
+    assert!(
+        everything
+            .iter()
+            .all(|item| item["intent"]["status"] == "DISCARDED")
+    );
+    let open = cli_success(
+        &repo.root,
+        None,
+        ["work", "query", "--agent", agent.as_str(), "--open"],
+    );
+    let open = open["data"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0]["intent"]["id"], active.as_str());
+}
+
+/// Related work accepted past alpha's HIGH conflict by an operator, then
+/// landed: alpha hears that its conflict was overridden and that the work was
+/// accepted and committed, with the commit.
+#[test]
+fn updates_report_overridden_conflicts_and_related_work_landing() {
+    let repo = create_repo();
+    let alpha = register_test_agent(&repo.root, "alpha");
+    let beta = register_test_agent(&repo.root, "beta");
+    let alpha_intent = publish_test_intent(
+        &repo.root,
+        &alpha,
+        "timing",
+        "Time appends",
+        "symbol:Ledger::append=modify",
+    );
+    let beta_intent = publish_test_intent(
+        &repo.root,
+        &beta,
+        "removal",
+        "Remove the append",
+        "symbol:Ledger::append=remove",
+    );
+    let start = updates_of(&repo.root, &alpha, None, 50);
+    assert_eq!(kinds(&start), ["conflict"]);
+    claim_test_scope(&repo.root, &beta, &beta_intent, "symbol:Ledger::append");
+    start_test_work(&repo.root, &beta, &beta_intent);
+    let changeset = publish_test_revision(&repo.root, &beta, &beta_intent, "Remove it");
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "accept",
+            changeset.as_str(),
+            "--allow-high-conflicts",
+            "--allow-unverified",
+            "--override-reason",
+            "release deadline",
+        ],
+    );
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset.as_str(),
+            "--git-ref",
+            "HEAD",
+        ],
+    );
+    let landed = updates_of(&repo.root, &alpha, start["next_cursor"].as_str(), 50);
+    assert_eq!(
+        kinds(&landed),
+        ["conflict_settled", "related_landed", "related_landed"],
+        "{landed}"
+    );
+    let entries = landed["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["status"], "OVERRIDDEN");
+    assert_eq!(entries[0]["intent_id"], alpha_intent.as_str());
+    for entry in &entries[1..] {
+        assert_eq!(entry["other_intent_id"], beta_intent.as_str());
+        assert_eq!(entry["changeset_id"], changeset.as_str());
+        assert!(
+            entry["commit"]
+                .as_str()
+                .is_some_and(|commit| !commit.is_empty()),
+            "{entry}"
+        );
+    }
+    // Beta did all of it, the conflict included, and hears none of it.
+    assert_eq!(
+        kinds(&updates_of(&repo.root, &beta, None, 50)),
+        Vec::<String>::new()
+    );
+}
+
+/// The edit hook puts what other agents changed in front of the agent before
+/// its next edit, at most once per interval, keeps its place between edits,
+/// and can be turned off.
+#[cfg(unix)]
+#[test]
+fn the_edit_hook_tells_the_agent_what_other_agents_changed() {
+    let repo = create_repo();
+    let markers = tempfile::tempdir().expect("create a marker directory");
+    let build = foremerge_bin()
+        .parent()
+        .expect("the build directory")
+        .to_path_buf();
+    let with_build: Vec<PathBuf> = std::iter::once(build)
+        .chain(path_without_foremerge())
+        .collect();
+    let alpha = register_test_agent(&repo.root, "alpha");
+    let beta = register_test_agent(&repo.root, "beta");
+    publish_test_intent(
+        &repo.root,
+        &alpha,
+        "timing",
+        "Time appends",
+        "file:src/new.rs=modify",
+    );
+    let published = cli_success(
+        &repo.root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            beta.as_str(),
+            "--task",
+            "cleanup",
+            "--summary",
+            "Delete the module",
+            "--scope",
+            "file:src/new.rs=remove",
+        ],
+    );
+    let conflict = published["data"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|conflict| conflict["severity"] == "HIGH")
+        .unwrap_or_else(|| panic!("a HIGH conflict: {published}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let context = |output: &Output| -> Option<String> {
+        if output.stdout.is_empty() {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "hook output is one JSON value: {error}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+        assert!(
+            value["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none()
+        );
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .map(str::to_string)
+    };
+    let input = write_hook_input("feed-session", &repo.root);
+
+    let first = run_edit_hook(&input, &with_build, markers.path(), &[]);
+    let told = context(&first).expect("the HIGH conflict is shown");
+    assert!(told.contains(&conflict), "{told}");
+    assert!(told.contains("HIGH"), "{told}");
+    assert!(told.contains("never blocks"), "{told}");
+    assert!(
+        told.contains("does not cover yours"),
+        "the once-per-session reminder comes with it: {told}"
+    );
+
+    // Within the interval the hook does not ask again.
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "coordinate",
+            "send",
+            "--from",
+            beta.as_str(),
+            "--to",
+            alpha.as_str(),
+            "--message",
+            "Deleting src/new.rs tonight",
+        ],
+    );
+    let throttled = run_edit_hook(&input, &with_build, markers.path(), &[]);
+    assert!(throttled.stdout.is_empty(), "throttled");
+
+    // Past it, only what is new is shown.
+    let now = [("FOREMERGE_UPDATES_INTERVAL", "0")];
+    let next = run_edit_hook(&input, &with_build, markers.path(), &now);
+    let told = context(&next).expect("the message is shown");
+    assert!(told.contains("Deleting src/new.rs tonight"), "{told}");
+    assert!(
+        !told.contains(&conflict),
+        "the conflict was already shown: {told}"
+    );
+    let quiet = run_edit_hook(&input, &with_build, markers.path(), &now);
+    assert!(quiet.stdout.is_empty(), "nothing new");
+
+    let off = run_edit_hook(
+        &write_hook_input("feed-off", &repo.root),
+        &with_build,
+        markers.path(),
+        &[("FOREMERGE_UPDATES", "off")],
+    );
+    let off = String::from_utf8_lossy(&off.stdout);
+    assert!(
+        off.contains("register_agent"),
+        "the reminder still comes: {off}"
+    );
+    assert!(
+        !off.contains("other agents changed"),
+        "FOREMERGE_UPDATES=off silences the updates: {off}"
     );
 }
 
@@ -2349,6 +3074,7 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
             "publish_changeset",
             "publish_intent",
             "query_work",
+            "read_updates",
             "record_assessment",
             "record_commit",
             "register_agent",
