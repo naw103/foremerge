@@ -703,6 +703,14 @@ MVP API does not promise general HTTP idempotency keys. Generated IDs and the
 append-only event log make duplicate semantic actions visible, but clients
 should not assume a repeated POST is deduplicated.
 
+`POST /v1/intents` is the one exception, and a narrow one. A publish that
+repeats an intent the same agent still has active on the same task, with the
+same summary, scopes, operations (each declared or inferred as before) and
+`depends_on`, returns that intent instead of storing a second. It is matched
+by content, not by a key: once the earlier intent is accepted, committed or
+discarded, or under a newly registered agent, the same request publishes new
+work. See [Protocol](protocol.md#intent-publication).
+
 ### Shutdown
 
 On SIGINT or SIGTERM the daemon stops accepting new connections and gives

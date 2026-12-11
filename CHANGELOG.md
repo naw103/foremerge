@@ -195,9 +195,12 @@ changes when they are called out here with a migration note.
   task with the same summary, scopes and `depends_on` as an intent of its own
   that is still active, the response returns that intent, with a warning, and
   stores nothing new; its findings and `related_work` are returned again for a
-  caller whose first response was lost. Rationale and metadata are not
+  caller whose first response was lost. Whether each operation was declared or
+  inferred is compared too, so republishing with `=replace` written out is new
+  work, compared afresh, and can assert HIGH. Rationale and metadata are not
   compared. A `depends_on` naming that intent itself is refused with
-  `INVALID_INPUT`, because an intent cannot depend on itself.
+  `INVALID_INPUT`, because an intent cannot depend on itself. Matching is by
+  content while the earlier intent is active, not by a retry key.
 - One agent's overlapping intents on one task are no longer compared as a
   pair. Publishing a revised plan used to flag it against the agent's own
   earlier one, as `duplicate_work` MEDIUM and `divergent_rewrite` HIGH in the
@@ -206,7 +209,9 @@ changes when they are called out here with a migration note.
   `check_conflicts` or when the agent returns from silence, and the publish
   warns that the agent already published that intent on this task and should
   discard one of the two. Different agents on one task, and one agent on two
-  tasks, are compared exactly as before.
+  tasks, are compared exactly as before. Conflicts an earlier version
+  recorded between one agent's own intents stay until one of the intents is
+  discarded.
 
 ### Fixed
 

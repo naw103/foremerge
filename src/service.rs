@@ -4527,8 +4527,9 @@ fn dependency_warnings(conn: &Connection, depends_on: &[String]) -> Result<Vec<S
 
 /// The agent's active intent on this task that this publish repeats, if any.
 ///
-/// A repeat has the same summary, the same scopes with the same operations
-/// and the same `depends_on`, which is what a retry sends. Rationale and
+/// A repeat has the same summary, the same scopes with the same operations,
+/// each declared or inferred as before, and the same `depends_on`, which is
+/// what a retry sends. Rationale and
 /// metadata are not compared: a retry may word its reasons differently, and
 /// metadata carries this server's own `base_commit`. A `depends_on` naming the
 /// repeated intent itself is refused, because that intent cannot depend on
@@ -4539,10 +4540,21 @@ fn repeated_intent(
     task_id: &str,
     request: &PublishIntentRequest,
 ) -> Result<Option<Intent>> {
+    // Whether each operation was declared or inferred is part of the request:
+    // republishing a plan with `=replace` written out is new evidence, not a
+    // retry. Matching it to the earlier inferred intent kept that intent's
+    // inferred operation, so a collision the agent had now declared stayed
+    // below HIGH and could be accepted.
     let scope_set = |scopes: &[ScopeClaim]| {
         scopes
             .iter()
-            .map(|claim| (claim.scope.precise(), claim.operation.as_str()))
+            .map(|claim| {
+                (
+                    claim.scope.precise(),
+                    claim.operation.as_str(),
+                    claim.inferred,
+                )
+            })
             .collect::<BTreeSet<_>>()
     };
     let summary = request.summary.trim();

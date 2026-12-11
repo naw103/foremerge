@@ -218,13 +218,19 @@ its true base, such as a branch's fork point, can set that key itself, and it
 is kept. Nothing is recorded for an agent without a worktree or a commit.
 
 Publishing is idempotent for a retry. When an agent publishes on a task with
-the same summary, the same scopes and operations, and the same `depends_on` as
-an intent of its own that is still active, the response returns that intent
+the same summary, the same scopes and operations, each declared or inferred as
+before, and the same `depends_on` as an intent of its own that is still
+active, the response returns that intent
 with a warning, stores nothing new, and lists its stored conflicts and its
 `related_work` again, for a caller whose first response was lost. Rationale
 and metadata are not compared, and the stored ones stand. A `depends_on`
 naming that intent itself is refused with `INVALID_INPUT`, because an intent
-cannot depend on itself. Any other difference makes the publish new work.
+cannot depend on itself. Any other difference makes the publish new work,
+including an operation now written out that was inferred before: declaring
+`=replace` is new evidence, so it is compared afresh and can assert a HIGH
+finding the inferred intent could not. Matching is by content while the
+earlier intent is active, not by a durable key, so a retry after it closes, or
+from a newly registered agent, publishes new work.
 
 An agent's own intents on one task are not compared as a pair. Two that
 overlap are one plan published twice, not two agents colliding, so nothing is
