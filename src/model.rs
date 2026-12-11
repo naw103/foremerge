@@ -212,6 +212,50 @@ impl Scope {
         let dot = segment_start + dot;
         Some(format!("{}::{}", &key[..dot], &key[dot + 1..]))
     }
+
+    /// The key without an operation written onto its end, and the operation
+    /// that was meant, or `None` when the key ends with no operation word.
+    ///
+    /// Agents sometimes write `file:src/app.rs:modify`, folding the operation
+    /// into the key. The key is then `src/app.rs:modify`, which never meets
+    /// `file:src/app.rs` and which the ChangeSet scope check reports as an
+    /// unmet scope beside a drifted path. This only recognizes the mistake so
+    /// the caller can warn; the key is stored as written.
+    ///
+    /// After `=` the word is read on any kind, as claim and work query already
+    /// read it. After `:` it must follow a single colon, so
+    /// `symbol:Cart::remove` is a method and not a mistake, and `symbol` and
+    /// `api` keys are never read this way, because a member and a custom
+    /// method such as `POST /v1/jobs/{id}:cancel` end in a word legitimately.
+    /// Besides the operation names, `create` and `delete` are read as `add`
+    /// and `remove`, the two other words agents were seen writing there.
+    pub fn trailing_operation(&self) -> Option<(String, Operation)> {
+        let key = self.key.trim();
+        let separator = key.rfind([':', '='])?;
+        if key.as_bytes()[separator] == b':'
+            && (self.kind.eq_ignore_ascii_case("symbol") || self.kind.eq_ignore_ascii_case("api"))
+        {
+            return None;
+        }
+        let word = key[separator + 1..].trim();
+        let operation = match word.to_ascii_lowercase().as_str() {
+            "create" => Operation::Add,
+            "delete" => Operation::Remove,
+            other => Operation::ALL
+                .iter()
+                .copied()
+                .find(|operation| operation.as_str() == other)?,
+        };
+        let stem = &key[..separator];
+        if stem.ends_with(':') {
+            return None;
+        }
+        let stem = stem.trim();
+        if stem.is_empty() {
+            return None;
+        }
+        Some((stem.to_string(), operation))
+    }
 }
 
 /// Reduce a symbol key to `container::member`, or `member` when it has no
@@ -1427,6 +1471,60 @@ mod scope_tests {
         let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
         std::fs::read_to_string(&full)
             .unwrap_or_else(|error| panic!("read {}: {error}", full.display()))
+    }
+
+    /// The keys GPTree agents actually published, and the real names that
+    /// end in the same words and must not be mistaken for them.
+    #[test]
+    fn an_operation_written_onto_a_key_is_recognized_and_real_names_are_not() {
+        let found = |kind: &str, key: &str| Scope::new(kind, key).trailing_operation();
+        let meant = |key: &str, operation: Operation| Some((key.to_string(), operation));
+
+        assert_eq!(
+            found("file", "ChromeExtension/src/content.js:modify"),
+            meant("ChromeExtension/src/content.js", Operation::Modify)
+        );
+        assert_eq!(
+            found("config", "ChromeExtension/manifest.json:modify"),
+            meant("ChromeExtension/manifest.json", Operation::Modify)
+        );
+        assert_eq!(
+            found("file", "Plans/COR-664_Branch_Any_Page_MVP.md:create"),
+            meant("Plans/COR-664_Branch_Any_Page_MVP.md", Operation::Add)
+        );
+        assert_eq!(
+            found("file", "ChromeExtension/src/utils/api.js:delete"),
+            meant("ChromeExtension/src/utils/api.js", Operation::Remove)
+        );
+        assert_eq!(
+            found("file", " src/app.rs : REPLACE "),
+            meant("src/app.rs", Operation::Replace)
+        );
+        // `=` is read on every kind, as claim and work query read it.
+        assert_eq!(
+            found("symbol", "PaymentService=replace"),
+            meant("PaymentService", Operation::Replace)
+        );
+        assert_eq!(
+            found("file", "src/app.rs=extend"),
+            meant("src/app.rs", Operation::Extend)
+        );
+
+        // A method, a custom API method and a route are names, not mistakes.
+        assert_eq!(found("symbol", "Cart::remove"), None);
+        assert_eq!(found("symbol", "Cart:remove"), None);
+        assert_eq!(found("api", "POST /v1/jobs/{id}:cancel"), None);
+        assert_eq!(found("api", "POST /v1/files:delete"), None);
+        assert_eq!(found("file", "src/cart::remove"), None);
+        // Words that are not operations, and keys with nothing before them.
+        assert_eq!(found("contract", "tauri-event:graft:state"), None);
+        assert_eq!(found("config", "FEATURE=on"), None);
+        assert_eq!(
+            found("domain", "faqs:branching-comparing-and-merging"),
+            None
+        );
+        assert_eq!(found("file", ":modify"), None);
+        assert_eq!(found("file", "src/app.rs"), None);
     }
 
     /// The kind list is frozen at 1.0, so the order and set are pinned: a kind

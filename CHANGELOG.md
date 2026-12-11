@@ -11,6 +11,14 @@ changes when they are called out here with a migration note.
 
 ### Added
 
+- `publish_intent` and `claim_work` (CLI, MCP and HTTP) warn when a scope key
+  ends with an operation, such as `file:src/app.rs:modify`. Such a key never
+  meets `file:src/app.rs`, and the ChangeSet scope check then reports the path
+  as drift and the key as unmet. The warning names the key and the operation
+  to declare instead. It reads an operation name, or `create` or `delete`,
+  after `=` on any kind or after a single `:` on any kind but `symbol` and
+  `api`, so `symbol:Cart::remove` and `api:POST /v1/jobs/{id}:cancel` stay
+  silent. Nothing is refused or rewritten.
 - `publish_changeset` (CLI, MCP and `POST /v1/changesets`) now compares what
   the ChangeSet changed with the `file:` scopes its intent declared, and
   records the result as `provenance.scope_check`, which the publish response,
