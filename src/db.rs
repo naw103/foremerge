@@ -78,7 +78,9 @@ const _: () = assert!(
 ///
 /// True between a schema change and the release that ships it. Such a build
 /// refuses `ledger migrate` and `ledger reset` without
-/// `--allow-development-build`.
+/// `--allow-development-build`. Public only so the integration tests can ask;
+/// it is not part of the supported library API.
+#[doc(hidden)]
 pub fn writes_unreleased_schema() -> bool {
     DATABASE_SCHEMA_VERSION > LATEST_RELEASED_SCHEMA
 }
@@ -1184,11 +1186,12 @@ impl Store {
                     params![claim_id, scope.canonical(), scope.precise()],
                 )?;
             }
-            // One intent may hold live claims on both spellings of one
+            // One intent may hold active claims on both spellings of one
             // method, which are now one scope. Keep the longest-lived claim
             // and release the rest, as the schema 5 recompute does, so the
-            // intent does not hold one scope twice. Expired, released and
-            // other intents' claims are untouched.
+            // intent does not hold one scope twice. Released claims and other
+            // intents' claims are untouched; a duplicate whose lease already
+            // ran out may be released too, which takes nothing away.
             conn.execute(
                 "UPDATE claims SET status = 'RELEASED'
                  WHERE status = 'ACTIVE' AND id NOT IN (
@@ -1733,6 +1736,13 @@ fn fold_projected_scopes(claims: Vec<ScopeClaim>) -> Vec<ScopeClaim> {
 /// The survivor keeps the least settled status in its group: re-opening a
 /// settled decision costs an operator one review, while hiding an open conflict
 /// behind a resolved twin would silently unblock acceptance.
+///
+/// For the same reason the survivor carries the strongest severity among the
+/// group's unsettled rows: it is the earliest row with that severity, so its
+/// own evidence and explanation still match its severity. Keeping simply the
+/// earliest row once folded an open HIGH into an older open MEDIUM, and a
+/// validated ChangeSet was then accepted without the HIGH being resolved. A
+/// group with no unsettled row keeps its earliest row, as before.
 fn merge_collapsed_conflicts(conn: &Connection) -> Result<()> {
     let mut statement = conn.prepare(
         "SELECT source_intent_id, target_intent_id, kind, scope_identity
@@ -1762,28 +1772,52 @@ fn merge_collapsed_conflicts(conn: &Connection) -> Result<()> {
         let mut merged = 0_usize;
         for (source, target, kind, identity) in groups {
             let mut statement = conn.prepare(
-                "SELECT id, status FROM conflicts
+                "SELECT id, status, severity FROM conflicts
                  WHERE source_intent_id IS ?1 AND target_intent_id = ?2
                  AND kind = ?3 AND scope_identity = ?4
                  ORDER BY detected_at, id",
             )?;
             let members = statement
                 .query_map(params![source, target, kind, identity], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
-            let Some((survivor, _)) = members.first().cloned() else {
+            let severity_rank = |severity: &str| match severity {
+                "HIGH" => 2,
+                "MEDIUM" => 1,
+                _ => 0,
+            };
+            let is_unsettled = |status: &str| status == "OPEN" || status == "COORDINATING";
+            let strongest_unsettled = members
+                .iter()
+                .filter(|(_, status, _)| is_unsettled(status))
+                .map(|(_, _, severity)| severity_rank(severity))
+                .max();
+            let survivor = match strongest_unsettled {
+                Some(rank) => members
+                    .iter()
+                    .find(|(_, _, severity)| severity_rank(severity) == rank),
+                None => members.first(),
+            };
+            let Some((survivor, _, _)) = survivor.cloned() else {
                 continue;
             };
-            let unsettled = if members.iter().any(|(_, status)| status == "OPEN") {
+            let unsettled = if members.iter().any(|(_, status, _)| status == "OPEN") {
                 Some("OPEN")
-            } else if members.iter().any(|(_, status)| status == "COORDINATING") {
+            } else if members
+                .iter()
+                .any(|(_, status, _)| status == "COORDINATING")
+            {
                 Some("COORDINATING")
             } else {
                 None
             };
-            for (id, _) in members.iter().skip(1) {
+            for (id, _, _) in members.iter().filter(|(id, _, _)| *id != survivor) {
                 conn.execute(
                     "UPDATE conflict_detections SET conflict_id = ?2 WHERE conflict_id = ?1",
                     params![id, survivor],
@@ -1859,7 +1893,7 @@ fn merge_collapsed_conflicts(conn: &Connection) -> Result<()> {
     if merged > 0 {
         tracing::info!(
             merged,
-            "folded conflicts that the schema 5 scope canonicalization collapsed onto one identity"
+            "folded conflicts that a scope canonicalization change collapsed onto one identity"
         );
     }
     Ok(())
@@ -2771,6 +2805,119 @@ mod schema_repair_tests {
                 "OPEN".to_string()
             )
         );
+    }
+
+    /// The fold keeps the strongest unsettled severity whatever the rows'
+    /// timestamps, ties included, and a settled HIGH does not turn an open
+    /// MEDIUM into a HIGH.
+    #[test]
+    fn a_fold_keeps_the_strongest_unsettled_severity() {
+        // A seeded row: (id, severity, status, detected_at).
+        type Row<'a> = (&'a str, &'a str, &'a str, &'a str);
+        // (rows, expected survivor, its severity, its status after the fold)
+        type Case<'a> = (&'a [Row<'a>], &'a str, &'a str, &'a str);
+        let cases: [Case; 6] = [
+            (
+                &[
+                    ("cfl_1", "MEDIUM", "OPEN", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "HIGH", "OPEN", "2026-02-01T00:00:00Z"),
+                ],
+                "cfl_2",
+                "HIGH",
+                "OPEN",
+            ),
+            (
+                &[
+                    ("cfl_1", "HIGH", "OPEN", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "MEDIUM", "OPEN", "2026-02-01T00:00:00Z"),
+                ],
+                "cfl_1",
+                "HIGH",
+                "OPEN",
+            ),
+            (
+                &[
+                    ("cfl_1", "MEDIUM", "OPEN", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "HIGH", "OPEN", "2026-01-01T00:00:00Z"),
+                ],
+                "cfl_2",
+                "HIGH",
+                "OPEN",
+            ),
+            (
+                &[
+                    ("cfl_1", "MEDIUM", "OPEN", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "HIGH", "COORDINATING", "2026-02-01T00:00:00Z"),
+                ],
+                "cfl_2",
+                "HIGH",
+                "OPEN",
+            ),
+            (
+                &[
+                    ("cfl_1", "HIGH", "RESOLVED", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "MEDIUM", "OPEN", "2026-02-01T00:00:00Z"),
+                ],
+                "cfl_2",
+                "MEDIUM",
+                "OPEN",
+            ),
+            (
+                &[
+                    ("cfl_1", "MEDIUM", "RESOLVED", "2026-01-01T00:00:00Z"),
+                    ("cfl_2", "HIGH", "RESOLVED", "2026-02-01T00:00:00Z"),
+                ],
+                "cfl_1",
+                "MEDIUM",
+                "RESOLVED",
+            ),
+        ];
+        for (rows, survivor, severity, status) in cases {
+            let store = Store::in_memory().expect("open store");
+            let conn = store.lock().expect("lock");
+            seed_intents(&conn);
+            // Two rows share an identity only mid-migration, with the
+            // uniqueness index dropped, which is where the fold runs.
+            conn.execute("DROP INDEX IF EXISTS idx_conflicts_identity", [])
+                .expect("drop the identity index");
+            for (index, (id, row_severity, row_status, detected_at)) in rows.iter().enumerate() {
+                let key = if index == 0 {
+                    "Ledger.post"
+                } else {
+                    "Ledger::post"
+                };
+                let scope_json = serde_json::json!({ "kind": "symbol", "key": key }).to_string();
+                conn.execute(
+                    "INSERT INTO conflicts(id, kind, severity, score, source_intent_id,
+                     target_intent_id, scope_json, scope_identity, explanation, suggestion,
+                     evidence_json, status, detected_at)
+                     VALUES(?1, 'destructive_vs_additive', ?2, 0.9, 'int_a', 'int_b', ?3,
+                            'symbol:ledger::post', 'shared scope', 'coordinate', '{}', ?4, ?5)",
+                    params![id, row_severity, scope_json, row_status, detected_at],
+                )
+                .expect("seed conflict");
+            }
+            merge_collapsed_conflicts(&conn).expect("fold");
+            let remaining: Vec<(String, String, String)> = {
+                let mut statement = conn
+                    .prepare("SELECT id, severity, status FROM conflicts")
+                    .expect("prepare");
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .expect("query")
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .expect("collect")
+            };
+            assert_eq!(
+                remaining,
+                vec![(
+                    survivor.to_string(),
+                    severity.to_string(),
+                    status.to_string()
+                )],
+                "{rows:?}"
+            );
+        }
     }
 
     /// Schema 5 changed how a symbol scope canonicalizes. An identity written

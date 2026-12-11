@@ -234,13 +234,17 @@ fn symbol_member_key(key: &str) -> std::borrow::Cow<'_, str> {
 /// (I-066, COR-1226).
 ///
 /// A dot also separates namespaces (`App.Services.Report`,
-/// `com.example.Report`), and the two are told apart only by naming
-/// convention, so this answers only for the unambiguous shape: a member
-/// starting with a lowercase letter or `_` directly after a name starting
-/// with an uppercase letter. A namespace path, an all-lowercase module path
-/// (`app.services.report`), a PascalCase member (`Controller.Checkout`) and a
-/// file name written as a symbol (`Checkout.ts`) are left as they were. Only
-/// the last `::` segment is examined, because only it can hold a member.
+/// `com.example.Report`), and nothing in the key itself tells the two apart.
+/// This is a naming convention, not a proof: a member starting with an ASCII
+/// lowercase letter or `_` directly after a name starting with an ASCII
+/// uppercase letter is read as a member, and anything else keeps the
+/// namespace reading. So `Acme.utils` is read as a member even if `utils` is a
+/// namespace, while a PascalCase member (`Controller.Checkout`), an
+/// all-lowercase module path (`app.services.report`) and a member named like
+/// a file extension in `FILE_EXTENSIONS` (`Checkout.ts`, `Widget.json`) keep
+/// the namespace reading. Both lists are part of every stored identity, so
+/// changing either one needs a ledger migration. Only the last `::` segment is
+/// examined, because only it can hold a member.
 fn split_dotted_member(key: &str) -> Option<String> {
     let key = key.trim();
     let segment_start = key.rfind("::").map_or(0, |index| index + 2);

@@ -10185,6 +10185,105 @@ fn ledger_migrate_backs_the_ledger_up_before_migrating_it() {
     assert_eq!(again["data"]["applied"], false, "{again}");
 }
 
+/// Codex review of I-066: a schema 9 ledger can hold an older MEDIUM conflict
+/// on `CheckoutController.checkout` and a newer HIGH one on
+/// `CheckoutController::checkout` for the same pair. Schema 10 gives both one
+/// identity and folds them into one row, and that row must stay HIGH, or a
+/// validated ChangeSet is accepted without the HIGH ever being resolved.
+#[test]
+fn migrating_to_one_identity_keeps_an_open_high_conflict_blocking() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    start_work_with_summary(
+        &repo.root,
+        "remover",
+        "Retire checkout",
+        &["symbol:CheckoutController::checkout=remove"],
+    );
+    let (agent_id, intent_id) = start_work_with_summary(
+        &repo.root,
+        "modifier",
+        "Tighten checkout",
+        &["symbol:CheckoutController::checkout=modify"],
+    );
+    let ledger = Connection::open(&database).expect("open ledger");
+    let (high_id, source, target, kind, detected_at): (String, String, String, String, String) =
+        ledger
+            .query_row(
+                "SELECT id, source_intent_id, target_intent_id, kind, detected_at
+                 FROM conflicts WHERE severity = 'HIGH'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("the HIGH conflict the two intents raise");
+    // What a schema 9 build recorded first for the dotted spelling: the same
+    // pair and kind, MEDIUM because the dot hid the class, still open.
+    ledger
+        .execute(
+            "INSERT INTO conflicts(id, kind, severity, score, source_intent_id, target_intent_id,
+             scope_json, scope_identity, explanation, suggestion, evidence_json, status,
+             detected_at)
+             VALUES('cfl_dotted_medium', ?1, 'MEDIUM', 0.6, ?2, ?3,
+                    '{\"kind\":\"symbol\",\"key\":\"CheckoutController.checkout\"}',
+                    'symbol:checkoutcontroller.checkout', 'shared scope', 'coordinate', '{}',
+                    'OPEN', '2000-01-01T00:00:00Z')",
+            params![kind, source, target],
+        )
+        .expect("seed the older schema 9 row");
+    assert!(detected_at.as_str() > "2000-01-01T00:00:00Z");
+    drop(ledger);
+    stamp_older_schema(&database);
+    cli_success(
+        &repo.root,
+        None,
+        ["ledger", "migrate", "--yes", "--allow-development-build"],
+    );
+
+    let ledger = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open migrated ledger");
+    let folded: Vec<(String, String, String)> = {
+        let mut statement = ledger
+            .prepare(
+                "SELECT id, severity, status FROM conflicts
+                 WHERE source_intent_id = ?1 AND target_intent_id = ?2 AND kind = ?3",
+            )
+            .expect("prepare");
+        statement
+            .query_map(params![source, target, kind], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect")
+    };
+    drop(ledger);
+    assert_eq!(
+        folded,
+        vec![(high_id, "HIGH".to_string(), "OPEN".to_string())],
+        "the fold must keep the open HIGH"
+    );
+
+    fs::write(repo.root.join("checkout.txt"), "tightened\n").unwrap();
+    git(&repo.root, ["add", "-A"]);
+    git(&repo.root, ["commit", "--quiet", "-m", "tighten checkout"]);
+    let changeset = publish_unlisted_changeset(&repo.root, &agent_id, &intent_id);
+    let changeset_id = changeset["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        validate_with(&repo.root, &changeset_id, "true")["passed"],
+        true
+    );
+    let refused = cli_failure(&repo.root, None, ["changeset", "accept", &changeset_id]);
+    assert_eq!(refused["error"]["code"], "BLOCKING_CONFLICT", "{refused}");
+}
+
 #[cfg(unix)]
 #[test]
 fn ledger_migrate_refuses_while_another_process_holds_the_ledger() {

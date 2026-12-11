@@ -90,11 +90,12 @@ changes when they are called out here with a migration note.
 - **Ledger migration.** The ledger schema moves from 9 to 10, because stored
   scope identities must be recomputed under the new rule. Run
   `foremerge ledger migrate --yes` once every client is upgraded; it backs up
-  the ledger first. The migration recomputes the matching forms of every
-  claim, the intent-scope projection and every conflict identity, folds two
-  conflicts on the two spellings of one method into one (keeping it open if
-  either was), keeps the destructive operation when an intent declared one
-  method under both spellings, and releases the shorter-lived of two live
+  the ledger first. The migration recomputes the matching forms of every claim, the
+  intent-scope projection and every conflict identity, folds two conflicts on
+  the two spellings of one method into one (keeping it open if either was, and
+  keeping the strongest severity among the open ones, so an open HIGH still
+  blocks acceptance), keeps the destructive operation when an intent declared
+  one method under both spellings, and releases the shorter-lived of two live
   claims an intent holds on them. Declared scopes are kept exactly as written.
   Like every schema change, it is one way: an older Foremerge cannot open the
   migrated ledger.

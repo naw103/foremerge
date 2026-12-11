@@ -171,9 +171,11 @@ A shallow, fixed hierarchy, and nothing more:
   a strict prefix of the other key on a `::` boundary, so `Invoice` contains
   `Invoice::total` and `Outer` contains `Outer::Inner::run`, but `Invoice` does
   not contain `InvoiceLine::total`. A namespace separator (`\`, `/` or `.`) is
-  not a boundary, so `App\Billing` does not contain `App\Billing\Invoice`, and
-  `CheckoutController.checkout` is not read as a member of
-  `CheckoutController`; write `CheckoutController::checkout`.
+  not a boundary, so `App\Billing` does not contain `App\Billing\Invoice`.
+  A dotted member that reads as `::` (see above) is a member, so
+  `CheckoutController` contains `CheckoutController.checkout`, while
+  `CheckoutController.Checkout` keeps the namespace reading and is not
+  contained; write `CheckoutController::Checkout` for it.
 - A directory contains its files. `file:src/billing` and `file:src/billing/`
   contain `file:src/billing/ledger.rs` and `file:src/billing/tax/`, compared
   case-insensitively on a `/` boundary, so `file:src/a` does not contain
