@@ -229,11 +229,14 @@ changes when they are called out here with a migration note.
   `resources/js/views/Conversation.vue`. Two paths are now compared on their
   file names, and the same file name in two directories does not match at all.
   A path inside a declared directory, a section of a declared file, and the
-  same path written two ways are still compared whole. Keys of the `file` and
+  same path written two ways, including a Windows path written with `\` and
+  with `/`, are still compared whole. Keys of the `file` and
   `test` kinds are paths, and so is a key of any other kind written with `/`,
   except a symbol or an API route. On one repository whose agents declare deep
   paths, replaying the rule over the stored findings removes 5,269 of 7,387
-  token matches, about 46% of all its findings.
+  token matches, about 46% of all its findings. Conflicts already stored stay
+  as they are, and an older binary on the same ledger still records the
+  matches this rule drops.
 - Two keys of the `env` kind, or two of the `migration` kind, no longer match
   through the token tier: `BILLING_STRIPE_SECRET_KEY_LIVE` and
   `BILLING_STRIPE_SECRET_KEY_TEST` are two variables, however alike they read.

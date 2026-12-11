@@ -95,7 +95,10 @@ paths:
       summary: Read one consistent coordinator status snapshot
       description: >-
         The snapshot carries as_of_event, the ledger's latest event seq read
-        in the same transaction as every section.
+        in the same transaction as every section. wait_cycles lists open
+        intents that are each waiting on the other, through waiting
+        assessments, with wait_cycles_omitted past the limit; see
+        docs/conflict-detection.md#wait-cycles.
       responses:
         "200":
           $ref: "#/components/responses/Success"
@@ -328,6 +331,9 @@ paths:
         Foremerge states which scopes overlap and how the declared operations
         relate. Whether that is a conflict, a duplicate or a dependency is a
         judgement about intent, which the agent doing the work records here.
+        When the assessment's action is waiting and the intent it waits on is
+        already waiting on this one, the response carries wait_cycle beside
+        the assessment's own fields. It is advice and changes no state.
       requestBody:
         required: true
         content:

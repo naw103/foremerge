@@ -188,7 +188,11 @@ threshold on location alone. So two paths are compared on their last segments:
 - Paths where one is the other followed by `/`, `:`, `.` or `#` are compared
   whole, as before: `resources/js/voice/` and `resources/js/voice/effects.js`,
   or `project.pbxproj` and `project.pbxproj:MARKETING_VERSION`. So is one path
-  written two ways, such as `tests/voice/` and `./tests/voice`.
+  written two ways, such as `tests/voice/` and `./tests/voice`, or a Windows
+  path written with `\` and with `/`: separators are folded together for this
+  comparison, so `src\billing\Invoice.rs` and `src/billing/Invoice.rs` still
+  meet. The stored scopes keep their spelling, and a match found this way is
+  never asserted. Containment, by contrast, compares paths as written.
 
 A path against a key that is not one, such as `file:app/Billing/Invoice.php`
 against `symbol:App\Billing\Invoice`, keeps the whole-key comparison. That is
