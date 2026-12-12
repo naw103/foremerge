@@ -27,7 +27,7 @@ fn existing_root_detector_signatures_and_materialized_shape_are_preserved() {
         Operation::Extend,
     );
 
-    let finding = foremerge_core::conflict::detect_pair(&replace, &extend)
+    let finding = foremerge::engine::conflict::detect_pair(&replace, &extend)
         .into_iter()
         .next()
         .unwrap();

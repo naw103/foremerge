@@ -1,7 +1,7 @@
 //! Pure publish-intent planning shared by storage adapters.
 
-use crate::conflict::{IntentCandidate, detect_pair, overlap_views};
-use foremerge_protocol::{
+use crate::engine::conflict::{IntentCandidate, detect_pair, overlap_views};
+use crate::protocol::{
     ConflictFinding, ConflictLifecycleIdentity, PlannedConflict, PublishIntentPlan,
     PublishIntentRelatedCandidate, ScopeClaim,
 };
@@ -247,7 +247,7 @@ fn swap_source_target_evidence(evidence: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foremerge_protocol::{Operation, Scope, ScopeClaim};
+    use crate::protocol::{Operation, Scope, ScopeClaim};
 
     fn candidate(id: &str, operation: Operation) -> IntentCandidate {
         IntentCandidate {

@@ -1,6 +1,6 @@
 //! Pure conflict coordination, approval, and resolution planning.
 
-use foremerge_protocol::{
+use crate::protocol::{
     ApproveConflictResolutionRequest, ConflictCoordinationDecision, ConflictCoordinationPlan,
     ConflictLifecycleFacts, ConflictLifecycleNoOpReason, ConflictLifecyclePlan,
     ConflictResolutionApprovalDecision, ConflictResolutionApprovalFact,
@@ -223,7 +223,7 @@ pub fn plan_conflict_resolution(
             proposal_digest: proposal.digest,
             transition: ConflictStatusTransition {
                 from: facts.status,
-                to: foremerge_protocol::ConflictLifecycleStatus::Resolved,
+                to: crate::protocol::ConflictLifecycleStatus::Resolved,
             },
         },
     })
@@ -650,11 +650,11 @@ fn validate_identifier(
 }
 
 fn coordinating_transition(
-    from: foremerge_protocol::ConflictLifecycleStatus,
+    from: crate::protocol::ConflictLifecycleStatus,
 ) -> ConflictStatusTransition {
     ConflictStatusTransition {
         from,
-        to: foremerge_protocol::ConflictLifecycleStatus::Coordinating,
+        to: crate::protocol::ConflictLifecycleStatus::Coordinating,
     }
 }
 
@@ -671,7 +671,7 @@ fn settled_noop<T>(facts: &ConflictLifecycleFacts) -> ConflictLifecyclePlan<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foremerge_protocol::ConflictLifecycleStatus;
+    use crate::protocol::ConflictLifecycleStatus;
 
     fn facts(status: ConflictLifecycleStatus) -> ConflictLifecycleFacts {
         ConflictLifecycleFacts {

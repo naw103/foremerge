@@ -10,6 +10,21 @@ use crate::cloud_auth::{
     ActiveCredential, ConnectorTokenResponse, DeviceAuthorizationPendingCredential,
     DeviceAuthorizationResponse, OAuthErrorResponse, PendingRevocationCredential, StoredCredential,
 };
+use crate::engine::{
+    normalize_publish_scopes, plan_conflict_coordination, plan_conflict_lifecycle,
+    plan_conflict_resolution, plan_conflict_resolution_approval,
+};
+use crate::protocol::sync::{
+    CanonicalEvent, Command, CommandEnvelope, CommandReceipt, ConflictResolutionApprovedPayload,
+    ConflictResolvedPayload, CoordinationSentPayload, ErrorEnvelope, EventPage, ProjectSnapshot,
+    SCHEMA_VERSION, SnapshotVerificationKey, SyncStatus,
+};
+use crate::protocol::{
+    Agent, ApproveConflictResolutionRequest, Conflict, ConflictFinding, ConflictLifecycleFacts,
+    ConflictLifecyclePlan, ConflictLifecycleStatus, ConflictResolution, ConflictResolutionApproval,
+    ConflictResolutionApprovalFact, CoordinateConflictRequest, CoordinationMessage, Intent,
+    LinkedCoordinationMessageFact, ResolveConflictSyncRequest,
+};
 use crate::{Store, git};
 use anyhow::{Context, Result, bail};
 use base64::{
@@ -18,21 +33,6 @@ use base64::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use foremerge_core::{
-    normalize_publish_scopes, plan_conflict_coordination, plan_conflict_lifecycle,
-    plan_conflict_resolution, plan_conflict_resolution_approval,
-};
-use foremerge_protocol::sync::{
-    CanonicalEvent, Command, CommandEnvelope, CommandReceipt, ConflictResolutionApprovedPayload,
-    ConflictResolvedPayload, CoordinationSentPayload, ErrorEnvelope, EventPage, ProjectSnapshot,
-    SCHEMA_VERSION, SnapshotVerificationKey, SyncStatus,
-};
-use foremerge_protocol::{
-    Agent, ApproveConflictResolutionRequest, Conflict, ConflictFinding, ConflictLifecycleFacts,
-    ConflictLifecyclePlan, ConflictLifecycleStatus, ConflictResolution, ConflictResolutionApproval,
-    ConflictResolutionApprovalFact, CoordinateConflictRequest, CoordinationMessage, Intent,
-    LinkedCoordinationMessageFact, ResolveConflictSyncRequest,
-};
 use reqwest::{Client, StatusCode, Url};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -4681,7 +4681,7 @@ pub fn snapshot_canonical_bytes(snapshot: &ProjectSnapshot) -> Result<Vec<u8>> {
         head_hash: &'a str,
         earliest_available_seq: u64,
         created_at: &'a str,
-        projections: &'a foremerge_protocol::sync::SnapshotProjections,
+        projections: &'a crate::protocol::sync::SnapshotProjections,
     }
     let value = serde_json::to_value(SnapshotMaterial {
         snapshot_id: &snapshot.snapshot_id,
@@ -5578,7 +5578,7 @@ fn project_coordination_message(
     tenant_id: &str,
     project_id: &str,
     message: &CoordinationMessage,
-    expected_transition: Option<foremerge_protocol::ConflictStatusTransition>,
+    expected_transition: Option<crate::protocol::ConflictStatusTransition>,
     applied_seq: u64,
     source_kind: &str,
     applied_at: &str,
@@ -5627,7 +5627,7 @@ fn project_coordination_message(
         return apply_cloud_conflict_transition(
             tx,
             &context,
-            foremerge_protocol::ConflictStatusTransition {
+            crate::protocol::ConflictStatusTransition {
                 from: context.facts.status,
                 to: context.facts.status,
             },
@@ -5755,7 +5755,7 @@ fn project_conflict_resolution_approval(
     tenant_id: &str,
     project_id: &str,
     approval: &ConflictResolutionApproval,
-    expected_transition: Option<foremerge_protocol::ConflictStatusTransition>,
+    expected_transition: Option<crate::protocol::ConflictStatusTransition>,
     applied_seq: u64,
     source_kind: &str,
     applied_at: &str,
@@ -5797,7 +5797,7 @@ fn project_conflict_resolution_approval(
         return apply_cloud_conflict_transition(
             tx,
             &context,
-            foremerge_protocol::ConflictStatusTransition {
+            crate::protocol::ConflictStatusTransition {
                 from: context.facts.status,
                 to: context.facts.status,
             },
@@ -5983,7 +5983,7 @@ fn project_conflict_resolution(
         return apply_cloud_conflict_transition(
             tx,
             &context,
-            foremerge_protocol::ConflictStatusTransition {
+            crate::protocol::ConflictStatusTransition {
                 from: ConflictLifecycleStatus::Resolved,
                 to: ConflictLifecycleStatus::Resolved,
             },
@@ -6276,7 +6276,7 @@ fn record_cloud_lifecycle_entity(
 fn apply_cloud_conflict_transition(
     tx: &Transaction<'_>,
     context: &ProjectedConflictLifecycle,
-    transition: foremerge_protocol::ConflictStatusTransition,
+    transition: crate::protocol::ConflictStatusTransition,
     applied_seq: u64,
     source_kind: &str,
     applied_at: &str,
@@ -9787,8 +9787,8 @@ fn sqlite_u64(value: i64, label: &str) -> rusqlite::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foremerge_protocol::RegisterAgentRequest;
-    use foremerge_protocol::sync::ProviderObservation;
+    use crate::protocol::RegisterAgentRequest;
+    use crate::protocol::sync::ProviderObservation;
     use serde_json::json;
 
     /// RFC 8032, section 7.1, test 2. The other snapshot tests sign with the
@@ -10188,15 +10188,14 @@ mod tests {
 
     #[test]
     fn client_privacy_boundary_allows_only_typed_resolution_rationale() {
-        let lifecycle = Command::ApproveConflictResolution(
-            foremerge_protocol::ApproveConflictResolutionRequest {
+        let lifecycle =
+            Command::ApproveConflictResolution(crate::protocol::ApproveConflictResolutionRequest {
                 approval_id: "apr_1".to_string(),
                 conflict_id: "cfl_1".to_string(),
                 agent_id: "agt_1".to_string(),
                 resolution: "Keep the additive contract".to_string(),
                 rationale: "It preserves both callers".to_string(),
-            },
-        );
+            });
         validate_cloud_command_payload(&serde_json::to_value(lifecycle).unwrap())
             .expect("typed proposal rationale is an intentional shared field");
 
@@ -10221,7 +10220,7 @@ mod tests {
             head_hash: "GENESIS".into(),
             earliest_available_seq: 1,
             created_at: "2026-08-29T00:00:00.000000Z".into(),
-            projections: foremerge_protocol::sync::SnapshotProjections {
+            projections: crate::protocol::sync::SnapshotProjections {
                 agents: vec![],
                 intents: vec![],
                 claims: vec![],
@@ -10242,7 +10241,7 @@ mod tests {
                 conflict_resolutions: vec![],
             },
             payload_hash: String::new(),
-            signature: foremerge_protocol::sync::SnapshotSignature {
+            signature: crate::protocol::sync::SnapshotSignature {
                 algorithm: "Ed25519".into(),
                 key_id: "key_1".into(),
                 value: String::new(),

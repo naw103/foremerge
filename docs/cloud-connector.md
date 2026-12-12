@@ -525,5 +525,4 @@ The connector ships in the ordinary open-source binary from 1.0 on, so there is
 no separate Cloud build to install. Every `foremerge cloud` command needs a
 Foremerge Cloud account: until `foremerge cloud login` links this repository to
 a Cloud project, nothing is sent anywhere and coordination stays on this
-machine. The shared `foremerge-core` and `foremerge-protocol` crates keep their
-own versions, independent of the CLI package version.
+machine.

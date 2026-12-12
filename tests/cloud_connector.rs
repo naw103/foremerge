@@ -9,6 +9,16 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer, SigningKey};
+use foremerge::protocol::sync::{
+    CanonicalEvent, Command as SyncCommand, CommandEnvelope, CommandReceipt,
+    ConflictResolutionApprovedPayload, ConflictResolvedPayload, CoordinationSentPayload, EventPage,
+    ProjectSnapshot, ProviderObservation, SCHEMA_VERSION, SnapshotProjections, SnapshotSignature,
+    SnapshotVerificationKey, StartWorkCommand, SyncStatus,
+};
+use foremerge::protocol::{
+    ConflictLifecycleStatus, ConflictResolution, ConflictResolutionApproval,
+    ConflictStatusTransition, CoordinationMessage,
+};
 use foremerge::{
     Foremerge, Store, api,
     cloud::{
@@ -20,16 +30,6 @@ use foremerge::{
         Agent, Conflict, Intent, Operation, PublishIntentRequest, RegisterAgentRequest,
         ResolveConflictRequest, Scope, ScopeClaim,
     },
-};
-use foremerge_protocol::sync::{
-    CanonicalEvent, Command as SyncCommand, CommandEnvelope, CommandReceipt,
-    ConflictResolutionApprovedPayload, ConflictResolvedPayload, CoordinationSentPayload, EventPage,
-    ProjectSnapshot, ProviderObservation, SCHEMA_VERSION, SnapshotProjections, SnapshotSignature,
-    SnapshotVerificationKey, StartWorkCommand, SyncStatus,
-};
-use foremerge_protocol::{
-    ConflictLifecycleStatus, ConflictResolution, ConflictResolutionApproval,
-    ConflictStatusTransition, CoordinationMessage,
 };
 use http_body_util::BodyExt;
 use rusqlite::{Connection, params};
@@ -1025,7 +1025,7 @@ fn resolved_conflict_history() -> (
 
     let resolution_text = "Keep the additive contract".to_string();
     let rationale = "It preserves both callers".to_string();
-    let proposal_digest = foremerge_core::conflict_resolution_proposal_digest(
+    let proposal_digest = foremerge::engine::conflict_resolution_proposal_digest(
         &conflict.id,
         &resolution_text,
         &rationale,
@@ -1487,7 +1487,7 @@ fn state_sensitive_command_envelopes_retain_the_optional_cas_capability() {
         &repo.root,
         CloudEnqueueRequest {
             command: SyncCommand::CoordinateConflict(
-                foremerge_protocol::CoordinateConflictRequest {
+                foremerge::protocol::CoordinateConflictRequest {
                     message_id: "msg_concurrent".to_string(),
                     conflict_id: "cfl_concurrent".to_string(),
                     from_agent_id: "agt_a".to_string(),

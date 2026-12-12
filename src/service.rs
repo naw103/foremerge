@@ -2,17 +2,17 @@ use crate::checks;
 use crate::cloud::{self, CloudEnqueueRequest, CloudMutationAttempt, RoutedMutationAttempt};
 use crate::conflict::{self, IntentCandidate};
 use crate::db::Store;
-use crate::git;
-use crate::hooks;
-use crate::model::*;
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use foremerge_core::{
+use crate::engine::{
     MAX_COORDINATION_MESSAGE_IDS, conflict_resolution_proposal_digest, normalize_publish_scopes,
     plan_conflict_coordination, plan_conflict_lifecycle, plan_conflict_resolution,
     plan_conflict_resolution_approval,
 };
-use foremerge_protocol::sync::Command as CloudCommand;
+use crate::git;
+use crate::hooks;
+use crate::model::*;
+use crate::protocol::sync::Command as CloudCommand;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -7361,8 +7361,8 @@ fn require_local_conflict_plan<T>(
     }
 }
 
-fn local_conflict_plan_error(error: foremerge_core::ConflictLifecyclePlanError) -> anyhow::Error {
-    if error.kind() == foremerge_core::ConflictLifecyclePlanErrorKind::InvalidCanonicalFacts {
+fn local_conflict_plan_error(error: crate::engine::ConflictLifecyclePlanError) -> anyhow::Error {
+    if error.kind() == crate::engine::ConflictLifecyclePlanErrorKind::InvalidCanonicalFacts {
         anyhow::anyhow!("CORRUPT_STORE: {}", error.message())
     } else {
         anyhow::Error::new(error)
@@ -8233,7 +8233,7 @@ mod tests {
         assert_eq!(conflict_status(&service, &conflict), "COORDINATING");
     }
 
-    /// The Cloud coordinator plans publications with foremerge-core's
+    /// The Cloud coordinator plans publications with the engine's
     /// planner while this service stores its own findings, and a conflict
     /// one side records and the other does not can never be reconciled. So
     /// the two must store the same conflicts, across the rules that decide
@@ -8241,9 +8241,7 @@ mod tests {
     /// task are one plan, and stopped work only gets a blocking finding.
     #[test]
     fn local_publication_stores_exactly_what_the_shared_planner_plans() {
-        use foremerge_core::{
-            PublishIntentCandidateFact, PublishIntentSource, plan_publish_intent,
-        };
+        use crate::engine::{PublishIntentCandidateFact, PublishIntentSource, plan_publish_intent};
         let service = Foremerge::new(Store::in_memory().unwrap());
         let register = |name: &str| outsider(&service, name);
         let publish = |agent: &Agent, task: &str, operation: Operation, summary: &str| {

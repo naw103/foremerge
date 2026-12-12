@@ -1,7 +1,7 @@
+use crate::engine::conflict_resolution_proposal_digest;
 use crate::model::{Event, EventChainAudit, Operation, Scope, ScopeClaim};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use foremerge_core::conflict_resolution_proposal_digest;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params, types::Type,
 };

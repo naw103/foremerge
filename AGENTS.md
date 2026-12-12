@@ -50,11 +50,8 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 ## Stack
 
 - Rust, edition 2024, minimum supported version 1.89 (pinned in `Cargo.toml`,
-  the `Makefile` and CI). Users install one crate, `foremerge`: a library and
-  two binaries, `foremerge` and `fmg`, which are thin wrappers over
-  `foremerge::cli::run`. It depends on two library crates in `crates/`, which
-  the Cloud service also uses: `foremerge-protocol` (the wire types) and
-  `foremerge-core` (the conflict rules).
+  the `Makefile` and CI). One crate, `foremerge`: a library and two binaries,
+  `foremerge` and `fmg`, which are thin wrappers over `foremerge::cli::run`.
 - SQLite through bundled `rusqlite`. Tokio, Axum for the loopback JSON API,
   clap for the CLI, MCP over stdio.
 - `npm/` holds the npm launcher and its package builder: plain Node 18+,
@@ -66,7 +63,8 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 | `src/service.rs` | the lifecycle: intents, claims, ChangeSets, the acceptance gate |
 | `src/db.rs` | schema, migrations, the append-only event chain |
 | `src/ledger.rs` | `ledger reset` and restore |
-| `src/conflict.rs` | conflict detection |
+| `src/engine.rs`, `src/engine/` | the conflict rules, as pure functions; `src/conflict.rs` is the ledger's view of them |
+| `src/protocol.rs`, `src/protocol/` | the domain and wire types, shared with a Cloud coordinator |
 | `src/checks.rs` | named verification checks, which run commands |
 | `src/mcp.rs`, `src/api.rs` | the MCP tool surface and the JSON API with its bearer token |
 | `src/integrations.rs` | `foremerge setup`: writes agent client configuration, embeds the skill |
@@ -113,7 +111,7 @@ cargo test --lib <module>::
 - **The skill exists in five copies.** `.codex/skills/foremerge/SKILL.md` is
   canonical and the other four are byte-for-byte copies.
   `tests/skill_parity.rs` fails on drift. See `CONTRIBUTING.md`.
-- **The version string lives in nine files plus the lockfile.** Do not bump
+- **The version string lives in seven files plus the lockfile.** Do not bump
   it outside a release commit.
 - **A changelog entry is a new file, not an edit to `CHANGELOG.md`.** A
   user-visible change adds its own file under `changelog.d/` in the same pull
@@ -155,7 +153,7 @@ Nothing deploys from `main`. A push or pull request there runs
 | --- | --- | --- |
 | push to `gh-pages` | the website at foremerge.com, through GitHub Pages | none on the host: maintainer only |
 | push of a `v*` tag | `.github/workflows/release.yml`: version check, tests on three platforms, five release archives, then the GitHub release | the publish job waits for the maintainer's approval in the `release` environment |
-| `cargo publish` | the three crates on crates.io, which cannot be replaced | manual, maintainer only |
+| `cargo publish` | the crate on crates.io, which cannot be replaced | manual, maintainer only |
 | `npm publish` | the launcher and five platform packages | manual, maintainer only, second factor |
 | `mcp-publisher publish` | the MCP registry listing from `server.json` | manual, maintainer only |
 

@@ -38,10 +38,12 @@ The crate exposes a library and the `foremerge` binary:
 src/
   main.rs      command-line entry point and process startup
   lib.rs       public library surface
-  model.rs     request, response, and domain data types
+  protocol.rs  domain and wire types, with the sync envelopes in protocol/
+  model.rs     those types plus the local-only request and report types
   db.rs        SQLite schema, transactions, event log, and graph storage
   service.rs   coordination use cases and lifecycle gates
-  conflict.rs  deterministic intent analysis and conflict rules
+  engine.rs    deterministic intent analysis and conflict rules, in engine/
+  conflict.rs  those findings as ledger conflicts, with ids and status
   git.rs       repository discovery, snapshots, and command execution
   exclusions.rs operator-owned validation exclusion policy
   checks.rs    private named-verification registry

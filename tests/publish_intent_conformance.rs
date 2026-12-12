@@ -1,7 +1,7 @@
-use foremerge_core::{
+use foremerge::engine::{
     PublishIntentCandidateFact, PublishIntentSource, conflict::IntentCandidate, plan_publish_intent,
 };
-use foremerge_protocol::ScopeClaim;
+use foremerge::protocol::ScopeClaim;
 use serde_json::Value;
 
 fn candidate(value: &Value) -> IntentCandidate {

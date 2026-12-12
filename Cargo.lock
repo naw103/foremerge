@@ -806,8 +806,6 @@ dependencies = [
  "chrono",
  "clap",
  "ed25519-dalek",
- "foremerge-core",
- "foremerge-protocol",
  "http-body-util",
  "keyring",
  "libc",
@@ -824,25 +822,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "foremerge-core"
-version = "0.4.0"
-dependencies = [
- "foremerge-protocol",
- "regex",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "foremerge-protocol"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
 ]
 
 [[package]]

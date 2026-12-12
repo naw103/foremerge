@@ -1,10 +1,6 @@
-[workspace]
-members = [".", "crates/foremerge-protocol", "crates/foremerge-core"]
-resolver = "3"
-
 # Since the minimum Rust reached 1.88, Clippy asks for nested `if`s to become
 # let chains. That is style only, so either form is accepted.
-[workspace.lints.clippy]
+[lints.clippy]
 collapsible_if = "allow"
 
 [package]
@@ -64,8 +60,6 @@ tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "net", "pro
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
-foremerge-core = { version = "0.4.0", path = "crates/foremerge-core" }
-foremerge-protocol = { version = "0.4.0", path = "crates/foremerge-protocol", features = ["conflict-coordination"] }
 
 # Runs its own harness so the test binary can stand in for the Codex, Claude
 # and Cursor CLIs as a real executable on every platform, Windows included.
@@ -79,9 +73,6 @@ http-body-util = "0.1"
 predicates = "3.1"
 tempfile = "3.21"
 tower = { version = "0.5", features = ["util"] }
-
-[lints]
-workspace = true
 
 [profile.release]
 lto = "thin"

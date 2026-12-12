@@ -101,15 +101,13 @@ deleted, and `cargo test --test changelog_fragments` should pass.
 
 ## 4. Bump every file that carries the version
 
-Nine files carry the version string, plus the lockfile. `CHANGELOG.md` is step
+Seven files carry the version string, plus the lockfile. `CHANGELOG.md` is step
 3 and is not repeated here. Missing any one of them ships assets that disagree
 with each other.
 
 | File | What it is |
 | --- | --- |
-| `Cargo.toml` | the crate version, and what the release workflow checks the tag against. Also the `version` of the `foremerge-core` and `foremerge-protocol` dependencies |
-| `crates/foremerge-protocol/Cargo.toml` | the library crate's version, kept equal to `foremerge` |
-| `crates/foremerge-core/Cargo.toml` | the library crate's version, and the `version` of its `foremerge-protocol` dependency |
+| `Cargo.toml` | the crate version, and what the release workflow checks the tag against |
 | `Cargo.lock` | regenerate with `cargo check` after the `Cargo.toml` edit |
 | `README.md` | the status line near the top that names the current version |
 | `docs/openapi.yaml` | `info.version`, the published API contract |
@@ -212,26 +210,13 @@ This is manual. No workflow does it.
 
 ```console
 git switch main && git pull
-cargo publish -p foremerge-protocol -p foremerge-core -p foremerge --locked --dry-run
-cargo publish -p foremerge-protocol -p foremerge-core -p foremerge --locked
+cargo publish -p foremerge --locked --dry-run
+cargo publish -p foremerge --locked
 ```
 
-Three crates are published together. `foremerge` is the only one a user
-installs. `foremerge-protocol` (the wire types) and `foremerge-core` (the
-conflict rules) are libraries it depends on, and crates.io refuses a crate whose
-dependencies it does not hold. Cargo uploads them in dependency order: protocol,
-core, then `foremerge`. Publishing several packages in one command needs Cargo
-1.90 or newer, which is newer than the minimum supported Rust version, so run it
-on stable. A dry run of `foremerge` alone fails until the other two are
-published at the same version.
-
-The uploads are separate, so a failure partway can leave the first crates
-published. Do not bump the version: fix the cause and run the command again with
-only the crates that are missing.
-
 Publish only after the GitHub release exists, so the two never disagree. A
-crates.io version cannot be replaced, only yanked, and a crate name is
-permanent, so the dry run is not optional.
+crates.io version cannot be replaced, only yanked, so the dry run is not
+optional.
 
 ### Then npm
 

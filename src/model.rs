@@ -1,10 +1,10 @@
 //! Compatibility facade for Foremerge's public protocol types.
 //!
-//! Wire and domain types live in `foremerge-protocol` so the local product and
+//! Wire and domain types live in [`protocol`](crate::protocol) so the local product and
 //! the Cloud coordinator compile against one definition. `DoctorReport` stays
 //! in this crate because it includes diagnostics from local-only integrations.
 
-pub use foremerge_protocol::*;
+pub use crate::protocol::*;
 use serde::{Deserialize, Serialize};
 
 /// Run a trusted named check on the merge of two ChangeSets' candidate
