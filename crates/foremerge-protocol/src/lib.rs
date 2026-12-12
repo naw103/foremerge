@@ -944,7 +944,8 @@ pub struct Updates {
 /// One change that touches an agent's open work, made by someone else.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UpdateEntry {
-    /// `conflict`, `conflict_settled`, `message`, `assessed`,
+    /// `conflict`, `conflict_settled`, `conflict_approved`, `message`,
+    /// `assessed`,
     /// `related_accepted`, `related_landed`, `related_discarded` or `adopted`.
     pub kind: String,
     pub at: String,

@@ -1822,7 +1822,14 @@ async fn attached_updates(
     .ok()?;
     remember_told(told, agent, &updates.next_cursor);
     if updates.entries.is_empty() {
-        return None;
+        // Nothing yet is not nothing: what is still unread may be a HIGH
+        // conflict or a message, so the agent has to hear that it is there.
+        return updates.more.then(|| {
+            format!(
+                "Foremerge has more updates for {agent} than this call read, and they may include a HIGH conflict or a message. Before editing further, call read_updates with after {} until more is false.",
+                updates.next_cursor
+            )
+        });
     }
     let mut text = format!("Foremerge updates for {agent} since your last Foremerge call:");
     for entry in &updates.entries {
@@ -2510,7 +2517,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "read_updates",
             "Read updates on your work",
-            "Read what other agents changed around your open intents since a cursor: conflicts they created with your work, messages to you, your conflicts they settled, their assessments of your intents, and related intents accepted, landed or discarded. New entries also arrive with your other Foremerge calls; read here after a context summary (no after) or to page on. Read-only: pass next_cursor back as after; more says whether entries remain. Returns {entries, next_cursor, more}, oldest first; each entry has kind, summary, the ids involved and any text written.",
+            "Read what other agents changed around your open intents since a cursor: conflicts they created with your work, messages to you, your conflicts they settled, their assessments of your intents, and related intents accepted, landed or discarded. In a repository linked to Foremerge Cloud that covers conflicts, messages, approvals and resolutions from other machines. New entries also arrive with your other Foremerge calls; read here after a context summary (no after) or to page on. Read-only: pass next_cursor back as after; more says whether entries remain. Returns {entries, next_cursor, more}, oldest first; each entry has kind, summary, the ids involved and any text written.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...)." },
                 "after": { "type": "string", "description": "A next_cursor from an earlier read. Omit to read from your registration." },
@@ -4473,6 +4480,67 @@ mod tests {
             called["structuredContent"].get("defect_report").is_none(),
             "{called}"
         );
+    }
+
+    /// Codex review of I-071: the first call after a long stretch of other
+    /// agents' events must not look like "nothing new". A read goes on over
+    /// empty pages, and when even that does not reach the end, the agent is
+    /// told there is more and where to go on.
+    #[tokio::test]
+    async fn updates_behind_empty_pages_are_shown_or_announced() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+                .id
+        };
+        let (reader, bystander, sender) = (
+            register("reader"),
+            register("bystander"),
+            register("sender"),
+        );
+        let send = |to: &str, words: &str| {
+            service
+                .coordinate_with_agent(CoordinateRequest {
+                    from_agent_id: sender.clone(),
+                    to_agent_id: to.to_string(),
+                    message: words.to_string(),
+                    conflict_id: None,
+                    changeset_id: None,
+                })
+                .unwrap();
+        };
+        // More than one page holds, less than one read goes through.
+        for _ in 0..120 {
+            send(&bystander, "not for the reader");
+        }
+        send(&reader, "stop before you edit");
+        let told = Mutex::new(HashMap::new());
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(text.contains("stop before you edit"), "{text}");
+        assert_eq!(attached_updates(&service, &told, &reader).await, None);
+
+        // More than one read goes through.
+        for _ in 0..620 {
+            send(&bystander, "not for the reader");
+        }
+        send(&reader, "and once more");
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(
+            text.contains("more updates") && text.contains("read_updates with after u1."),
+            "{text}"
+        );
+        assert!(!text.contains("and once more"), "{text}");
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(text.contains("and once more"), "{text}");
     }
 
     async fn tools_call_result(service: &Foremerge, name: &str, arguments: Value) -> Value {

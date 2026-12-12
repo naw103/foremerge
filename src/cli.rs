@@ -2008,6 +2008,9 @@ struct ToldUpdates {
 /// the worktree being edited are kept.
 const TOLD_AGENTS_LIMIT: usize = 200;
 
+/// The most pages one check reads for one agent.
+const HOOK_PAGES: usize = 10;
+
 /// The notice for the agents of the worktree being edited, moving each one's
 /// position past what the notice covers.
 ///
@@ -2030,15 +2033,30 @@ fn hook_updates(
         let reader = std::slice::from_ref(agent);
         // A position the ledger does not know is from before it was reset or
         // restored.
-        let after = positions
+        let mut after = positions
             .get(agent)
             .filter(|cursor| crate::updates::cursor_fits(&tx, reader, cursor))
             .cloned();
-        let updates =
-            crate::updates::collect(&tx, reader, after.as_deref(), crate::updates::DEFAULT_LIMIT)?;
-        more |= updates.more;
-        entries.extend(updates.entries);
-        positions.insert(agent.clone(), updates.next_cursor);
+        // Read to the end rather than one page: what is worth showing may come
+        // after a page that is not, and the edit does not wait for the next
+        // check.
+        for page in 1..=HOOK_PAGES {
+            let updates = crate::updates::collect(
+                &tx,
+                reader,
+                after.as_deref(),
+                crate::updates::DEFAULT_LIMIT,
+            )?;
+            entries.extend(updates.entries);
+            after = Some(updates.next_cursor);
+            if !updates.more {
+                break;
+            }
+            more |= page == HOOK_PAGES;
+        }
+        if let Some(position) = after {
+            positions.insert(agent.clone(), position);
+        }
     }
     if positions.len() > TOLD_AGENTS_LIMIT {
         positions.retain(|agent, _| agents.contains(agent));
@@ -2074,13 +2092,15 @@ fn updates_notice(
         .iter()
         .filter(|entry| match entry.kind.as_str() {
             "conflict" => entry.severity.as_deref() == Some("HIGH"),
-            "message" | "conflict_settled" | "related_accepted" | "related_landed"
-            | "related_discarded" | "adopted" => true,
+            "message" | "conflict_settled" | "conflict_approved" | "related_accepted"
+            | "related_landed" | "related_discarded" | "adopted" => true,
             _ => false,
         })
         .collect::<Vec<_>>();
     if urgent.is_empty() {
-        return Ok(None);
+        return Ok(more.then(|| {
+            "Foremerge: there are more updates on open work in this worktree than one check reads, and they may include a HIGH conflict or a message. Before editing further, read your own with read_updates until more is false. This notice never blocks the edit.".to_string()
+        }));
     }
     let mut notice =
         "Foremerge: other agents changed things around open work in this worktree since you last checked. Each line names the agent whose work it is about; only the lines for your own agent id are yours to act on:"

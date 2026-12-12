@@ -321,8 +321,10 @@ paths:
       description: >-
         Read-only. Entries come from the event log after the cursor, oldest
         first, for the agent's intents that are neither COMMITTED nor
-        DISCARDED, leaving out what the agent did itself. The data is an
-        Updates object. Unknown query parameters are refused.
+        DISCARDED, leaving out what the agent did itself, and from what the
+        last Cloud sync brought when the repository is linked. Each read uses
+        the intents and log as they are then, so one cursor can return
+        different entries later. The data is an Updates object. Unknown query parameters are refused.
       parameters:
         - $ref: "#/components/parameters/AgentId"
         - name: after
@@ -962,14 +964,16 @@ components:
             for this agent; anywhere else it is refused with INVALID_INPUT.
         more:
           type: boolean
-          description: True when the read stopped at limit or its scan bound.
+          description: >-
+            True when the read stopped before the end, even if entries is
+            empty. Read on from next_cursor.
     UpdateEntry:
       type: object
       required: [kind, at, event_id, agent_id, summary]
       properties:
         kind:
           type: string
-          enum: [conflict, conflict_settled, message, assessed, related_accepted, related_landed, related_discarded, adopted]
+          enum: [conflict, conflict_settled, conflict_approved, message, assessed, related_accepted, related_landed, related_discarded, adopted]
         at: { type: string }
         event_id: { type: string }
         agent_id:
