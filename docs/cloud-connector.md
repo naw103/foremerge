@@ -219,7 +219,10 @@ the normal mutation service, runs conflict detection, creates a synthetic
 `conflict_detection`, or appends to the local `events` journal. Stable
 client-chosen agent and intent ids reconcile a pending local attempt with its
 canonical event as one user-visible row. Local-only worktree/Git fields and
-private intent rationale/metadata remain local. A cloud projection provenance
+private intent rationale/metadata remain local. So does what became of the work
+here: claiming, starting, finishing and discarding are not published to Cloud,
+so a replayed event or snapshot never moves a local status or activity time
+backwards. A cloud projection provenance
 sidecar records `CLOUD_ONLY` versus `LOCAL_RECONCILED` and retains the canonical
 remote JSON.
 

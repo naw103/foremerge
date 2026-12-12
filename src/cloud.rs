@@ -1348,18 +1348,44 @@ fn build_http_client(timeout_seconds: u64) -> Result<Client> {
         .map_err(Into::into)
 }
 
-async fn read_bounded_response(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+enum BodyError {
+    TooLarge,
+    Interrupted(reqwest::Error),
+}
+
+/// Reads a response body, holding no more than `max_bytes` of it.
+///
+/// A chunked response does not say how long it is, so the limit has to be
+/// checked as the body arrives: `Response::bytes` would hold all of it first.
+async fn read_body_within(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BodyError> {
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
-        bail!("RESOURCE_LIMIT: cloud authentication response exceeds {max_bytes} bytes");
+        return Err(BodyError::TooLarge);
     }
-    let bytes = response.bytes().await?;
-    if bytes.len() > max_bytes {
-        bail!("RESOURCE_LIMIT: cloud authentication response exceeds {max_bytes} bytes");
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(BodyError::Interrupted)? {
+        if chunk.len() > max_bytes - body.len() {
+            return Err(BodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(body)
+}
+
+async fn read_bounded_response(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    read_body_within(response, max_bytes)
+        .await
+        .map_err(|error| match error {
+            BodyError::TooLarge => anyhow::anyhow!(
+                "RESOURCE_LIMIT: cloud authentication response exceeds {max_bytes} bytes"
+            ),
+            BodyError::Interrupted(error) => error.into(),
+        })
 }
 
 async fn begin_device_authorization(
@@ -6657,6 +6683,7 @@ fn project_intent(
             },
         )
         .optional()?;
+    let (status, updated_at) = reconciled_intent_lifecycle(tx, project_id, intent)?;
     let previous_provenance = projection_provenance(tx, project_id, "Intent", &intent.id)?;
     let provenance = match (&existing, previous_provenance.as_deref()) {
         (None, Some(_)) => bail!("CORRUPT_STORE: projected intent provenance has no typed row"),
@@ -6694,9 +6721,9 @@ fn project_intent(
                     serde_json::to_string(&intent.scopes)?,
                     serde_json::to_string(&intent.depends_on)?,
                     serde_json::to_string(&intent.metadata)?,
-                    intent.status,
+                    status,
                     intent.created_at,
-                    intent.updated_at,
+                    updated_at,
                 ],
             )?;
         } else {
@@ -6709,9 +6736,9 @@ fn project_intent(
                 params![
                     intent.id,
                     intent.summary,
-                    intent.status,
+                    status,
                     intent.created_at,
-                    intent.updated_at,
+                    updated_at,
                 ],
             )?;
         }
@@ -6794,6 +6821,50 @@ fn project_intent(
         &serde_json::to_value(intent)?,
         applied_at,
     )
+}
+
+/// The status and activity time an intent has once Cloud's copy is applied.
+///
+/// Claiming, starting, finishing and discarding work are not published to
+/// Cloud, so its copy can be older than the row here: replaying a publication
+/// must not turn discarded or finished work back into a fresh intent. Cloud's
+/// status is taken only where nothing here has changed the one Cloud last
+/// gave, which for an intent not yet synced is the `INTENT` it was published
+/// with. Activity never moves backwards, because how long work has been quiet
+/// decides whether it counts as stopped.
+fn reconciled_intent_lifecycle(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    canonical: &Intent,
+) -> Result<(String, String)> {
+    let local: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT i.status, i.updated_at,
+                    COALESCE(json_extract(e.canonical_json, '$.status'), 'INTENT')
+             FROM intents i
+             LEFT JOIN cloud_projection_entities e
+               ON e.project_id = ?2 AND e.entity_type = 'Intent' AND e.entity_id = i.id
+             WHERE i.id = ?1",
+            params![canonical.id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, updated_at, last_from_cloud)) = local else {
+        return Ok((canonical.status.clone(), canonical.updated_at.clone()));
+    };
+    if status != last_from_cloud {
+        return Ok((status, updated_at));
+    }
+    let local_is_later = DateTime::parse_from_rfc3339(&updated_at)
+        .context("CORRUPT_STORE: local intent updated_at is not RFC3339")?
+        > DateTime::parse_from_rfc3339(&canonical.updated_at)
+            .context("CLOUD_PROJECTION_INVALID: intent updated_at is not RFC3339")?;
+    let updated_at = if local_is_later {
+        updated_at
+    } else {
+        canonical.updated_at.clone()
+    };
+    Ok((canonical.status.clone(), updated_at))
 }
 
 #[derive(Debug)]
@@ -9185,20 +9256,16 @@ async fn refresh_connector_credential(
             }
         };
         let status = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_AUTH_RESPONSE_BYTES as u64)
-        {
-            bail!("RESOURCE_LIMIT: connector refresh response is too large");
-        }
-        let bytes = response.bytes().await.map_err(|_| {
-            anyhow::anyhow!(
-                "CLOUD_UNAVAILABLE: connector refresh response ended early; retrying the stable rotation is safe"
-            )
-        })?;
-        if bytes.len() > MAX_AUTH_RESPONSE_BYTES {
-            bail!("RESOURCE_LIMIT: connector refresh response is too large");
-        }
+        let bytes = read_body_within(response, MAX_AUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|error| match error {
+                BodyError::TooLarge => {
+                    anyhow::anyhow!("RESOURCE_LIMIT: connector refresh response is too large")
+                }
+                BodyError::Interrupted(_) => anyhow::anyhow!(
+                    "CLOUD_UNAVAILABLE: connector refresh response ended early; retrying the stable rotation is safe"
+                ),
+            })?;
         if status.is_success() {
             let response: ConnectorTokenResponse = serde_json::from_slice(&bytes)
                 .context("CLOUD_PROTOCOL_ERROR: decode connector refresh response")?;
@@ -9429,16 +9496,13 @@ impl<'a> CloudHttp<'a> {
                         rejected_token = Some(token);
                         continue;
                     }
-                    if response
-                        .content_length()
-                        .is_some_and(|length| length > max_bytes as u64)
-                    {
-                        bail!("RESOURCE_LIMIT: cloud response exceeds {max_bytes} bytes");
-                    }
-                    let bytes = response.bytes().await?;
-                    if bytes.len() > max_bytes {
-                        bail!("RESOURCE_LIMIT: cloud response exceeds {max_bytes} bytes");
-                    }
+                    let bytes = match read_body_within(response, max_bytes).await {
+                        Ok(bytes) => bytes,
+                        Err(BodyError::TooLarge) => {
+                            bail!("RESOURCE_LIMIT: cloud response exceeds {max_bytes} bytes")
+                        }
+                        Err(BodyError::Interrupted(error)) => return Err(error.into()),
+                    };
                     if status.is_success() {
                         return serde_json::from_slice(&bytes)
                             .context("CLOUD_PROTOCOL_ERROR: decode cloud JSON response");
@@ -9536,47 +9600,32 @@ impl<'a> CloudHttp<'a> {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .and_then(bounded_retry_after);
-        if response
-            .content_length()
-            .is_some_and(|length| length > max_bytes as u64)
-        {
-            let ambiguous = status.is_success() || retryable_status(status);
-            return Err(CommandPostError::new(
-                if ambiguous {
-                    "CLOUD_RECEIPT_AMBIGUOUS"
-                } else {
-                    "RESOURCE_LIMIT"
-                },
-                format!("cloud command response exceeds {max_bytes} bytes"),
-                ambiguous,
-            )
-            .with_response(status, None, retry_after));
-        }
-        let bytes = response.bytes().await.map_err(|_| {
-            CommandPostError::new(
-                if status.is_success() {
-                    "CLOUD_RECEIPT_AMBIGUOUS"
-                } else {
-                    "CLOUD_UNAVAILABLE"
-                },
-                "cloud command response ended before it was complete",
-                status.is_success() || retryable_status(status),
-            )
-            .with_response(status, None, retry_after.clone())
-        })?;
-        if bytes.len() > max_bytes {
-            let ambiguous = status.is_success() || retryable_status(status);
-            return Err(CommandPostError::new(
-                if ambiguous {
-                    "CLOUD_RECEIPT_AMBIGUOUS"
-                } else {
-                    "RESOURCE_LIMIT"
-                },
-                format!("cloud command response exceeds {max_bytes} bytes"),
-                ambiguous,
-            )
-            .with_response(status, None, retry_after));
-        }
+        let bytes = read_body_within(response, max_bytes)
+            .await
+            .map_err(|error| {
+                let ambiguous = status.is_success() || retryable_status(status);
+                match error {
+                    BodyError::TooLarge => CommandPostError::new(
+                        if ambiguous {
+                            "CLOUD_RECEIPT_AMBIGUOUS"
+                        } else {
+                            "RESOURCE_LIMIT"
+                        },
+                        format!("cloud command response exceeds {max_bytes} bytes"),
+                        ambiguous,
+                    ),
+                    BodyError::Interrupted(_) => CommandPostError::new(
+                        if status.is_success() {
+                            "CLOUD_RECEIPT_AMBIGUOUS"
+                        } else {
+                            "CLOUD_UNAVAILABLE"
+                        },
+                        "cloud command response ended before it was complete",
+                        ambiguous,
+                    ),
+                }
+                .with_response(status, None, retry_after.clone())
+            })?;
         if status.is_success() {
             return serde_json::from_slice(&bytes).map_err(|_| {
                 CommandPostError::new(
@@ -9882,6 +9931,94 @@ mod tests {
         let mut payload = serde_json::to_value(&observation).unwrap();
         payload["new_authority"] = json!(true);
         assert!(serde_json::from_value::<ProjectedProviderObservation>(payload).is_err());
+    }
+
+    /// Cloud's own progress still arrives, for a row nothing here has touched.
+    #[test]
+    fn cloud_moves_an_intent_until_something_here_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("foremerge.db")).unwrap();
+        ensure_replication_state(&store, "prj_remote").unwrap();
+        let mut conn = store.lock().unwrap();
+        let tx = Store::immediate_tx(&mut conn).unwrap();
+        ensure_projection_state_tx(
+            &tx,
+            "prj_remote",
+            Some("ten_remote"),
+            "2026-10-19T12:00:00Z",
+        )
+        .unwrap();
+        let agent: Agent = serde_json::from_value(json!({
+            "id": "agt_remote", "name": "remote", "model": null, "capabilities": [],
+            "worktree": null, "git_branch": null, "git_head": null, "status": "ACTIVE",
+            "registered_at": "2026-10-19T12:00:00Z"
+        }))
+        .unwrap();
+        project_agent(
+            &tx,
+            "prj_remote",
+            "ten_remote",
+            &agent,
+            1,
+            "EVENT",
+            "2026-10-19T12:00:00Z",
+        )
+        .unwrap();
+        let apply = |seq: u64, status: &str, minute: u64| {
+            let intent: Intent = serde_json::from_value(json!({
+                "id": "int_remote", "agent_id": "agt_remote", "task_id": "tsk_remote",
+                "task": "remote", "summary": "Remote work", "rationale": null,
+                "scopes": [], "depends_on": [], "metadata": {}, "status": status,
+                "created_at": "2026-10-19T12:00:00Z",
+                "updated_at": format!("2026-10-19T12:{minute:02}:00Z")
+            }))
+            .unwrap();
+            project_intent(
+                &tx,
+                "prj_remote",
+                "ten_remote",
+                &intent,
+                seq,
+                "SNAPSHOT",
+                "2026-10-19T13:00:00Z",
+            )
+            .unwrap();
+            tx.query_row(
+                "SELECT status, updated_at FROM intents WHERE id = 'int_remote'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        let at = |status: &str, time: &str| (status.to_string(), time.to_string());
+        assert_eq!(apply(2, "INTENT", 1), at("INTENT", "2026-10-19T12:01:00Z"));
+        assert_eq!(
+            apply(3, "CLAIMED", 2),
+            at("CLAIMED", "2026-10-19T12:02:00Z")
+        );
+        assert_eq!(
+            apply(4, "IN_PROGRESS", 3),
+            at("IN_PROGRESS", "2026-10-19T12:03:00Z")
+        );
+        // Activity here that changed no status, written with another offset.
+        tx.execute(
+            "UPDATE intents SET updated_at = '2026-10-19T14:10:00+02:00'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(5, "IN_PROGRESS", 4),
+            at("IN_PROGRESS", "2026-10-19T14:10:00+02:00")
+        );
+        tx.execute(
+            "UPDATE intents SET status = 'DISCARDED', updated_at = '2026-10-19T12:20:00Z'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(6, "IN_PROGRESS", 30),
+            at("DISCARDED", "2026-10-19T12:20:00Z")
+        );
     }
 
     #[test]
