@@ -1,6 +1,6 @@
 # Limitations and trust model
 
-Foremerge is pre-1.0 local coordination software. It makes concurrent agent work
+Foremerge is local coordination software. It makes concurrent agent work
 more visible; it does not make untrusted code, commands, agents, or repositories
 safe. This document is intentionally direct about the boundary.
 
@@ -152,7 +152,7 @@ What is still not checked:
 
 ## Network exposure
 
-Loopback is the only bind mode accepted by the MVP CLI. Removing that guard or
+Loopback is the only bind mode accepted by the CLI. Removing that guard or
 embedding the API on a non-loopback listener can expose repository intent,
 paths, validation output, and coordination controls; doing so requires an
 explicit authentication, encryption, and network-isolation plan. MCP stdio
@@ -160,7 +160,7 @@ clients inherit the permissions of the process that launches them.
 
 ## Scale and portability
 
-The MVP targets small, local agent teams and repository-sized event histories.
+Foremerge targets small, local agent teams and repository-sized event histories.
 Large-scale latency, long-running retention, and hundreds of concurrent writers
 have not been established until published benchmark artifacts say otherwise.
 Worktree paths and Git status entries are represented in the public protocol as
@@ -171,9 +171,9 @@ CI is the authoritative platform-compatibility record. Linux runs MSRV and
 stable full gates, macOS runs the complete integration suite, and Windows runs
 portable library/binary tests, the executable benchmark corpus, and an explicit
 validation-timeout cleanup test before binaries release. A platform absent from
-CI should be treated as unverified. Public CLI, API, MCP, and event schemas may
-still change before 1.0; migrations and breaking changes will be called out in
-the changelog.
+CI should be treated as unverified. What a 1.x release may and may not change in
+the CLI, API, MCP, and event shapes is listed under
+[Compatibility](protocol.md#compatibility).
 
 The tagged `0.1.0` schema is the first supported database boundary. SQLite files
 created by untagged development snapshots before that release may need their

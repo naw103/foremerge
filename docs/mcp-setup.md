@@ -109,7 +109,7 @@ prerequisite for MCP when both are configured for the same database.
 
 ## Tool inventory
 
-The complete MVP MCP tool surface is:
+The complete MCP tool surface is:
 
 | Tool | Purpose |
 | --- | --- |
@@ -848,7 +848,7 @@ data, and a panic outside a coordinator task do not carry a report.
 ### The HTTP daemon is not running
 
 That does not prevent the stdio MCP mode from using its configured SQLite
-database. The MVP has no daemon autostart or automatic endpoint discovery.
+database. There is no daemon autostart or automatic endpoint discovery.
 
 ## Upgrading Foremerge
 

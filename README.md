@@ -348,7 +348,7 @@ foremerge --cwd ../payments-paypal --json agent register \
 Another worktree in the same repository sees the registered agent and its
 intents immediately. You can override storage with `--database PATH` or
 `FOREMERGE_DB`, but every local agent must point at the same database to share
-state. The MVP does not replicate SQLite across machines; do not infer
+state. Foremerge does not replicate SQLite across machines; do not infer
 distributed safety from a network-mounted database.
 
 Foremerge snapshots Git state for ChangeSet fingerprints and accepted refs. It
@@ -557,14 +557,14 @@ Do not print, commit, or share the token. `/healthz` is database-free process
 liveness and `/readyz` is a bounded non-waiting store probe; both are public.
 Every `/v1` route, including the paged event-chain audit, requires the token unless
 the daemon was deliberately started with `--no-auth` for a trusted local test.
-The MVP refuses non-loopback binds and is not a hardened multi-tenant service.
+Foremerge refuses non-loopback binds and is not a hardened multi-tenant service.
 
 The CLI escape hatch `foremerge request` reads local auth automatically. A
 runnable curl walkthrough is in
 [`examples/api-requests.sh`](examples/api-requests.sh); the full route and error
 reference is [JSON API](docs/json-api.md).
 
-## What the MVP deliberately does not claim
+## What Foremerge deliberately does not claim
 
 - Conflict detection is deterministic and explainable, but heuristic. It can
   miss synonymous concepts and warn on compatible work.
@@ -611,7 +611,7 @@ repository is linked nothing is sent anywhere. See the
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |
 | [Validation exclusion ADR](docs/adr/0001-validation-exclusion-rules.md) | Which generated paths may validation ignore, and why? |
 | [Roadmap](docs/roadmap.md) | What is current, next, later, or a non-goal? |
-| [Limitations](docs/limitations.md) | What does the MVP not guarantee? |
+| [Limitations](docs/limitations.md) | What does Foremerge not guarantee? |
 | [Brand](docs/brand.md) | Which mark, colors, type, icons, and CLI output rules apply to any Foremerge surface? |
 
 Also see the [changelog](CHANGELOG.md), [security policy](SECURITY.md), and

@@ -673,7 +673,7 @@ something, the response carries a `warnings` array (`dropped_lines`,
 Every later read of the ChangeSet returns it, and the
 `changeset.committed` event stores the same object as the immutable copy. The
 caller
-remains responsible for supplying the intended target ref; the MVP does not
+remains responsible for supplying the intended target ref; Foremerge does not
 perform the merge.
 
 ## Coordinate and read the inbox
@@ -719,7 +719,7 @@ fm_curl --get "$FOREMERGE_URL/v1/events" \
 ```
 
 Store the last consumed `seq` and request later events. The endpoint returns
-ordinary JSON; it is not SSE or a long-lived stream in the MVP.
+ordinary JSON; it is not SSE or a long-lived stream.
 
 ## Graph
 
@@ -757,7 +757,7 @@ The current status mapping is:
 | unclassified failure | `500` |
 
 Before retrying a mutation after a transport failure, query current state. The
-MVP API does not promise general HTTP idempotency keys. Generated IDs and the
+API does not promise general HTTP idempotency keys. Generated IDs and the
 append-only event log make duplicate semantic actions visible, but clients
 should not assume a repeated POST is deduplicated.
 

@@ -4,7 +4,7 @@ Foremerge is building the smallest credible coordination layer above Git. The
 roadmap is ordered by evidence and interoperability, not dates. Items are plans,
 not promises, unless a release note marks them shipped.
 
-## Shipped local proof (through 0.7.0)
+## Shipped local proof (through 1.0.0)
 
 The current local release establishes the core thesis on one developer machine:
 
@@ -29,7 +29,7 @@ The current local release establishes the core thesis on one developer machine:
 - deterministic intent-conflict and duplicate-work warnings, `related_work` on
   publish, and `record_assessment` for the agent's own verdict, rationale, and
   action;
-- MCP, CLI, and versioned JSON API access to the same service, across 19 MCP
+- MCP, CLI, and versioned JSON API access to the same service, across 23 MCP
   tools whose descriptions and parameters are documented and size-budgeted;
 - verification-gated ChangeSet acceptance, where MCP and the HTTP validate
   endpoint run only a check registered by name, at the root of the ChangeSet's
@@ -45,6 +45,17 @@ The current local release establishes the core thesis on one developer machine:
 - ledger migration only when the operator runs `foremerge ledger migrate`,
   which backs the ledger up first; every other command refuses an older ledger
   and leaves it untouched;
+- a scope check at ChangeSet publish that compares the changed files with the
+  declared `file:` scopes and reports drift, unmet scopes and empty ChangeSets
+  without gating acceptance;
+- containment matching, so a class meets its members and a directory meets its
+  files;
+- an updates feed over MCP and the CLI, so an agent learns that later work
+  collided with its own without re-running a check;
+- a waiting mark for finished work that needs a person, and wait-cycle
+  detection;
+- an optional connector to Foremerge Cloud that sends nothing until a
+  repository is linked;
 - MCP protocol revision 2026-07-28 alongside 2025-11-25, decided per request
   ([#23](https://github.com/naw103/foremerge/issues/23)), with an older client
   answered in the earlier revision it asked for;
@@ -63,7 +74,7 @@ validation must leave the target Git ref unchanged.
 
 ## Next: protocol fidelity and integrations
 
-- Publish versioned JSON Schemas for events, entities, and all 19 MCP
+- Publish versioned JSON Schemas for events, entities, and all 23 MCP
   tools.
 - Add export/import and migration tooling for local provenance.
 - Add language adapters for symbols and references while retaining manual scopes
@@ -74,10 +85,9 @@ validation must leave the target Git ref unchanged.
 - Add explicit claim release and stale-agent handling. Claim renewal, intent
   adoption, and recovery diagnostics shipped across 0.4.x.
 - Community-raised during launch week (August 2026), in design order:
-  - `scope_drift`: derive touched paths and symbols from the candidate diff at
-    ChangeSet publish and compare them against declared scopes, raising a
-    finding that can gate acceptance. Closes the declared-versus-touched gap
-    the limitations doc currently assigns to provenance.
+  - A gate on `scope_drift`. The comparison of touched files with declared
+    `file:` scopes shipped in 1.0.0 as a report; touched symbols, and letting a
+    policy gate acceptance on drift, have not.
   - An approval-policy layer: declare which operations, verdicts, or lifecycle
     transitions require a recorded human acknowledgement (for example,
     destructive operations on `contract:` scopes, or graduating an
@@ -101,10 +111,12 @@ validation must leave the target Git ref unchanged.
 
 - A subscription interface for semantic events on the local store, so an agent
   learns that a later intent collided with its own without re-running a check.
-  `work watch` polls today.
+  `read_updates` and `work watch` poll today.
 
 Foremerge coordinates agents that share one machine and one Git repository, and
-that is the scope of this repository. Earlier versions of this roadmap listed
+that is the scope of this repository. It also holds the optional connector to
+[Foremerge Cloud](cloud-connector.md), the paid service that coordinates across
+machines; the service itself is developed elsewhere. Earlier versions of this roadmap listed
 cross-machine operation and the policy and retention features that go with it;
 they are removed rather than left as commitments this project has not made.
 

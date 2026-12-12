@@ -38,7 +38,7 @@ An intent describes planned work before implementation finishes:
 - free-form metadata;
 - lifecycle status.
 
-The intent is the lifecycle aggregate in the MVP. A task may have several
+The intent is the lifecycle aggregate. A task may have several
 intents, and an intent may have several claims and changesets.
 
 ### Claim
@@ -106,7 +106,7 @@ inspectable later.
 ### Coordination message
 
 A coordination message is durable agent-to-agent context. It may reference a
-conflict or ChangeSet. The MVP records and queries messages; it is not a live
+conflict or ChangeSet. Foremerge records and queries messages; it is not a live
 chat transport.
 
 ## Happy-path lifecycle
@@ -140,7 +140,7 @@ COMMITTED
 ```
 
 These labels describe the protocol model. Refer to the CLI and API references
-for the transitions currently exposed by the MVP; Foremerge does not invent a
+for the transitions currently exposed; Foremerge does not invent a
 Git integration commit on the user's behalf.
 
 ## Transition invariants
@@ -225,7 +225,7 @@ change at that commit (see
 [Git integration](git-integration.md#recording-the-landing-commit)). A commit
 that proves neither is refused with `TARGET_DIVERGED` and the ChangeSet stays
 `ACCEPTED`. Foremerge stores that later hash as `integration_commit`; recording
-it never replaces the accepted pin. The MVP does not prove that the commit landed on a particular
+it never replaces the accepted pin. Foremerge does not prove that the commit landed on a particular
 target branch. Automatic landing is outside its scope.
 
 ## Auxiliary states
@@ -327,7 +327,7 @@ prompt was externally authenticated.
 ## Graph relationships
 
 The materialized graph provides an inspectable version of the protocol model.
-The MVP materializes these relationships:
+Foremerge materializes these relationships:
 
 ```text
 agent      --WORKS_ON--------> task

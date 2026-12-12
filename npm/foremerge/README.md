@@ -53,8 +53,8 @@ client, point it at the same installation:
 Do not register an unpinned `npx foremerge` command with a client. `npx`
 can run whatever `foremerge` the project directory provides, or a version it
 fetches on its own, so the server's version could change without you choosing
-it. A newer Foremerge migrates the coordination ledger forward, and every older
-server and shell then refuses it. If a client can only run `npx`, pin the
+it. A release can need `foremerge ledger migrate`, and once that has run every
+older server and shell refuses the ledger. If a client can only run `npx`, pin the
 exact version:
 
 ```json

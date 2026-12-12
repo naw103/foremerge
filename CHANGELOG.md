@@ -3,9 +3,11 @@
 All notable changes to Foremerge will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
-the project intends to follow [Semantic Versioning](https://semver.org/) once its
-public protocol begins releasing. Before 1.0, minor versions may contain breaking
-changes when they are called out here with a migration note.
+from 1.0.0 the project follows [Semantic Versioning](https://semver.org/) for the
+interfaces listed under
+[Compatibility](docs/protocol.md#compatibility). Releases before 1.0 could
+contain breaking changes in a minor version, called out here with a migration
+note.
 
 Unreleased changes are not listed here. Each is a fragment in
 [`changelog.d/`](changelog.d/) until the release that ships it folds them into a

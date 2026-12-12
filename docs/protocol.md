@@ -8,7 +8,7 @@ Agent -> Task -> Intent -> Claim -> Scope -> Dependency
       -> ChangeSet -> Test -> Result -> Decision -> Provenance
 ```
 
-The protocol is transport-neutral. The MVP presents it through the `foremerge`
+The protocol is transport-neutral. Foremerge presents it through the `foremerge`
 CLI, a local JSON API, and an MCP server over standard input/output.
 
 ## Protocol principles
@@ -82,7 +82,7 @@ and [JSON API](json-api.md) for the exact shipped surfaces.
 
 The executable has three global options: `--json`, `--database <path>` (also
 available as `FOREMERGE_DB`), and `--cwd <directory>`. Global options precede
-the command. The MVP command tree is:
+the command. The command tree is:
 
 ```text
 foremerge init
@@ -1132,8 +1132,25 @@ Foremerge does not guarantee:
 
 ## Compatibility
 
-The MVP protocol is local and versioned with the Foremerge release. Clients
-should:
+The protocol is local and versioned with the Foremerge release, which follows
+[Semantic Versioning](https://semver.org/) from 1.0.0. Within 1.x, a release does
+not remove, rename or change the meaning of:
+
+- an MCP tool, its parameters or the fields of its result;
+- a JSON API route, its request or the fields of its response;
+- a CLI command or option, or the fields of its `--json` output;
+- an error code, a lifecycle state, a scope kind or an operation;
+- an event type or the fields of its payload.
+
+A minor release may add to any of these. It may also migrate the ledger: that
+happens only when the operator runs `foremerge ledger migrate`, an older build
+refuses the migrated ledger, and the changelog carries a migration note. Not
+covered: the text of messages, explanations and suggestions, the human-readable
+CLI output, the tables inside the ledger, which pairs of plans a corrected rule
+flags (see [Conflict detection](conflict-detection.md)), and the Rust library
+API, which exists for the binaries and may change in any release.
+
+Clients should:
 
 - tolerate additive response fields;
 - avoid depending on database tables directly;

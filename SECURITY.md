@@ -1,13 +1,13 @@
 # Security policy
 
-Foremerge is pre-1.0 software that coordinates local developer agents. It is not
-a sandbox or an authorization boundary. Run it only on repositories, worktrees,
-and validation commands you trust.
+Foremerge coordinates local developer agents. It is not a sandbox or an
+authorization boundary. Run it only on repositories, worktrees, and validation
+commands you trust.
 
 ## Supported versions
 
 Security fixes are made on the default branch and the latest release line.
-Older pre-1.0 versions may be asked to upgrade before receiving a fix.
+Users of older versions may be asked to upgrade before receiving a fix.
 
 | Version | Supported |
 | --- | --- |
