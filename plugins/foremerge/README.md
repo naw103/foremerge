@@ -89,7 +89,7 @@ connects is not by itself proof that coordination is active.
 ## Edit hook
 
 Before every `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, the plugin's
-`hooks/edit-reminder.sh` hands the hook input to `foremerge hook edit`, which
+`hooks/edit-reminder.sh` hands the hook input to `foremerge hooks edit`, which
 reads the ledger read-only and adds to the agent's context, only when there is
 something to say:
 
@@ -105,7 +105,7 @@ once per session and per subagent, that the plugin cannot coordinate the
 session. It does not notice a server that fails for another reason.
 
 It never blocks or fails an edit. It stays silent when the installed release has
-no `hook edit`, when the repository has not run `foremerge init`, and when
+no `hooks edit`, when the repository has not run `foremerge init`, and when
 anything else goes wrong.
 
 To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` (the reminder and that

@@ -342,7 +342,7 @@ created with its work. The Claude Code plugin in `plugins/foremerge` ships a
 Hooks run for subagents too. Before an edit, the hook runs:
 
 ```bash
-foremerge hook edit
+foremerge hooks edit
 ```
 
 which reads Claude Code's hook input on stdin as JSON and adds to the agent's
@@ -377,7 +377,7 @@ coordinate the session. If it cannot write to the temporary directory to
 remember that, it says it on every edit instead. That is the only startup
 failure it notices: a `foremerge` that is on `PATH` and fails for another reason
 is not reported here. It prints nothing when the installed release has no
-`hook edit`, when the repository has no Foremerge ledger, or on any other error.
+`hooks edit`, when the repository has no Foremerge ledger, or on any other error.
 Context added before an edit reaches the agent with that edit's result, so it
 changes what the agent does next, not the edit already sent. Edits made through a shell command are outside its matcher, and
 a reminder is not proof that the agent declared anything.

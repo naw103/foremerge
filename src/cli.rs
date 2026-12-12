@@ -119,10 +119,6 @@ enum Commands {
     /// Claim, query, start, watch, or discard work.
     #[command(subcommand)]
     Work(WorkCommand),
-    /// Hooks an agent client runs. They read the client's hook input on
-    /// stdin, never fail, and print only what the client should show.
-    #[command(subcommand)]
-    Hook(HookCommand),
     /// Read what changed for open work since a cursor, made by someone else:
     /// conflicts, messages, settled conflicts, assessments, and related work
     /// accepted, landed or discarded.
@@ -234,8 +230,8 @@ enum Commands {
     /// Recover the coordination ledger: set it aside, start fresh, or restore a backup.
     #[command(subcommand)]
     Ledger(LedgerCommand),
-    /// Install, remove or inspect the opt-in Git hook that adds a
-    /// Foremerge-Intent trailer to commits.
+    /// Foremerge's hooks: the opt-in Git hook that adds a Foremerge-Intent
+    /// trailer to commits, and the edit hook an agent client runs.
     #[command(subcommand)]
     Hooks(HooksCommand),
     /// Raw JSON API escape hatch using configured local auth.
@@ -258,10 +254,22 @@ enum HooksCommand {
     /// own ledger, so this refuses another one named by --database or
     /// FOREMERGE_DB.
     Install,
-    /// Remove the hook if Foremerge installed it; any other hook is left alone.
+    /// Remove the commit hook if Foremerge installed it; any other hook is left
+    /// alone.
     Uninstall,
-    /// Say whether the hook is installed where Git will run it.
+    /// Say whether the commit hook is installed where Git will run it.
     Status,
+    /// What the Claude Code plugin runs before an edit: a PreToolUse hook for
+    /// Edit, Write, MultiEdit and NotebookEdit.
+    ///
+    /// It reads the client's hook input on stdin. It reminds each session and
+    /// subagent once to declare its own work, and shows what other agents
+    /// changed around this worktree's open work since the last edit. It reads
+    /// the ledger read-only, never blocks the edit, always exits 0, and prints
+    /// nothing unless it has something to add. FOREMERGE_EDIT_REMINDER=off and
+    /// FOREMERGE_UPDATES=off turn the two parts off; FOREMERGE_UPDATES_INTERVAL
+    /// sets how many seconds pass between update reads (default 15).
+    Edit,
     /// What the installed hook runs, with Git's prepare-commit-msg arguments.
     /// It prints nothing and always exits 0.
     #[command(hide = true)]
@@ -525,19 +533,6 @@ enum AgentCommand {
     },
     /// List registered agents with id, name, model, worktree, and status.
     List,
-}
-
-#[derive(Debug, Subcommand)]
-enum HookCommand {
-    /// A Claude Code PreToolUse hook for Edit, Write, MultiEdit and
-    /// NotebookEdit. It reminds each session and subagent once to declare its
-    /// own work, and shows what other agents changed around this worktree's
-    /// open work since the last edit. It reads the ledger read-only, never
-    /// blocks the edit, always exits 0, and prints nothing unless it has
-    /// something to add. FOREMERGE_EDIT_REMINDER=off and FOREMERGE_UPDATES=off
-    /// turn the two parts off; FOREMERGE_UPDATES_INTERVAL sets how many
-    /// seconds pass between update reads (default 15).
-    Edit,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1137,7 +1132,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
     }
     // Never fails and never prints an error: a client hook must not break
     // the edit it runs before.
-    if let Commands::Hook(HookCommand::Edit) = &cli.command {
+    if let Commands::Hooks(HooksCommand::Edit) = &cli.command {
         let mut input = String::new();
         let _ = io::Read::read_to_string(&mut io::stdin(), &mut input);
         if let Some(output) = edit_hook(&input, &cwd, cli.database.as_deref()) {
@@ -1177,6 +1172,8 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 let executable = std::env::current_exe().context("resolve Foremerge executable")?;
                 crate::hooks::status(&cwd, cli.database.as_deref(), &executable)?
             }
+            // Answered above, where nothing it meets can fail the edit.
+            HooksCommand::Edit => bail!("unsupported command dispatch"),
             HooksCommand::PrepareCommitMsg {
                 message_file,
                 source,
