@@ -1998,6 +1998,27 @@ fn run_edit_reminder(input: &Value, path: &[PathBuf], markers: &Path, off: bool)
     run_edit_hook(input, path, markers, env)
 }
 
+/// There is one group of hooks. A second one, `hook`, would differ from it by
+/// a letter.
+#[test]
+fn the_edit_hook_is_under_hooks_and_nowhere_else() {
+    let run = |args: &[&str]| {
+        Command::new(foremerge_bin())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run foremerge")
+    };
+    let edit = run(&["hooks", "edit"]);
+    assert!(edit.status.success() && edit.stdout.is_empty(), "{edit:?}");
+    let old = run(&["hook", "edit"]);
+    assert!(!old.status.success(), "{old:?}");
+    assert!(
+        String::from_utf8_lossy(&old.stderr).contains("'hooks'"),
+        "the error names the group to use: {old:?}"
+    );
+}
+
 #[cfg(unix)]
 fn run_edit_hook(input: &Value, path: &[PathBuf], markers: &Path, env: &[(&str, &str)]) -> Output {
     let cwd = input["cwd"].as_str().expect("hook input names its cwd");

@@ -2,7 +2,7 @@
 # Foremerge edit hook: a Claude Code PreToolUse hook on Edit, Write,
 # MultiEdit and NotebookEdit.
 #
-# It hands the hook input to `foremerge hook edit`, which decodes it as JSON
+# It hands the hook input to `foremerge hooks edit`, which decodes it as JSON
 # and does two things, each added to the agent's context only when there is
 # something to say:
 #
@@ -22,13 +22,13 @@
 #
 # It never blocks and never fails the tool call: every path exits 0, and it
 # prints nothing unless it has something to add. It stays silent when
-# foremerge is too old to have `hook edit`, when the repository has no
+# foremerge is too old to have `hooks edit`, when the repository has no
 # Foremerge ledger, and when anything else goes wrong.
 # FOREMERGE_EDIT_REMINDER=off turns the reminder and this warning off,
 # FOREMERGE_UPDATES=off the updates.
 
 if command -v foremerge >/dev/null 2>&1; then
-    foremerge hook edit 2>/dev/null
+    foremerge hooks edit 2>/dev/null
     exit 0
 fi
 

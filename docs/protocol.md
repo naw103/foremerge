@@ -96,7 +96,6 @@ foremerge agent register|list
 foremerge intent publish|show|active
 foremerge work claim|query|start|adopt|wait|resume|watch|discard
 foremerge updates [--agent <id>]... [PATH] [--after <cursor>] [--limit <n>]
-foremerge hook edit
 foremerge conflicts check|list|detections|resolve
 foremerge changeset publish|show|attempts|validate|accept|commit
 foremerge coordinate send|inbox
@@ -107,7 +106,7 @@ foremerge demo [--keep]
 foremerge watch [--interval <seconds>] [--once]
 foremerge export [--branch <name> | --task <name> | --intent <id>] [--output <file>]
 foremerge worktree create
-foremerge hooks install|uninstall|status
+foremerge hooks install|uninstall|status|edit
 foremerge request get|post <path>
 ```
 
@@ -134,7 +133,7 @@ summary: `sandbox`, `sandbox_removed`, `database`, `ignored_options`,
 holding `PATH` (default `--cwd`) has an intent that is not ACCEPTED,
 COMMITTED or DISCARDED. It reads the ledger read-only, never creates or
 migrates one, and always exits 0: when it cannot answer, `active` is null and
-`unavailable` gives the code and reason. `updates` and `hook edit` are
+`unavailable` gives the code and reason. `updates` and `hooks edit` are
 described under [Updates](#updates).
 
 `agent list`, `intent show <INTENT_ID>`, `changeset show <CHANGESET_ID>`, and
@@ -841,7 +840,7 @@ characters; `read_updates` has them in full. A worktree's agents change as they
 register, stop and come back, so to page, pass the returned `agent_ids` with
 `--agent`.
 
-`foremerge hook edit` is the Claude Code PreToolUse hook the plugin runs
+`foremerge hooks edit` is the Claude Code PreToolUse hook the plugin runs
 before Edit, Write, MultiEdit and NotebookEdit. It reads the hook input on
 stdin as JSON and adds to the agent's context, each only when there is
 something to say: once per session and once per subagent, a reminder to
