@@ -657,10 +657,11 @@ enum ConflictCommand {
     Approvals { conflict_id: String },
     /// Record a decision and resolve a persisted conflict.
     #[command(long_about = "Record a decision and resolve a persisted conflict.\n\n\
-            The resolver must own one of the conflict's endpoint intents. When those intents \
-            have different owners, cite exactly one --approval-id created by the other current \
-            owner for these exact normalized terms. Coordination message ids are optional, \
-            non-authoritative provenance.")]
+            On a local conflict any registered agent may resolve from the CLI, and no approval is \
+            needed; cited messages and approvals are kept as provenance. On a conflict shared \
+            through Foremerge Cloud the resolver must own one of its two intents, and when those \
+            have different owners must cite one --approval-id that the other owner created for \
+            these exact terms.")]
     Resolve {
         conflict_id: String,
         /// The resolving agent; the decision is recorded under this id.
@@ -670,16 +671,16 @@ enum ConflictCommand {
         /// 'sequenced: provider abstraction lands first' or 'split scopes'.
         #[arg(long)]
         resolution: String,
-        /// Why this resolution is correct. This text must byte-match the
-        /// normalized proposal approved by the other party.
+        /// Why this resolution is correct. When an approval is cited, send the
+        /// same resolution and rationale it approved.
         #[arg(long)]
         rationale: String,
         /// Optional conflict-linked conversation provenance. Repeat the flag
         /// to cite more than one message; messages never authorize resolution.
         #[arg(long = "coordination-message-id")]
         coordination_message_ids: Vec<String>,
-        /// Proposal-bound approval by the other current owner. A two-owner
-        /// conflict requires exactly one; a single-owner conflict requires none.
+        /// The other owner's approval of these exact terms. Required only for a
+        /// Cloud-shared conflict whose two intents have different owners.
         #[arg(long = "approval-id")]
         approval_ids: Vec<String>,
     },
