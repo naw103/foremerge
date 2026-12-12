@@ -42,6 +42,13 @@ const INTENT_STATUS_ORDER: &[&str] = &[
     "COMMITTED",
     "DISCARDED",
 ];
+const CONFLICT_STATUSES: &[&str] = &[
+    "OPEN",
+    "COORDINATING",
+    "RESOLVED",
+    "DISMISSED",
+    "OVERRIDDEN",
+];
 /// Lifecycle-ordered ChangeSet statuses used to group the status screen.
 const CHANGESET_STATUS_ORDER: &[&str] = &[
     "PROVISIONAL",
@@ -1289,6 +1296,11 @@ impl Foremerge {
 
     pub fn query_work(&self, mut query: WorkQuery) -> Result<Vec<WorkItem>> {
         query.scope = query.scope.map(|scope| scope.normalized()).transpose()?;
+        // An empty answer reads as "nobody is working on this", so a status
+        // no intent can have is refused rather than matched against nothing.
+        if let Some(status) = query.status.as_deref() {
+            ensure_known_status(status, INTENT_STATUS_ORDER, "an intent")?;
+        }
         let conn = self.store.lock()?;
         if let Some(scope) = query.scope.as_ref() {
             if let Some((key, operation)) = restated_operation(scope) {
@@ -3838,6 +3850,9 @@ impl Foremerge {
     }
 
     pub fn list_conflicts(&self, status: Option<&str>) -> Result<Vec<Conflict>> {
+        if let Some(status) = status {
+            ensure_known_status(status, CONFLICT_STATUSES, "a conflict")?;
+        }
         let conn = self.store.lock()?;
         let mut statement = conn.prepare(
             "SELECT id FROM conflicts WHERE (?1 IS NULL OR status = ?1) ORDER BY detected_at DESC",
@@ -6335,6 +6350,17 @@ fn ensure_repository_matches(conn: &Connection, common_dir: &std::path::Path) ->
                 "INVALID_INPUT: worktree belongs to a different Git repository than this coordination store"
             );
         }
+    }
+    Ok(())
+}
+
+/// Refuse to filter on a status that nothing can have.
+fn ensure_known_status(status: &str, known: &[&str], what: &str) -> Result<()> {
+    if !known.iter().any(|name| name.eq_ignore_ascii_case(status)) {
+        bail!(
+            "INVALID_INPUT: '{status}' is not {what} status; use one of {}",
+            known.join(", ")
+        );
     }
     Ok(())
 }

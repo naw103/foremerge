@@ -286,8 +286,9 @@ unless some intent really did declare a scope by that literal name. The same
 holds for the `query_work` scope. Any other `=` is part of the key.
 
 `operation` is required on every `publish_intent` and `check_conflicts` scope:
-a call that omits it fails with `missing field \`operation\``. Only a declared
-operation on both sides can produce a HIGH finding.
+a call that omits it fails with `INVALID_INPUT`, naming the missing field and
+the values it takes. Only a declared operation on both sides can produce a HIGH
+finding.
 
 ### `query_work`
 
@@ -297,6 +298,9 @@ operation on both sides can produce a HIGH finding.
   "limit": 50
 }
 ```
+
+`agent_id`, `status` and `open` narrow it further. A `status` that is not an
+intent status is refused with `INVALID_INPUT`.
 
 ### Core reads
 

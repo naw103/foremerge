@@ -289,7 +289,9 @@ merge in a temporary directory and removes it afterwards. The merge's objects
 stay unreferenced in your repository until `git gc` prunes them.
 
 It never commits to your branches, merges into them or rebases them, and it
-never fetches or pushes. It adds no merge driver and changes no Git
+never fetches or pushes. In a partial clone (`git clone --filter`), Git itself
+downloads a file's contents when Foremerge reads a version you do not have yet,
+as it would for your own `git diff`. Foremerge adds no merge driver and changes no Git
 configuration. Nothing it does stops a Git command: if you ignore every finding,
 Git behaves exactly as it did before.
 

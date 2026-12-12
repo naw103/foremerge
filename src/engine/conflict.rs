@@ -558,10 +558,42 @@ fn path_similarity(left: &str, right: &str) -> f64 {
             .to_string()
     };
     let (left_name, right_name) = (name(left), name(right));
-    if left_name.eq_ignore_ascii_case(&right_name) {
+    if left_name.eq_ignore_ascii_case(&right_name)
+        || distinguishing_marks(&left_name) != distinguishing_marks(&right_name)
+    {
         return 0.0;
     }
     jaccard(&tokenize(&left_name), &tokenize(&right_name))
+}
+
+/// The parts of a file name that [`tokenize`] drops or that only number it:
+/// single characters, numbers, and words outside ASCII.
+///
+/// They are often all that tells two names apart. `a.py` and `b.py`,
+/// `chapter-1.md` and `chapter-2.md`, or two names written in Japanese are
+/// different files, and without this they would be compared on what is left,
+/// an extension or the word a series shares, and match completely.
+fn distinguishing_marks(name: &str) -> HashSet<String> {
+    let mut spaced = String::with_capacity(name.len() * 2);
+    let mut previous_lower = false;
+    for character in name.chars() {
+        if character.is_uppercase() && previous_lower {
+            spaced.push(' ');
+        }
+        previous_lower = character.is_lowercase();
+        spaced.push(if character.is_alphanumeric() {
+            character
+        } else {
+            ' '
+        });
+    }
+    spaced
+        .split_whitespace()
+        .filter(|word| {
+            !word.is_ascii() || word.len() == 1 || word.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// A path as the token tier compares it: `\` read as `/`, as file scopes are
@@ -1597,6 +1629,42 @@ mod tests {
                 overlaps_between(left, right).is_empty(),
                 "{left} and {right} are different files"
             );
+        }
+    }
+
+    /// Review of 1.0.0: 0.7.0 told these apart by their directories. Compared
+    /// on names alone, all that was left of each was an extension or the word
+    /// a series shares.
+    #[test]
+    fn file_names_told_apart_by_a_letter_a_number_or_another_script_do_not_match() {
+        for (left, right) in [
+            ("file:src/a.py", "file:lib/b.py"),
+            ("file:docs/日本語.md", "file:notes/中文.md"),
+            ("file:docs/руководство.md", "file:notes/заметки.md"),
+            ("file:book/chapter-1.md", "file:slides/chapter-2.md"),
+            ("file:book/chapterA.md", "file:slides/chapterB.md"),
+            (
+                "file:reports/annual-sales-report-2025.md",
+                "file:archive/annual-sales-report-2026.md",
+            ),
+        ] {
+            assert!(
+                overlaps_between(left, right).is_empty(),
+                "{left} and {right} are different files"
+            );
+        }
+        // The same mark on both sides says nothing against a match.
+        for (left, right) in [
+            (
+                "file:app/step2-message-sending.js",
+                "file:lib/step2-message-sending-queue.js",
+            ),
+            (
+                "file:docs/2026-message-sending.md",
+                "file:docs/2026-message-sending-queue.md",
+            ),
+        ] {
+            assert_eq!(overlaps_between(left, right).len(), 1, "{left} and {right}");
         }
     }
 

@@ -615,7 +615,7 @@ fn detect(binary: &Path, cargo_home: Option<&Path>) -> Detected {
     if let Some(detected) = npm_install(binary) {
         return detected;
     }
-    if let Some(detected) = cargo_home.and_then(|home| cargo_install(binary, home)) {
+    if let Some(detected) = cargo_install(binary, cargo_home) {
         return detected;
     }
     let recognizable = binary
@@ -710,27 +710,41 @@ fn npm_install(binary: &Path) -> Option<Detected> {
     }
 }
 
-/// A `cargo install` binary: in Cargo's `bin` directory, with Cargo's own
-/// record of a `foremerge` install. A binary copied there by hand has no
-/// record, and is treated as the archive it came from.
-fn cargo_install(binary: &Path, cargo_home: &Path) -> Option<Detected> {
-    if !same_file(binary.parent()?, &cargo_home.join("bin")) {
+/// A `cargo install` binary: in the `bin` directory of an install root, with
+/// Cargo's own record of a `foremerge` install beside it. The root is the
+/// Cargo home unless `--root`, `CARGO_INSTALL_ROOT` or Cargo's configuration
+/// named another, which the command then has to name too. A binary copied
+/// there by hand has no record, and is treated as the archive it came from.
+fn cargo_install(binary: &Path, cargo_home: Option<&Path>) -> Option<Detected> {
+    let directory = binary.parent()?;
+    if directory.file_name()? != "bin" {
         return None;
     }
+    let root = directory.parent()?;
     let source = [".crates2.json", ".crates.toml"].iter().find_map(|name| {
-        fs::read_to_string(cargo_home.join(name))
+        fs::read_to_string(root.join(name))
             .ok()
             .and_then(|text| installed_source(&text))
     })?;
-    let binstall = fs::read_to_string(cargo_home.join("binstall").join("crates-v1.json"))
+    let root_option = if cargo_home.is_some_and(|home| same_file(root, home)) {
+        String::new()
+    } else {
+        format!(" --root {}", shell_quote(&root.to_string_lossy()))
+    };
+    let binstall = fs::read_to_string(root.join("binstall").join("crates-v1.json"))
         .is_ok_and(|text| text.contains("\"foremerge\""));
     if binstall {
         return Some(
             Detected::new(InstallMethod::CargoBinstall, "installed by cargo binstall")
-                .with_command("cargo binstall foremerge"),
+                .with_command(format!("cargo binstall{root_option} foremerge")),
         );
     }
     let (installed_by, command) = cargo_command(&source);
+    let command = command.replacen(
+        "cargo install --locked",
+        &format!("cargo install --locked{root_option}"),
+        1,
+    );
     Some(Detected::new(InstallMethod::Cargo, installed_by).with_command(command))
 }
 
@@ -1791,6 +1805,44 @@ mod tests {
         assert_eq!(
             detect(&binary, Some(&home)).method,
             InstallMethod::CargoBinstall
+        );
+    }
+
+    /// Review of 1.0.0: only the Cargo home was looked at, so a binary that
+    /// `cargo install --root` put elsewhere was replaced as if it were a
+    /// release archive's, behind Cargo's back.
+    #[test]
+    fn a_cargo_install_under_another_root_is_still_cargos() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".cargo");
+        let root = temp.path().join("my tools");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"foremerge 0.7.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["fmg","foremerge"]}}}"#,
+        )
+        .unwrap();
+        let binary = root.join("bin").join(exe_name("foremerge"));
+        for cargo_home in [Some(home.as_path()), None] {
+            let detected = detect(&binary, cargo_home);
+            assert_eq!(detected.method, InstallMethod::Cargo);
+            assert_eq!(
+                detected.command,
+                Some(format!(
+                    "cargo install --locked --root {} foremerge",
+                    shell_quote(&root.to_string_lossy())
+                ))
+            );
+        }
+        // Cargo's record of some other crate says nothing about this binary.
+        fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["rg"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&binary, Some(&home)).method,
+            InstallMethod::ReleaseArchive
         );
     }
 

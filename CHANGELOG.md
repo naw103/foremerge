@@ -570,7 +570,9 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
   sit. Compared whole, files side by side in one deep directory share most of
   their tokens, so `resources/js/views/Knowledge.vue` surfaced against
   `resources/js/views/Conversation.vue`. Two paths are now compared on their
-  file names, and the same file name in two directories does not match at all.
+  file names, and the same file name in two directories does not match at all,
+  nor do names told apart by a number, a single letter or a word outside ASCII,
+  such as `chapter-1.md` and `chapter-2.md`.
   A path inside a declared directory, a section of a declared file, and the
   same path written two ways, including a Windows path written with `\` and
   with `/`, are still compared whole. Keys of the `file` kind are paths,
@@ -651,6 +653,9 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
   is now checked in the repository instead, by the same rules. Without the
   worktree, a name like `HEAD` is refused, because it would mean another
   checkout's commit; name the branch, tag or commit.
+- `query_work` (CLI `work query`, `GET /v1/work`) and `conflicts list` refuse a
+  status that does not exist with `INVALID_INPUT`. They used to answer with an
+  empty list, which reads as "nobody is working on this".
 - `doctor` and `setup` also read a `cwd` field in a client's entry, which some
   clients start the server in. An entry that starts in another repository is no
   longer reported as configured, and doctor warns that agents would use that
@@ -697,6 +702,10 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
   refuses with `MIGRATION_REQUIRED` and leaves the ledger untouched. It is one
   way: an older Foremerge refuses the migrated ledger. To go back, restore the
   backup with the older binary's `foremerge ledger reset --yes --from <backup>`.
+- Findings already recorded keep the severity they had, and work that is open
+  during the migration is not compared again under the 1.0 rules. So a pair that
+  1.0 would report as `HIGH` may have a `MEDIUM` finding or none. Land or discard
+  open work before migrating, or publish its intent again afterwards.
 - The migration recomputes the matching forms of every claim, the intent-scope
   projection and every conflict identity, because a method written with a dot
   now keeps its class. It folds two conflicts on the two spellings of one method

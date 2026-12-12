@@ -389,7 +389,7 @@ then lives in Git: it shows in `git log`, survives without Foremerge, and gives
 
 ```bash
 foremerge hooks install     # install, or update one Foremerge installed
-foremerge hooks status      # installed, outdated, not_executable, absent, foreign or chained
+foremerge hooks status      # installed, outdated, edited, not_executable, absent, foreign or chained
 foremerge hooks uninstall   # remove it if Foremerge installed it
 ```
 
@@ -430,7 +430,10 @@ is set; the report says so, because every repository using that directory then
 runs it. A `prepare-commit-msg` that Foremerge did not write is never replaced:
 `install` refuses with `HOOK_EXISTS` and prints the line to add to that hook
 instead, which runs Foremerge's and ignores its result. `status` reports such
-a hook as `chained`, and `uninstall` leaves it, and that line, alone. Git
+a hook as `chained`, and `uninstall` leaves it, and that line, alone. The same
+goes for a hook Foremerge installed and someone has edited since: `status`
+reports `edited`, `install` refuses with `HOOK_EXISTS`, and `uninstall` leaves
+it. Git
 ignores a hook without execute permission, which `status` reports as
 `not_executable` and `install` repairs.
 
