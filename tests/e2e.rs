@@ -18931,9 +18931,17 @@ fn seed_export_ledger() -> ExportFixture {
     // The rationale names a file inside this worktree, by a path that may not
     // be the canonical one, and a file outside the repository: the first is
     // shown relative to the repository, the second is withheld.
+    // A Windows temporary directory can be spelled with an 8.3 short name, such
+    // as RUNNER~1, which nothing ties to the long name Git reports: export
+    // withholds such a path. Spell it in full there.
+    let spelled = if cfg!(windows) {
+        let full = fs::canonicalize(&stripe_worktree).expect("resolve the worktree");
+        full.display().to_string().replace(r"\\?\", "")
+    } else {
+        stripe_worktree.display().to_string()
+    };
     let rationale = format!(
-        "Callers keep `Option<T>` returns and Vec<u8> buffers.\nDesign notes: {}/docs/payments.md\nScratch notes: {}/scratch/notes.txt",
-        stripe_worktree.display(),
+        "Callers keep `Option<T>` returns and Vec<u8> buffers.\nDesign notes: {spelled}/docs/payments.md\nScratch notes: {}/scratch/notes.txt",
         repo.temp.path().display()
     );
     let stripe_intent = publish_export_intent(
