@@ -42,6 +42,15 @@ struct ReleaseServer {
 
 impl ReleaseServer {
     fn start(routes: HashMap<String, Vec<u8>>) -> Self {
+        Self::start_redirecting(routes, None)
+    }
+
+    /// Answers `/latest` with a redirect to `location`.
+    fn redirecting_to(location: &str) -> Self {
+        Self::start_redirecting(HashMap::new(), Some(location.to_string()))
+    }
+
+    fn start_redirecting(routes: HashMap<String, Vec<u8>>, redirect: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let url = format!("http://{}", listener.local_addr().expect("local address"));
         let connections = Arc::new(AtomicUsize::new(0));
@@ -67,6 +76,13 @@ impl ReleaseServer {
                 // Recorded before answering, so a client that got its answer
                 // and exited has always been counted.
                 log.lock().expect("request log").push(path.clone());
+                if let (Some(location), "/latest") = (&redirect, path.as_str()) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
                 let (status, body) = match routes.get(&path) {
                     Some(body) => ("200 OK", body.clone()),
                     None => ("404 Not Found", b"not found".to_vec()),
@@ -146,6 +162,8 @@ impl Sandbox {
             .env("HOME", self.path("home"))
             .env("USERPROFILE", self.path("home"))
             .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("XDG_CONFIG_HOME", self.path("home").join(".config"))
+            .env_remove("GOOSE_PATH_ROOT")
             .env("LOCALAPPDATA", self.path("localappdata"))
             .env("CARGO_HOME", self.path("home").join(".cargo"))
             .env(RELEASES_URL_ENV, releases_url)
@@ -326,6 +344,98 @@ fn doctor_carries_on_with_one_line_when_the_update_check_fails() {
         "{stderr}"
     );
     assert!(!sandbox.cache_file().exists(), "a failure is not cached");
+}
+
+/// Everything a run wrote for someone to read.
+fn spoken(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A mirror's URL shows up in reports, errors and the cache, so one that
+/// carries a secret is refused, and the refusal does not repeat it. Plain HTTP
+/// to another machine is refused too.
+#[test]
+fn a_mirror_url_with_credentials_or_plain_http_is_refused_without_repeating_it() {
+    let sandbox = Sandbox::new();
+    let server = ReleaseServer::latest_only(NEWER_TAG);
+    let address = server.url.trim_start_matches("http://");
+    for (url, reason) in [
+        (
+            format!("http://user:hunter2@{address}"),
+            "user name or password",
+        ),
+        (format!("http://hunter2@{address}"), "user name or password"),
+        (
+            format!("http://:hunter2@{address}"),
+            "user name or password",
+        ),
+        (format!("{}?token=hunter2", server.url), "without a query"),
+        (format!("{}#hunter2", server.url), "without a query"),
+        ("hunter2".to_string(), "is not a URL"),
+        ("ftp://mirror.invalid/hunter2".to_string(), "https or file"),
+        (
+            "http://mirror.invalid/hunter2".to_string(),
+            "on this machine",
+        ),
+    ] {
+        let output = doctor(&sandbox, &url, &["--check-updates"]);
+        let check = succeeded(&output)["data"]["update_check"].clone();
+        let error = check["error"].as_str().unwrap_or_default();
+        assert!(error.contains(reason), "{reason}: {check}");
+        assert!(error.contains(RELEASES_URL_ENV), "{check}");
+        assert!(!spoken(&output).contains("hunter2"), "{}", spoken(&output));
+        let status = status(&sandbox, &url, &["--check-updates"]);
+        assert!(!spoken(&status).contains("hunter2"), "{}", spoken(&status));
+
+        #[cfg(unix)]
+        {
+            let binary = install_copies(&sandbox.path("tools/bin"));
+            for args in [&["--json", "update"][..], &["update", "--check"]] {
+                let output = sandbox
+                    .isolated(&binary, &url)
+                    .args(args)
+                    .output()
+                    .expect("run update");
+                assert!(!output.status.success(), "{}", spoken(&output));
+                assert!(spoken(&output).contains(reason), "{}", spoken(&output));
+                assert!(!spoken(&output).contains("hunter2"), "{}", spoken(&output));
+            }
+        }
+    }
+    assert_eq!(server.connections(), 0, "a refused mirror is never asked");
+    assert!(!sandbox.cache_file().exists(), "and nothing is cached");
+}
+
+/// A mirror on this machine may use HTTP, but cannot send the request on to
+/// another one over HTTP. A redirect's target, which may be a signed URL, is
+/// not shown when it fails.
+#[test]
+fn a_redirect_is_followed_only_to_https_and_its_target_is_not_shown() {
+    for (location, refused) in [
+        ("http://mirror.invalid/latest?signature=hunter2", true),
+        // Nothing listens there, so the request itself fails.
+        ("https://127.0.0.1:1/latest?signature=hunter2", false),
+    ] {
+        let sandbox = Sandbox::new();
+        let server = ReleaseServer::redirecting_to(location);
+        let output = doctor(&sandbox, &server.url, &["--check-updates"]);
+        let check = succeeded(&output)["data"]["update_check"].clone();
+        let error = check["error"].as_str().unwrap_or_default();
+        assert_eq!(
+            error.contains("refused a redirect"),
+            refused,
+            "{location}: {check}"
+        );
+        assert!(
+            error.contains(&format!("{}/latest", server.url)),
+            "the error names what was asked: {check}"
+        );
+        assert!(!spoken(&output).contains("hunter2"), "{}", spoken(&output));
+    }
 }
 
 #[cfg(unix)]
@@ -535,6 +645,84 @@ fn update_replaces_an_archive_install_in_place_and_names_the_clients_to_restart(
     assert!(steps.contains("foremerge setup all"), "{steps}");
 }
 
+/// `fmg` is a short name another program may have. Only one that says it is
+/// Foremerge is replaced, and it is read, never run, to find out.
+#[cfg(unix)]
+#[test]
+fn update_leaves_an_unrelated_fmg_alone_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
+        return;
+    };
+    let server = ReleaseServer::start(release.routes(NEWER_TAG, release.published_checksum()));
+    let bin = sandbox.path("tools/bin");
+    let binary = install_copies(&bin);
+    let ran = sandbox.path("it-ran");
+    let unrelated = format!("#!/bin/sh\n# foremerge\ntouch '{}'\n", ran.display());
+    let fmg = bin.join("fmg");
+    fs::write(&fmg, &unrelated).expect("write an unrelated fmg");
+    fs::set_permissions(&fmg, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    for args in [&["--json", "update", "--check"][..], &["--json", "update"]] {
+        let output = sandbox
+            .isolated(&binary, &server.url)
+            .args(args)
+            .output()
+            .expect("run update");
+        let data = succeeded(&output)["data"].clone();
+        assert_eq!(data["files"].as_array().map(Vec::len), Some(1), "{data}");
+        let left = data["left_alone"][0].as_str().unwrap_or_default();
+        assert!(left.ends_with("tools/bin/fmg"), "{data}");
+        assert!(
+            data["warnings"].to_string().contains("is left as it is"),
+            "{data}"
+        );
+        assert_eq!(fs::read_to_string(&fmg).unwrap(), unrelated);
+    }
+    assert_eq!(fs::read_to_string(&binary).unwrap(), release.foremerge);
+    assert!(!ran.exists(), "update ran the unrelated program");
+}
+
+/// Update looks at every client Foremerge can set up, and names only those
+/// configured here.
+#[cfg(unix)]
+#[test]
+fn update_names_the_other_clients_configured_here_and_no_more() {
+    let sandbox = Sandbox::new();
+    let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
+        return;
+    };
+    let server = ReleaseServer::start(release.routes(NEWER_TAG, release.published_checksum()));
+    let binary = install_copies(&sandbox.path("tools/bin"));
+    let work = sandbox.work();
+    let command = binary.to_string_lossy();
+    // Copilot reads Claude Code's file too, which does not make it a client
+    // anyone uses here.
+    write_mcp_entry(&work.join(".mcp.json"), &command, &work);
+    write_mcp_entry(&work.join(".gemini/settings.json"), &command, &work);
+
+    let output = sandbox
+        .isolated(&binary, &server.url)
+        .args(["--json", "update", "--check"])
+        .output()
+        .expect("run update --check");
+    let data = succeeded(&output)["data"].clone();
+    let names: Vec<&str> = data["clients"]
+        .as_array()
+        .expect("clients")
+        .iter()
+        .filter_map(|client| client["client"].as_str())
+        .collect();
+    assert_eq!(names, ["claude", "gemini"], "{data}");
+    assert!(
+        data["next_steps"]
+            .to_string()
+            .contains("`foremerge setup all` and `foremerge setup gemini`"),
+        "{data}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn update_refuses_an_archive_whose_checksum_does_not_match() {
@@ -607,7 +795,7 @@ fn update_check_reports_the_plan_and_changes_nothing() {
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("Would download"), "{text}");
-    assert!(text.contains("Nothing was changed."), "{text}");
+    assert!(text.contains("Nothing was replaced."), "{text}");
 
     assert_eq!(fs::read(&binary).unwrap(), before);
     assert_eq!(

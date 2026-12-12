@@ -11,11 +11,14 @@
 //! unpacked from a release archive, by hand or by `install.sh`, on macOS or
 //! Linux. It downloads that platform's archive and the `.sha256` file published
 //! beside it, refuses a mismatch before writing anything, then unpacks the new
-//! binary beside the old one and renames it over it, so the path always holds
-//! one complete binary or the other. Every other installation gets the command
+//! binary beside the old one and renames it over it, so each path always holds
+//! one complete binary or the other. `foremerge` and `fmg` are two renames: if
+//! the second fails, the first has already been replaced, and the error says
+//! which. Every other installation gets the command
 //! that upgrades it instead: replacing a `cargo install` or npm binary behind
 //! its tool's back would leave that tool's own record of the install wrong.
 
+use crate::cloud::host_is_loopback;
 use crate::integrations::{self, Client, Installation};
 use crate::ledger::{self, HolderCheck};
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,7 +35,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// instead of GitHub. `{url}/latest` must answer with the JSON GitHub's
 /// latest-release endpoint returns (only `tag_name` is read), and
 /// `{url}/download/{tag}/{file}` must serve each release archive and its
-/// `.sha256` file. `https`, `http` and `file` URLs are accepted.
+/// `.sha256` file. `https` and `file` URLs are accepted, and `http` for a server
+/// on this machine: the checksum comes from the same place as the archive, so
+/// over plain HTTP neither vouches for the other. A URL that carries
+/// credentials is refused, because reports, errors and the cache show it.
 pub const RELEASES_URL_ENV: &str = "FOREMERGE_RELEASES_URL";
 
 /// Set to `1` or `true` to make `doctor` check for a newer release, as
@@ -53,6 +59,8 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const UNPACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 /// A release archive is around 10 MB; anything near this is not one.
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -62,6 +70,13 @@ const ACCEPT_ANY: &str = "*/*";
 /// The names a release archive carries the program under: `foremerge`, and
 /// `fmg`, the same program under a short name.
 const BINARY_NAMES: [&str; 2] = ["foremerge", "fmg"];
+
+/// Carried by every Foremerge program from 1.0 on, so `update` can tell
+/// Foremerge's own `fmg` from an unrelated program of that name by reading it,
+/// without running it. A static, and read through `black_box`, so the compiler
+/// keeps the bytes together in the program.
+static PROGRAM_MARKER: [u8; 64] =
+    *b"foremerge-program-marker:5f0f7d1c-8c0b-4a53-9a35-0c6b1f6de1a4:v1";
 
 /// A release version: `MAJOR.MINOR.PATCH`, optionally with a pre-release
 /// suffix such as `-rc.1`.
@@ -189,12 +204,26 @@ impl ReleaseSource {
         if base.is_empty() {
             return Ok(Self::github());
         }
+        // None of these errors repeat the value: it may hold a password.
         let url = reqwest::Url::parse(base)
-            .with_context(|| format!("INVALID_INPUT: {RELEASES_URL_ENV} is not a URL: {base}"))?;
-        if !matches!(url.scheme(), "https" | "http" | "file") {
+            .map_err(|error| anyhow!("INVALID_INPUT: {RELEASES_URL_ENV} is not a URL: {error}"))?;
+        if !url.username().is_empty() || url.password().is_some() {
             bail!(
-                "INVALID_INPUT: {RELEASES_URL_ENV} must be an https, http or file URL, not {base}"
+                "INVALID_INPUT: {RELEASES_URL_ENV} holds a user name or password, which reports and errors would show. Use a mirror that needs none, or a file URL"
             );
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!(
+                "INVALID_INPUT: {RELEASES_URL_ENV} must be a plain base URL, without a query or a fragment"
+            );
+        }
+        match url.scheme() {
+            "https" | "file" => {}
+            "http" if host_is_loopback(&url) => {}
+            "http" => bail!(
+                "INVALID_INPUT: {RELEASES_URL_ENV} may use http only for a server on this machine. Over plain HTTP, the checksum cannot vouch for the archive; use https"
+            ),
+            _ => bail!("INVALID_INPUT: {RELEASES_URL_ENV} must be an https or file URL"),
         }
         Ok(Self {
             latest: format!("{base}/latest"),
@@ -231,18 +260,20 @@ async fn fetch(url: &str, timeout: Duration, limit: usize, accept: &str) -> Resu
         return fs::read(&path).with_context(|| format!("read {}", path.display()));
     }
     // Follow redirects, as GitHub's downloads need, but never from HTTPS to
-    // anything less: the checksum comes from the same place as the archive,
-    // so the transport is what keeps the pair honest.
+    // anything less, nor over plain HTTP to another machine: the checksum
+    // comes from the same place as the archive, so the transport is what keeps
+    // the pair honest.
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             attempt.error("too many redirects")
         } else if attempt.url().scheme() != "https"
-            && attempt
-                .previous()
-                .iter()
-                .any(|previous| previous.scheme() == "https")
+            && (!host_is_loopback(attempt.url())
+                || attempt
+                    .previous()
+                    .iter()
+                    .any(|previous| previous.scheme() == "https"))
         {
-            attempt.error("refused a redirect from HTTPS to a URL that is not HTTPS")
+            attempt.error("refused a redirect to a URL that is not HTTPS")
         } else {
             attempt.follow()
         }
@@ -259,6 +290,9 @@ async fn fetch(url: &str, timeout: Duration, limit: usize, accept: &str) -> Resu
         .header(reqwest::header::ACCEPT, accept)
         .send()
         .await
+        // Named by the URL asked for. A redirect's target can be a signed one,
+        // which is a credential of its own.
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("request {url}"))?;
     let status = response.status();
     if !status.is_success() {
@@ -274,6 +308,7 @@ async fn fetch(url: &str, timeout: Duration, limit: usize, accept: &str) -> Resu
     while let Some(chunk) = response
         .chunk()
         .await
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("read {url}"))?
     {
         if body.len() + chunk.len() > limit {
@@ -865,7 +900,8 @@ pub struct UpdateReport {
     pub install_method: InstallMethod,
     pub installed_by: String,
     pub action: UpdateAction,
-    /// True for `--check`, which changes nothing.
+    /// True for `--check`, which replaces nothing. It asks for the latest
+    /// release as `update` does, and remembers the answer in the user cache.
     pub dry_run: bool,
     /// The command that upgrades an install another tool owns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -880,6 +916,10 @@ pub struct UpdateReport {
     /// The files replaced, or that would be.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Files beside the binary under Foremerge's other name that do not say
+    /// they are Foremerge, and so are left as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_alone: Vec<String>,
     /// Agent clients configured in the repository update ran in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientLaunch>,
@@ -912,7 +952,7 @@ pub struct UpdateRequest {
     /// That repository's ledger, checked for processes holding it open.
     /// `update` never opens it.
     pub database: PathBuf,
-    /// `--check`: report, change nothing.
+    /// `--check`: report, replace nothing.
     pub dry_run: bool,
 }
 
@@ -934,6 +974,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
         checksum_url: None,
         sha256: None,
         files: Vec::new(),
+        left_alone: Vec::new(),
         clients: Vec::new(),
         ledger: None,
         ledger_holders: Vec::new(),
@@ -979,7 +1020,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
     }
     report.update_available = true;
 
-    let files = release_files(&binary);
+    let ReleaseFiles { files, left_alone } = release_files(&binary);
     let installations = integrations::installations(&binary);
     report.clients = client_launches(
         &request.root,
@@ -1002,7 +1043,9 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
             let checksum_url = format!("{archive_url}.sha256");
             let directory = binary.parent().unwrap_or(&binary);
             report.action = UpdateAction::DownloadManually;
-            report.next_steps = windows_steps(&archive, &archive_url, &checksum_url, directory);
+            report.next_steps =
+                windows_steps(&archive, &archive_url, &checksum_url, directory, &files);
+            report_left_alone(&mut report, &left_alone);
             report.archive_url = Some(archive_url);
             report.checksum_url = Some(checksum_url);
         }
@@ -1014,6 +1057,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
                 .iter()
                 .map(|file| file.display().to_string())
                 .collect();
+            report_left_alone(&mut report, &left_alone);
             if request.dry_run {
                 report.action = UpdateAction::WouldReplace;
             } else {
@@ -1076,27 +1120,70 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
     Ok(report)
 }
 
+/// What an archive update does with the files beside the running binary.
+struct ReleaseFiles {
+    /// The running binary, and its twin under the other name.
+    files: Vec<PathBuf>,
+    /// A file under the other name that is not known to be the twin.
+    left_alone: Vec<PathBuf>,
+}
+
 /// The files an archive update replaces: the running binary, and its twin
 /// under the other name when that is a regular file beside it, as install.sh
-/// and the archives leave them. A twin that is a symbolic link is left alone.
-fn release_files(binary: &Path) -> Vec<PathBuf> {
-    let mut files = vec![binary.to_path_buf()];
+/// and the archives leave them, and carries Foremerge's own marker. `fmg` is a
+/// short name another program may have. A twin that is a symbolic link is
+/// neither replaced nor reported.
+fn release_files(binary: &Path) -> ReleaseFiles {
+    let mut found = ReleaseFiles {
+        files: vec![binary.to_path_buf()],
+        left_alone: Vec::new(),
+    };
     let (Some(directory), Some(name)) = (
         binary.parent(),
         binary.file_name().and_then(|name| name.to_str()),
     ) else {
-        return files;
+        return found;
     };
     for other in BINARY_NAMES.map(exe_name) {
         if other == name {
             continue;
         }
         let twin = directory.join(&other);
-        if fs::symlink_metadata(&twin).is_ok_and(|metadata| metadata.is_file()) {
-            files.push(twin);
+        if !fs::symlink_metadata(&twin).is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        if is_foremerge_program(&twin) {
+            found.files.push(twin);
+        } else {
+            found.left_alone.push(twin);
         }
     }
-    files
+    found
+}
+
+/// Whether the file at `path` carries [`PROGRAM_MARKER`]. It is only read. One
+/// that cannot be read, or is too large to be a release binary, is not known
+/// to be Foremerge's.
+fn is_foremerge_program(path: &Path) -> bool {
+    let marker: &[u8] = std::hint::black_box(&PROGRAM_MARKER);
+    let readable =
+        fs::metadata(path).is_ok_and(|metadata| metadata.len() <= MAX_ARCHIVE_BYTES as u64);
+    readable
+        && fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(marker.len())
+                .any(|window| window[0] == marker[0] && window == marker)
+        })
+}
+
+fn report_left_alone(report: &mut UpdateReport, left_alone: &[PathBuf]) {
+    for file in left_alone {
+        let file = file.display().to_string();
+        report.warnings.push(format!(
+            "{file} is left as it is. Nothing in it says it is Foremerge, so it may be another program, or Foremerge from before 1.0. If it is Foremerge's, replace it with the one in the release archive."
+        ));
+        report.left_alone.push(file);
+    }
 }
 
 /// Each configured client's entry, compared with the binary being upgraded.
@@ -1113,6 +1200,16 @@ fn client_launches(
 ) -> Vec<ClientLaunch> {
     integrations::diagnose(root, start, clients, binary, installations)
         .into_iter()
+        // Copilot CLI also reads the `.mcp.json` that Claude Code uses, so an
+        // entry there does not show that anyone here uses Copilot.
+        .filter(|diagnostic| {
+            diagnostic.client != Client::Copilot.name()
+                || diagnostic.skill_installed
+                || diagnostic
+                    .mcp_path
+                    .as_deref()
+                    .is_some_and(|path| Path::new(path).is_file())
+        })
         .filter_map(|diagnostic| {
             let command = diagnostic.mcp_command?;
             Some(launch_advice(
@@ -1269,8 +1366,17 @@ fn next_steps(report: &UpdateReport, root: &Path, latest: &Version) -> Vec<Strin
             root.display()
         ));
     }
+    // `all` is Codex, Claude Code and Cursor. Any other client is set up by
+    // name, so name the ones configured here.
+    let by_name = report
+        .clients
+        .iter()
+        .map(|client| client.client.as_str())
+        .filter(|name| !["codex", "claude", "cursor"].contains(name))
+        .map(|name| format!(" and `foremerge setup {name}`"))
+        .collect::<String>();
     steps.push(format!(
-        "Run `foremerge setup all` in each repository you coordinate, so its clients get {latest}'s skill, then `foremerge doctor --client all` there to confirm. If doctor reports MIGRATION_REQUIRED, follow its next_step."
+        "Run `foremerge setup all`{by_name} in each repository you coordinate, so its clients get {latest}'s skill, then `foremerge doctor --client <name>` there to confirm. If doctor reports MIGRATION_REQUIRED, follow its next_step."
     ));
     steps
 }
@@ -1282,7 +1388,14 @@ fn windows_steps(
     archive_url: &str,
     checksum_url: &str,
     directory: &Path,
+    files: &[PathBuf],
 ) -> Vec<String> {
+    let names = files
+        .iter()
+        .filter_map(|file| file.file_name())
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" and ");
     vec![
         "foremerge update does not replace a binary on Windows, where a running .exe cannot be overwritten. These are the steps instead.".to_string(),
         format!("Download {archive_url} and {checksum_url}."),
@@ -1291,7 +1404,7 @@ fn windows_steps(
         ),
         "Close every agent client session that runs Foremerge.".to_string(),
         format!(
-            "Extract foremerge.exe and fmg.exe from the archive into {}, replacing the old ones.",
+            "Extract {names} from the archive into {}, replacing what is there under the same name.",
             directory.display()
         ),
     ]
@@ -1432,15 +1545,11 @@ fn unpack(archive: &Path, into: &Path) -> Result<()> {
                 "UPDATE_FAILED: tar is needed to unpack the release archive; nothing was changed"
             )
         })?;
-    let output = std::process::Command::new(&tar)
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(into)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .with_context(|| format!("UPDATE_FAILED: run {}", tar.display()))?;
-    if !output.status.success() {
+    let mut command = std::process::Command::new(&tar);
+    command.arg("-xzf").arg(archive).arg("-C").arg(into);
+    let output = integrations::run_bounded_with_timeout(command, UNPACK_TIMEOUT)
+        .with_context(|| format!("UPDATE_FAILED: run {}; nothing was changed", tar.display()))?;
+    if !output.success {
         bail!(
             "UPDATE_FAILED: {} could not unpack {}: {}; nothing was changed",
             tar.display(),
@@ -1456,48 +1565,22 @@ fn unpack(archive: &Path, into: &Path) -> Result<()> {
 /// else, so this opens no ledger.
 #[cfg(unix)]
 fn probe_version(binary: &Path, cwd: &Path) -> Result<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut command = std::process::Command::new(binary);
+    command.arg("--version").current_dir(cwd);
+    let output = integrations::run_bounded_with_timeout(command, VERSION_PROBE_TIMEOUT)
         .with_context(|| {
             format!(
-                "UPDATE_FAILED: could not run the new {}; nothing was changed",
+                "UPDATE_FAILED: the new {} did not answer --version; nothing was changed",
                 binary.display()
             )
         })?;
-    let deadline = std::time::Instant::now() + VERSION_PROBE_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "UPDATE_FAILED: the new {} did not answer --version; nothing was changed",
-                binary.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout)?;
-    }
-    if !status.success() {
+    if !output.success {
         bail!(
-            "UPDATE_FAILED: the new {} failed to run ({status}); nothing was changed",
+            "UPDATE_FAILED: the new {} failed to run; nothing was changed",
             binary.display()
         );
     }
-    Ok(stdout
+    Ok(String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .last()
         .unwrap_or_default()
@@ -1522,7 +1605,7 @@ pub fn render(report: &UpdateReport) -> String {
         UpdateAction::WouldReplace => {
             let _ = writeln!(
                 out,
-                "Would download {archive}, refuse it unless its SHA-256 matches {checksum}, then replace {files}. Nothing was changed."
+                "Would download {archive}, refuse it unless its SHA-256 matches {checksum}, then replace {files}. Nothing was replaced."
             );
         }
         UpdateAction::Replaced => {
@@ -1779,8 +1862,10 @@ mod tests {
             "https://example.invalid/foremerge-v0.7.1-x86_64-pc-windows-msvc.zip",
             "https://example.invalid/foremerge-v0.7.1-x86_64-pc-windows-msvc.zip.sha256",
             Path::new("C:/tools"),
+            &[PathBuf::from("foremerge.exe"), PathBuf::from("fmg.exe")],
         );
         let text = steps.join("\n");
+        assert!(text.contains("Extract foremerge.exe and fmg.exe from the archive"));
         assert!(text.contains("does not replace a binary on Windows"));
         assert!(text.contains(
             "https://example.invalid/foremerge-v0.7.1-x86_64-pc-windows-msvc.zip.sha256"
@@ -1788,6 +1873,16 @@ mod tests {
         assert!(text.contains("Get-FileHash"));
         assert!(text.contains("Close every agent client session"));
         assert!(text.contains("C:/tools"));
+
+        // An fmg.exe that is not known to be Foremerge's is not named.
+        let steps = windows_steps(
+            "a.zip",
+            "https://example.invalid/a.zip",
+            "https://example.invalid/a.zip.sha256",
+            Path::new("C:/tools"),
+            &[PathBuf::from("foremerge.exe")],
+        );
+        assert!(!steps.join("\n").contains("fmg.exe"));
     }
 
     #[test]

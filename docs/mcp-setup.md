@@ -853,7 +853,7 @@ To upgrade:
 1. Upgrade with the method you installed with. `foremerge update` does this
    for a binary from install.sh or a release archive on macOS and Linux, and
    prints the command for any other install; `foremerge update --check` says
-   which without changing anything. If you have used both, remove one copy.
+   which and replaces nothing. If you have used both, remove one copy.
    `foremerge doctor` lists every installation it finds in
    `installations` and warns about each one besides the running binary. The
    npm launcher on `PATH` (`foremerge.cmd` on Windows) is listed with
@@ -873,6 +873,36 @@ To upgrade:
    has the ledger open, and copies the ledger into
    `backups/<timestamp>-schema<N>-before-migration/` before migrating.
 5. Restart the client sessions.
+
+### What `foremerge update` does and where it looks
+
+- It replaces files only for an install from install.sh or a release archive on
+  macOS and Linux, and only after the archive matches its published SHA-256.
+  `fmg` beside `foremerge` is replaced when it is Foremerge's own. One that does
+  not say so, which includes an `fmg` from before 1.0, is left alone and named in
+  `left_alone` and a warning.
+- Each file is replaced in one step, so a path never holds half a binary. The
+  two files are two steps: if the second cannot be replaced, the first already
+  has been, and the error names it. Nothing is rolled back, so unpack the release
+  archive over both once the cause is fixed.
+- It asks for the latest release, with `--check` too, and keeps the answer for a
+  day in `foremerge/latest-release.json` in your user cache directory:
+  `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere on Unix,
+  and `%LOCALAPPDATA%` on Windows. It never opens a ledger.
+
+`foremerge doctor` and `foremerge status` ask only with `--check-updates`, or
+when `FOREMERGE_CHECK_UPDATES` is set to `1` or `true`, which turns the check on
+for every run that sees it.
+
+`FOREMERGE_RELEASES_URL` points all three at a mirror instead of GitHub.
+`{url}/latest` must answer as GitHub's latest-release endpoint does, and
+`{url}/download/{tag}/{file}` must serve the archives and their `.sha256` files.
+Use an `https` or `file` URL. `http` works only for a server on the same machine:
+the checksum comes from the same place as the archive, so over plain HTTP it
+proves nothing. The URL appears in reports and errors, so one with a user name,
+password, query or fragment is refused.
+
+### Roll back
 
 To roll back after migrating, install the previous release (0.4.3 or later) and
 restore the backup `ledger migrate` printed with
