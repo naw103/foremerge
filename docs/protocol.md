@@ -86,8 +86,8 @@ the command. The MVP command tree is:
 
 ```text
 foremerge init
-foremerge setup codex|claude|cursor|all
-foremerge doctor [--client codex|claude|cursor|all]
+foremerge setup codex|claude|cursor|gemini|copilot|opencode|goose|all
+foremerge doctor [--client codex|claude|cursor|gemini|copilot|opencode|goose|all]
 foremerge daemon [--bind <address>] [--no-auth]
 foremerge mcp
 foremerge checks set|list|remove

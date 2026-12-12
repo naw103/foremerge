@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -891,6 +891,7 @@ fn runs_same_binary(shell: &Path, command: &Path, current_exe: &Path) -> bool {
 
 pub fn install(
     root: &Path,
+    start: &Path,
     clients: &[Client],
     foremerge_exe: &Path,
     force: bool,
@@ -904,6 +905,7 @@ pub fn install(
         .map(|client| {
             install_client(
                 &root,
+                start,
                 client,
                 foremerge_exe,
                 force,
@@ -914,8 +916,12 @@ pub fn install(
         .collect()
 }
 
+///
+/// `start` is the directory the client would be started in: some clients
+/// prefer configuration nearer to it than the checkout's root.
 pub fn diagnose(
     root: &Path,
+    start: &Path,
     clients: &[Client],
     current_exe: &Path,
     installations: &[Installation],
@@ -924,7 +930,7 @@ pub fn diagnose(
     clients
         .iter()
         .copied()
-        .map(|client| diagnose_client(root, &checkout, client, current_exe, installations))
+        .map(|client| diagnose_client(root, start, &checkout, client, current_exe, installations))
         .collect()
 }
 
@@ -1067,15 +1073,38 @@ fn worktree_setup_step(client: Client, checkout: &Checkout) -> Option<String> {
     Some(step)
 }
 
-/// The directory a project MCP entry's `--cwd` names, when it names one.
-fn entry_cwd(entry: &Value) -> Option<PathBuf> {
-    match entry
+/// Where the server a project MCP entry starts looks for its repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerDirectory {
+    /// The directory the client itself runs in.
+    Client,
+    /// One the entry names, with `--cwd` in its arguments or with a `cwd`
+    /// field of its own, which some clients start the server process in.
+    Named { path: PathBuf, flag: bool },
+    /// Neither: a `--cwd` or `cwd` no server can start with.
+    Malformed,
+}
+
+/// Where `entry`'s server looks for its repository. A relative path is read
+/// from `root`, where a client started in this checkout runs.
+fn server_directory(entry: &Value, root: &Path) -> ServerDirectory {
+    let process = match entry.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cwd)) if !cwd.trim().is_empty() => Some(root.join(cwd)),
+        Some(_) => return ServerDirectory::Malformed,
+    };
+    let flag = entry
         .get("args")
         .and_then(Value::as_array)
-        .map_or(CwdArgument::Absent, |args| args_cwd(args))
-    {
-        CwdArgument::Pinned(path) => Some(path),
-        CwdArgument::Absent | CwdArgument::Malformed => None,
+        .map_or(CwdArgument::Absent, |args| args_cwd(args));
+    match (flag, process) {
+        (CwdArgument::Malformed, _) => ServerDirectory::Malformed,
+        (CwdArgument::Pinned(path), process) => ServerDirectory::Named {
+            path: process.as_deref().unwrap_or(root).join(path),
+            flag: true,
+        },
+        (CwdArgument::Absent, Some(path)) => ServerDirectory::Named { path, flag: false },
+        (CwdArgument::Absent, None) => ServerDirectory::Client,
     }
 }
 
@@ -1090,9 +1119,22 @@ fn project_config_warnings(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let name = client.name();
-    let cwd = entry_cwd(entry);
-    if let Some(cwd) = cwd.as_deref().filter(|cwd| cwd.is_absolute()) {
-        if let Some(warning) = cwd_warning(name, path, cwd, checkout) {
+    let directory = match server_directory(entry, &checkout.root) {
+        ServerDirectory::Named { path, flag } => Some((path, flag)),
+        ServerDirectory::Client | ServerDirectory::Malformed => None,
+    };
+    // Setup repairs the file it writes. Another one the client prefers is for
+    // whoever wrote it.
+    let repair = if client
+        .mcp_path(&checkout.root)
+        .is_some_and(|own| paths_match(&own, path))
+    {
+        format!("Run `foremerge setup {name} --force` from this checkout to point it here.")
+    } else {
+        "Point that entry here or remove it.".to_string()
+    };
+    if let Some((cwd, flag)) = &directory {
+        if let Some(warning) = cwd_warning(name, path, cwd, *flag, checkout, &repair) {
             warnings.push(warning);
         }
     }
@@ -1100,9 +1142,31 @@ fn project_config_warnings(
         .get("command")
         .and_then(Value::as_str)
         .filter(|command| Path::new(command).is_absolute());
-    let checkout_cwd = cwd.filter(|cwd| cwd.is_absolute());
-    let relative = client.mcp_relative_path();
-    if let Some(relative) = relative.filter(|relative| {
+    // Only an absolute path reaches another clone as this checkout's. Judged
+    // as written, because a relative one was resolved above.
+    let checkout_cwd = directory
+        .filter(|(_, flag)| {
+            let written = if *flag {
+                match entry
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|args| args_cwd(args))
+                {
+                    Some(CwdArgument::Pinned(path)) => Some(path),
+                    _ => None,
+                }
+            } else {
+                entry.get("cwd").and_then(Value::as_str).map(PathBuf::from)
+            };
+            written.is_some_and(|path| path.is_absolute())
+        })
+        .map(|(path, flag)| (path, if flag { "--cwd" } else { "cwd" }));
+    let relative = path.parent().map(canonical).and_then(|parent| {
+        let file = parent.join(path.file_name()?);
+        let relative = file.strip_prefix(&checkout.root).ok()?;
+        Some(relative.to_string_lossy().replace('\\', "/"))
+    });
+    if let Some(relative) = relative.as_deref().filter(|relative| {
         (binary.is_some() || checkout_cwd.is_some()) && checkout.tracks(relative)
     }) {
         let repair = format!(
@@ -1112,8 +1176,8 @@ fn project_config_warnings(
         // binary alone does not: the server still serves the checkout the
         // client starts it in, and only fails where that path is missing.
         warnings.push(match checkout_cwd {
-            Some(cwd) => format!(
-                "{} is tracked by Git, and its foremerge entry starts the server with --cwd {}, one checkout on one machine. Every clone and worktree that checks it out starts a server bound to that checkout and its ledger, or one that fails to start where that path does not exist. {repair}",
+            Some((cwd, setting)) => format!(
+                "{} is tracked by Git, and its foremerge entry starts the server with {setting} {}, one checkout on one machine. Every clone and worktree that checks it out starts a server bound to that checkout and its ledger, or one that fails to start where that path does not exist. {repair}",
                 path.display(),
                 cwd.display()
             ),
@@ -1134,7 +1198,15 @@ fn project_config_warnings(
 /// nobody here sees their work. Another worktree of this repository shares the
 /// ledger, so it is milder, but the entry belongs to that worktree. A `--cwd`
 /// that does not resolve at all is left to the stale-entry next step.
-fn cwd_warning(name: &str, path: &Path, cwd: &Path, checkout: &Checkout) -> Option<String> {
+fn cwd_warning(
+    name: &str,
+    path: &Path,
+    cwd: &Path,
+    flag: bool,
+    checkout: &Checkout,
+    repair: &str,
+) -> Option<String> {
+    let setting = if flag { "--cwd" } else { "cwd" };
     if paths_match(cwd, &checkout.root) || !cwd.is_dir() {
         return None;
     }
@@ -1142,7 +1214,7 @@ fn cwd_warning(name: &str, path: &Path, cwd: &Path, checkout: &Checkout) -> Opti
     let theirs = git_common_dir(cwd)?;
     if theirs != *ours {
         return Some(format!(
-            "{} starts the {name} MCP server with --cwd {}, which is a different repository (Git common directory {}). Agents here would read and write that repository's ledger, not this one's, so agents in this repository never see their work. Run `foremerge setup {name} --force` from this checkout to point it here.",
+            "{} starts the {name} MCP server with {setting} {}, which is a different repository (Git common directory {}). Agents here would read and write that repository's ledger, not this one's, so agents in this repository never see their work. {repair}",
             path.display(),
             cwd.display(),
             theirs.display()
@@ -1155,14 +1227,16 @@ fn cwd_warning(name: &str, path: &Path, cwd: &Path, checkout: &Checkout) -> Opti
         return None;
     }
     Some(format!(
-        "{} starts the {name} MCP server with --cwd {}, another worktree of this repository. It shares this repository's ledger, but the entry belongs to that worktree: it stops working when that worktree is moved or removed, and setup here will not replace it without --force. Run `foremerge setup {name} --force` from this worktree to point it here.",
+        "{} starts the {name} MCP server with {setting} {}, another worktree of this repository. It shares this repository's ledger, but the entry belongs to that worktree: it stops working when that worktree is moved or removed, and setup here will not replace it without --force. {repair}",
         path.display(),
         cwd.display()
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_client(
     root: &Path,
+    start: &Path,
     client: Client,
     foremerge_exe: &Path,
     force: bool,
@@ -1216,7 +1290,7 @@ fn install_client(
             return report;
         }
     }
-    match configure_client_mcp(root, client, foremerge_exe, force, configure_mcp) {
+    match configure_client_mcp(root, start, client, foremerge_exe, force, configure_mcp) {
         Ok(outcome) => {
             report.mcp = outcome.install;
             report.mcp_configured = outcome.configured;
@@ -1233,6 +1307,7 @@ fn install_client(
 
 fn configure_client_mcp(
     root: &Path,
+    start: &Path,
     client: Client,
     foremerge_exe: &Path,
     force: bool,
@@ -1296,13 +1371,15 @@ fn configure_client_mcp(
             }
         }
         Client::Gemini | Client::Copilot | Client::OpenCode | Client::Goose => {
-            client_formats::configure(root, client, foremerge_exe, force, configure_mcp)
+            let place = client_formats::Place { root, start };
+            client_formats::configure(place, client, foremerge_exe, force, configure_mcp)
         }
     }
 }
 
 fn diagnose_client(
     root: &Path,
+    start: &Path,
     checkout: &Checkout,
     client: Client,
     current_exe: &Path,
@@ -1327,7 +1404,10 @@ fn diagnose_client(
         // Clients whose configuration Foremerge reads in the client's own
         // format, including Goose's user-level file, which has no project path.
         _ if client_formats::handles(client) => {
-            let probe = client_formats::probe(root, client);
+            let probe = client_formats::probe(client_formats::Place { root, start }, client);
+            if let Some((path, entry)) = &probe.source {
+                mcp_config_warnings = project_config_warnings(client, path, entry, checkout);
+            }
             mcp_command = probe.command;
             format_warning = probe.warning;
             (probe.configured, probe.problem, probe.stale)
@@ -1909,10 +1989,17 @@ fn mcp_entry_current(entry: &Value, root: &Path) -> bool {
     if !command_resolves_to_foremerge(command) {
         return false;
     }
-    match args_cwd(args) {
-        CwdArgument::Absent => true,
-        CwdArgument::Pinned(cwd) => paths_match(&cwd, root),
-        CwdArgument::Malformed => false,
+    match server_directory(entry, root) {
+        ServerDirectory::Client => true,
+        ServerDirectory::Named { path, flag } => {
+            paths_match(&path, root)
+                // A process may start anywhere in the checkout and still find
+                // this repository.
+                || (!flag
+                    && git_query(&path, &["rev-parse", "--show-toplevel"])
+                        .is_some_and(|top| paths_match(Path::new(top.trim()), root)))
+        }
+        ServerDirectory::Malformed => false,
     }
 }
 
@@ -1964,17 +2051,13 @@ fn write_managed(path: &Path, content: &[u8], force: bool) -> Result<FileInstall
     let parent = path.parent().context("integration file parent")?;
     fs::create_dir_all(parent)?;
     // A replaced file keeps its mode. The rename would otherwise give a
-    // private configuration file, such as a user's Goose config, the umask
-    // default.
+    // private configuration file the umask default.
     let existing_permissions = fs::metadata(path)
         .ok()
         .map(|metadata| metadata.permissions());
     let temp_path = parent.join(format!(".foremerge-{}.tmp", Uuid::new_v4().simple()));
     let write_result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut file = create_staging_file(&temp_path, existing_permissions.is_some())?;
         file.write_all(content)?;
         file.sync_all()?;
         if let Some(permissions) = existing_permissions {
@@ -1993,9 +2076,54 @@ fn write_managed(path: &Path, content: &[u8], force: bool) -> Result<FileInstall
     })
 }
 
+/// Creates the file whose contents will be renamed into place. One that
+/// `replaces` a file is readable by its owner alone until it takes that file's
+/// mode, so the contents of a private file are never exposed on the way.
+fn create_staging_file(path: &Path, replaces: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if replaces {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = replaces;
+    options.open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_replacement_is_private_before_anything_is_written_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let staged = temp.path().join("staged");
+        create_staging_file(&staged, true).unwrap();
+        assert_eq!(mode(&staged) & 0o077, 0, "{:o}", mode(&staged));
+
+        // The replacement then has the mode of the file it replaces.
+        for original in [0o600, 0o644] {
+            let path = temp.path().join(format!("config-{original:o}"));
+            fs::write(&path, "before").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(original)).unwrap();
+            write_managed(&path, b"after", true).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"after");
+            assert_eq!(mode(&path), original);
+        }
+    }
+
+    /// The directory an entry names for its server, as the warnings read it.
+    fn entry_cwd(entry: &Value) -> Option<PathBuf> {
+        match server_directory(entry, Path::new("")) {
+            ServerDirectory::Named { path, .. } => Some(path),
+            ServerDirectory::Client | ServerDirectory::Malformed => None,
+        }
+    }
 
     fn executable_name() -> &'static str {
         if cfg!(windows) {
@@ -2360,6 +2488,7 @@ mod tests {
         .unwrap();
         let reports = install(
             temp.path(),
+            temp.path(),
             &[Client::Claude, Client::Cursor],
             Path::new("/usr/local/bin/foremerge"),
             false,
@@ -2380,6 +2509,7 @@ mod tests {
             "/usr/local/bin/foremerge"
         );
         let second = install(
+            temp.path(),
             temp.path(),
             &[Client::Claude, Client::Cursor],
             Path::new("/usr/local/bin/foremerge"),
@@ -2696,6 +2826,7 @@ mod tests {
         fs::write(&path, &stamped).unwrap();
         let reports = install(
             temp.path(),
+            temp.path(),
             &[Client::Claude],
             Path::new("/usr/local/bin/foremerge"),
             false,
@@ -2729,6 +2860,7 @@ mod tests {
         fs::write(&path, &edited).unwrap();
         let reports = install(
             temp.path(),
+            temp.path(),
             &[Client::Claude],
             Path::new("/usr/local/bin/foremerge"),
             false,
@@ -2761,6 +2893,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, SKILL_CONTENT).unwrap();
         let reports = install(
+            temp.path(),
             temp.path(),
             &[Client::Claude],
             Path::new("/usr/local/bin/foremerge"),
@@ -2808,6 +2941,7 @@ mod tests {
         assert_eq!(skill_state("custom instructions"), SkillState::Edited);
         let reports = install(
             temp.path(),
+            temp.path(),
             &[Client::Claude],
             Path::new("foremerge"),
             false,
@@ -2830,6 +2964,7 @@ mod tests {
 
         // --force is how the operator says it may go.
         let forced = install(
+            temp.path(),
             temp.path(),
             &[Client::Claude],
             Path::new("foremerge"),

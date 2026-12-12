@@ -71,6 +71,10 @@ foremerge --json setup goose
 Setup refuses to replace a differing existing entry unless the user explicitly
 passes `--force`. Do not pass `--force` on your own initiative.
 
+`setup goose` writes no MCP configuration. Its `next_step` holds the entry to add
+to the user's own Goose configuration: show it to the user and let them add it,
+or ask before you do.
+
 **`setup` initializes the repository as a side effect**, so it is subject to
 the same permission as step 2: if `doctor` reported the repository
 uninitialized, ask before running it. Registering the server without

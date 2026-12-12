@@ -1,12 +1,16 @@
-//! MCP configuration for the clients whose files setup edits in the client's
-//! own format: Gemini CLI, GitHub Copilot CLI and OpenCode, which read JSON
-//! that may carry comments, and Goose, which reads YAML at user level.
+//! MCP configuration for the clients with formats of their own: Gemini CLI,
+//! GitHub Copilot CLI and OpenCode, whose project JSON setup edits and which
+//! may carry comments, and Goose, whose user-level YAML it only reads.
 //!
-//! Every format follows the rules the Claude Code and Cursor writer follows.
-//! Only the `foremerge` entry is written and everything else is kept as it
-//! is. An entry that is already current is left alone, and a differing one is
-//! replaced only with `--force`. A file setup cannot parse is never rewritten,
-//! with or without `--force`.
+//! The JSON formats follow the rules the Claude Code and Cursor writer
+//! follows. Only the `foremerge` entry is written and everything else is kept
+//! as it is. An entry that is already current is left alone, and a differing
+//! one is replaced only with `--force`. A file setup cannot parse is never
+//! rewritten, with or without `--force`.
+//!
+//! These clients read more than one file, so what counts is the entry a client
+//! picks, not the one setup wrote. [`selected`] finds it, and setup, doctor and
+//! their warnings all judge that one.
 
 use super::{
     Client, FileInstall, McpOutcome, command_resolves_to_foremerge, is_error_code,
@@ -31,21 +35,44 @@ pub(super) struct Probe {
     pub(super) problem: Option<String>,
     /// Something that may stop the client launching the entry.
     pub(super) warning: Option<String>,
+    /// The file the client takes its entry from, and that entry as `command`,
+    /// `args` and `cwd`, for the checks every project file shares.
+    pub(super) source: Option<(PathBuf, Value)>,
+}
+
+/// Where a client is started: a checkout, and the directory in it that setup
+/// or doctor was run from. Clients look for project files from there upwards,
+/// so a package in a larger repository can have its own.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place<'a> {
+    pub(super) root: &'a Path,
+    pub(super) start: &'a Path,
+}
+
+impl Place<'_> {
+    /// From the starting directory up to the checkout's root, nearest first.
+    fn directories(self) -> Vec<PathBuf> {
+        let below = super::canonical(self.start)
+            .strip_prefix(super::canonical(self.root))
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        below
+            .ancestors()
+            .map(|relative| {
+                if relative.as_os_str().is_empty() {
+                    self.root.to_path_buf()
+                } else {
+                    self.root.join(relative)
+                }
+            })
+            .collect()
+    }
 }
 
 impl Probe {
     fn problem(problem: String) -> Probe {
         Probe {
             problem: Some(problem),
-            ..Probe::default()
-        }
-    }
-
-    fn entry(current: bool, command: Option<String>) -> Probe {
-        Probe {
-            configured: current,
-            stale: !current,
-            command,
             ..Probe::default()
         }
     }
@@ -77,17 +104,28 @@ pub(super) fn entry_label(client: Client) -> &'static str {
     }
 }
 
+/// What the client calls itself.
+fn title(client: Client) -> &'static str {
+    match client {
+        Client::Gemini => "Gemini CLI",
+        Client::Copilot => "Copilot CLI",
+        Client::OpenCode => "OpenCode",
+        Client::Goose => "Goose",
+        other => other.name(),
+    }
+}
+
 pub(super) fn configure(
-    root: &Path,
+    place: Place<'_>,
     client: Client,
     foremerge_exe: &Path,
     force: bool,
     configure_mcp: bool,
 ) -> Result<McpOutcome> {
     if !configure_mcp {
-        let probe = probe(root, client);
+        let probe = probe(place, client);
         let next_step = probe.problem.or_else(|| {
-            (!probe.configured).then(|| match config_path(client, root) {
+            (!probe.configured).then(|| match config_path(client, place.root) {
                 Some(path) => format!("Configure Foremerge in {}.", path.display()),
                 None => format!("Run `foremerge setup {}`.", client.name()),
             })
@@ -101,14 +139,14 @@ pub(super) fn configure(
         });
     }
     match JsonFormat::of(client) {
-        Some(format) => configure_json(format, root, foremerge_exe, force),
+        Some(format) => configure_json(format, place, foremerge_exe, force),
         None => configure_goose(foremerge_exe, force),
     }
 }
 
-pub(super) fn probe(root: &Path, client: Client) -> Probe {
+pub(super) fn probe(place: Place<'_>, client: Client) -> Probe {
     match JsonFormat::of(client) {
-        Some(format) => probe_json(format, root),
+        Some(format) => probe_json(format, place),
         None => probe_goose(),
     }
 }
@@ -214,6 +252,64 @@ impl JsonFormat {
         }
     }
 
+    /// The project files the client reads, the one it prefers first.
+    ///
+    /// Copilot CLI walks from its working directory up to the repository root;
+    /// the nearest file wins, and `.mcp.json`, which Claude Code uses too,
+    /// wins over `.github/mcp.json` beside it. OpenCode walks up to the
+    /// filesystem root, nearest first, and every `.opencode` directory wins
+    /// over every plain file. Gemini CLI reads one project file. User-level and
+    /// managed settings are not read here.
+    fn candidates(self, place: Place<'_>) -> Vec<PathBuf> {
+        match self {
+            Self::Gemini => vec![self.path(place.root)],
+            Self::Copilot => place
+                .directories()
+                .iter()
+                .flat_map(|directory| {
+                    [
+                        directory.join(".mcp.json"),
+                        directory.join(".github").join("mcp.json"),
+                    ]
+                })
+                .collect(),
+            Self::OpenCode => {
+                let directories = place
+                    .directories()
+                    .into_iter()
+                    .chain(place.root.ancestors().skip(1).map(Path::to_path_buf))
+                    .collect::<Vec<_>>();
+                let files = |directory: PathBuf| {
+                    ["opencode.json", "opencode.jsonc"].map(|name| directory.join(name))
+                };
+                directories
+                    .iter()
+                    .flat_map(|directory| files(directory.join(".opencode")))
+                    .chain(directories.iter().cloned().flat_map(files))
+                    .collect()
+            }
+        }
+    }
+
+    /// An entry as the `command`, `args` and `cwd` Claude Code and Cursor
+    /// entries have, so one set of rules judges them all.
+    fn normalized(self, entry: &Value) -> Option<Value> {
+        let mut normalized = match self {
+            Self::Gemini | Self::Copilot => json!({
+                "command": entry.get("command")?,
+                "args": entry.get("args").cloned().unwrap_or_else(|| json!([]))
+            }),
+            Self::OpenCode => {
+                let (program, args) = entry.get("command")?.as_array()?.split_first()?;
+                json!({ "command": program, "args": args })
+            }
+        };
+        if let Some(cwd) = entry.get("cwd") {
+            normalized["cwd"] = cwd.clone();
+        }
+        Some(normalized)
+    }
+
     fn find(self, document: &Value) -> Option<(Location, &Value)> {
         match self {
             Self::Gemini => document
@@ -275,33 +371,22 @@ impl JsonFormat {
 
     /// The same test the Claude Code and Cursor entries pass, in each
     /// client's shape: an absolute path to an existing Foremerge binary,
-    /// ending in `mcp`, with any `--cwd` naming this repository.
+    /// ending in `mcp`, that starts in this repository.
     fn current(self, entry: &Value, root: &Path) -> bool {
-        match self {
+        let launches = match self {
             // Gemini prefers `httpUrl` and `url` to `command` when present.
-            Self::Gemini => {
-                mcp_entry_current(entry, root)
-                    && entry.get("url").is_none()
-                    && entry.get("httpUrl").is_none()
-            }
-            Self::Copilot => mcp_entry_current(entry, root) && copilot_local(entry),
+            Self::Gemini => entry.get("url").is_none() && entry.get("httpUrl").is_none(),
+            Self::Copilot => copilot_local(entry),
             Self::OpenCode => {
-                if entry.get("type").and_then(Value::as_str) != Some("local")
-                    || entry.get("enabled") == Some(&Value::Bool(false))
-                    || entry.get("disabled") == Some(&Value::Bool(true))
-                {
-                    return false;
-                }
-                let Some((program, args)) = entry
-                    .get("command")
-                    .and_then(Value::as_array)
-                    .and_then(|command| command.split_first())
-                else {
-                    return false;
-                };
-                mcp_entry_current(&json!({ "command": program, "args": args }), root)
+                entry.get("type").and_then(Value::as_str) == Some("local")
+                    && entry.get("enabled") != Some(&Value::Bool(false))
+                    && entry.get("disabled") != Some(&Value::Bool(true))
             }
-        }
+        };
+        launches
+            && self
+                .normalized(entry)
+                .is_some_and(|entry| mcp_entry_current(&entry, root))
     }
 
     fn command(self, entry: &Value) -> Option<String> {
@@ -486,19 +571,20 @@ fn strip_jsonc(text: &str) -> Option<String> {
 
 fn configure_json(
     format: JsonFormat,
-    root: &Path,
+    place: Place<'_>,
     foremerge_exe: &Path,
     force: bool,
 ) -> Result<McpOutcome> {
-    let path = format.path(root);
-    let install = merge_json(format, &path, root, foremerge_exe, force)?;
-    let shadow = shadow(format, root);
+    let path = format.path(place.root);
+    let install = merge_json(format, &path, place.root, foremerge_exe, force)?;
+    // The file is right now, and the client may still prefer another one.
+    let probe = probe_json(format, place);
     Ok(McpOutcome {
         install: Some(install),
-        configured: shadow.problem.is_none(),
-        command: Some(foremerge_exe.to_string_lossy().into_owned()),
-        next_step: shadow.problem,
-        warning: shadow.warning,
+        configured: probe.configured,
+        command: probe.command,
+        next_step: probe.problem,
+        warning: probe.warning,
     })
 }
 
@@ -522,7 +608,11 @@ fn merge_json(
     }
     let desired = format.desired(foremerge_exe, root);
     let location = match format.find(&file.document) {
-        Some((_, entry)) if format.current(entry, root) => return Ok(unchanged(path)),
+        // A current entry can launch another Foremerge, which `--force` is
+        // there to replace.
+        Some((_, entry)) if *entry == desired || (!force && format.current(entry, root)) => {
+            return Ok(unchanged(path));
+        }
         Some((location, entry)) if !force => bail!(
             "ALREADY_EXISTS: {} already defines {} as {}; inspect it or rerun `foremerge setup {client} --force` to replace it with this binary and repository",
             path.display(),
@@ -547,121 +637,120 @@ fn merge_json(
     write_managed(path, &encoded, true)
 }
 
-fn probe_json(format: JsonFormat, root: &Path) -> Probe {
-    let client = format.client().name();
-    let path = format.path(root);
-    let mut probe = match read_json(&path) {
-        Ok(None) => Probe::default(),
-        Ok(Some(file)) if !file.document.is_object() => {
-            return Probe::problem(format!(
-                "{} does not hold a JSON object, so setup cannot add Foremerge to it. Fix the file, then run `foremerge setup {client}`.",
-                path.display()
-            ));
-        }
-        Ok(Some(file)) => {
-            let mut probe = match format.find(&file.document) {
-                Some((_, entry)) => {
-                    Probe::entry(format.current(entry, root), format.command(entry))
-                }
-                None => Probe::default(),
-            };
-            // Setup refuses to rewrite this file even with --force, so
-            // naming setup as the next step would name a command that fails.
-            if !probe.configured && !file.rewritable {
-                probe.problem = Some(format!(
-                    "{} has comments or trailing commas, which setup would lose by rewriting it. Add the `foremerge` entry by hand (`foremerge setup {client}` prints it), then run `foremerge doctor --client {client}` again.",
-                    path.display()
-                ));
+/// The `foremerge` entry a client picks, and the file it is in.
+struct Selected {
+    path: PathBuf,
+    entry: Value,
+    rewritable: bool,
+}
+
+/// A file the client reads before any entry was found, which this reader
+/// cannot judge.
+struct Unreadable {
+    path: PathBuf,
+    reason: String,
+}
+
+/// The entry the client picks: the first one in the files it reads, in the
+/// order it prefers them. A higher one replaces a lower one whole.
+fn selected(format: JsonFormat, place: Place<'_>) -> Result<Option<Selected>, Unreadable> {
+    for path in format.candidates(place) {
+        let file = match read_json(&path) {
+            Ok(None) => continue,
+            Ok(Some(file)) if file.document.is_object() => file,
+            Ok(Some(_)) => {
+                return Err(Unreadable {
+                    path,
+                    reason: "it does not hold a JSON object".to_string(),
+                });
             }
-            probe
+            Err(error) => {
+                return Err(Unreadable {
+                    path,
+                    reason: reason(&error),
+                });
+            }
+        };
+        if let Some((_, entry)) = format.find(&file.document) {
+            return Ok(Some(Selected {
+                path,
+                entry: entry.clone(),
+                rewritable: file.rewritable,
+            }));
         }
-        Err(error) => {
+    }
+    Ok(None)
+}
+
+fn probe_json(format: JsonFormat, place: Place<'_>) -> Probe {
+    let client = format.client().name();
+    let title = title(format.client());
+    let own = format.path(place.root);
+    // Setup refuses to rewrite such a file even with --force, so naming setup
+    // as the next step would name a command that fails.
+    let by_hand = || {
+        format!(
+            "{} has comments or trailing commas, which setup would lose by rewriting it. Add the `foremerge` entry by hand (`foremerge setup {client}` prints it), then run `foremerge doctor --client {client}` again.",
+            own.display()
+        )
+    };
+    let selected = match selected(format, place) {
+        Ok(Some(selected)) => selected,
+        Ok(None) => {
+            return match read_json(&own) {
+                Ok(Some(file)) if !file.rewritable => Probe::problem(by_hand()),
+                _ => Probe::default(),
+            };
+        }
+        Err(Unreadable { path, reason }) => {
             return Probe::problem(format!(
-                "Setup cannot read {}: {}. Fix the file, then run `foremerge doctor --client {client}` again.",
-                path.display(),
-                reason(&error)
+                "{title} reads {}, and Foremerge cannot: {reason}. Fix the file, then run `foremerge doctor --client {client}` again.",
+                path.display()
             ));
         }
     };
-    let shadow = shadow(format, root);
-    if let Some(problem) = shadow.problem {
-        probe.configured = false;
-        probe.problem = Some(problem);
+    let ours = selected.path == own;
+    let shared = selected
+        .path
+        .file_name()
+        .is_some_and(|name| name == ".mcp.json");
+    let normalized = format.normalized(&selected.entry);
+    // Claude Code's file need not say what kind of server it is.
+    let current = if shared {
+        normalized
+            .as_ref()
+            .is_some_and(|entry| mcp_entry_current(entry, place.root))
+    } else {
+        format.current(&selected.entry, place.root)
+    };
+    let mut probe = Probe {
+        configured: current,
+        stale: !current && ours,
+        command: format.command(&selected.entry),
+        source: normalized.map(|entry| (selected.path.clone(), entry)),
+        ..Probe::default()
+    };
+    if !current && !ours {
+        let repair = if selected.path == place.root.join(".mcp.json") {
+            " (`foremerge setup claude --force` rewrites it)"
+        } else {
+            ""
+        };
+        probe.problem = Some(format!(
+            "{title} uses the `foremerge` entry in {}, which it prefers to {}, and that entry is not current for this repository. Repair or remove it{repair}, then run `foremerge doctor --client {client}` again.",
+            selected.path.display(),
+            own.display()
+        ));
+    } else if !current && !selected.rewritable {
+        probe.problem = Some(by_hand());
+    } else if current && shared && !copilot_local(&selected.entry) {
+        probe.warning = Some(format!(
+            "Copilot CLI launches the `foremerge` entry in {}, which it prefers to {}. That entry has no \"type\", which every server in Copilot's documentation has; if Copilot lists no Foremerge tools, add \"type\": \"stdio\" to it.",
+            selected.path.display(),
+            own.display()
+        ));
     }
-    probe.warning = shadow.warning;
     probe
-}
-
-/// Another file the client reads before the one setup writes, whose own
-/// `foremerge` entry it would launch instead.
-#[derive(Default)]
-struct Shadow {
-    problem: Option<String>,
-    warning: Option<String>,
-}
-
-fn shadow(format: JsonFormat, root: &Path) -> Shadow {
-    match format {
-        JsonFormat::Gemini => Shadow::default(),
-        JsonFormat::Copilot => copilot_shadow(root),
-        JsonFormat::OpenCode => opencode_shadow(root),
-    }
-}
-
-/// Copilot CLI also reads the project `.mcp.json` Claude Code uses, and when
-/// both name a server, `.mcp.json` wins over `.github/mcp.json`.
-fn copilot_shadow(root: &Path) -> Shadow {
-    let path = root.join(".mcp.json");
-    let Ok(Some(file)) = read_json(&path) else {
-        return Shadow::default();
-    };
-    let Some((_, entry)) = JsonFormat::Copilot.find(&file.document) else {
-        return Shadow::default();
-    };
-    if !mcp_entry_current(entry, root) {
-        return Shadow {
-            problem: Some(format!(
-                "Copilot CLI reads {} before .github/mcp.json, and the `foremerge` entry there is not current for this repository, so Copilot would launch it instead. Repair or remove it (`foremerge setup claude --force` rewrites it), then run `foremerge doctor --client copilot` again.",
-                path.display()
-            )),
-            warning: None,
-        };
-    }
-    if !copilot_local(entry) {
-        return Shadow {
-            problem: None,
-            warning: Some(format!(
-                "Copilot CLI launches the `foremerge` entry in {}, which it reads before .github/mcp.json. That entry has no \"type\", which every server in Copilot's documentation has; if Copilot lists no Foremerge tools, add \"type\": \"stdio\" to it.",
-                path.display()
-            )),
-        };
-    }
-    Shadow::default()
-}
-
-/// OpenCode merges `.opencode/opencode.json` over the project's
-/// `opencode.json`, so a `foremerge` entry there wins.
-fn opencode_shadow(root: &Path) -> Shadow {
-    for name in ["opencode.json", "opencode.jsonc"] {
-        let path = root.join(".opencode").join(name);
-        let Ok(Some(file)) = read_json(&path) else {
-            continue;
-        };
-        let Some((location, entry)) = JsonFormat::OpenCode.find(&file.document) else {
-            continue;
-        };
-        if !JsonFormat::OpenCode.current(entry, root) {
-            return Shadow {
-                problem: Some(format!(
-                    "OpenCode reads {} after opencode.json, and its {} entry is not current for this repository, so OpenCode would launch it instead. Repair or remove it, then run `foremerge doctor --client opencode` again.",
-                    path.display(),
-                    location.label()
-                )),
-                warning: None,
-            };
-        }
-    }
-    Shadow::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -699,77 +788,73 @@ fn goose_config_path() -> Option<PathBuf> {
 
 const GOOSE_NO_HOME: &str = "Could not locate Goose's user configuration: set HOME, or GOOSE_PATH_ROOT as Goose itself reads it.";
 
-/// Goose runs its first-time setup only while it has no configuration file,
-/// so setup never creates one: that would skip it.
+/// The entry to add, worded as a step. Setup does not edit Goose's
+/// configuration: it is the user's own, for every project and every provider,
+/// and Goose discards a file it cannot parse the next time it saves.
+fn goose_step(path: &Path, foremerge_exe: &Path, replace: bool) -> String {
+    let what = if replace {
+        "Replace the `foremerge` entry"
+    } else {
+        "Add this"
+    };
+    let with = if replace { " with this" } else { "" };
+    format!(
+        "{what} under `extensions:` in {}{with}, then run `foremerge doctor --client goose`. Setup does not edit Goose's user configuration.\n{}",
+        path.display(),
+        goose_entry_lines(2, foremerge_exe).join("\n")
+    )
+}
+
+/// Goose runs its first-time setup only while it has no configuration file, so
+/// creating one to hold the entry would skip it.
 fn goose_first_run_step(path: &Path) -> String {
     format!(
-        "Goose has no user configuration at {} yet. Run `goose configure` once, then run `foremerge setup goose`.",
+        "Goose has no user configuration at {} yet. Run `goose configure` once, then run `foremerge setup goose`, which prints the entry to add.",
         path.display()
     )
 }
 
 fn configure_goose(foremerge_exe: &Path, force: bool) -> Result<McpOutcome> {
     let path = goose_config_path().ok_or_else(|| anyhow!("INVALID_INPUT: {GOOSE_NO_HOME}"))?;
+    let outcome = |configured: bool, command: Option<String>, next_step: Option<String>| {
+        Ok(McpOutcome {
+            install: None,
+            configured,
+            command,
+            next_step,
+            warning: None,
+        })
+    };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(McpOutcome {
-                install: None,
-                configured: false,
-                command: None,
-                next_step: Some(goose_first_run_step(&path)),
-                warning: None,
-            });
+            return outcome(false, None, Some(goose_first_run_step(&path)));
         }
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("read Goose configuration {}", path.display()));
         }
     };
-    let by_hand = || goose_entry_lines(2, foremerge_exe).join("\n");
-    let config = GooseConfig::parse(&text).map_err(|reason| {
-        anyhow!(
-            "INVALID_INPUT: setup cannot safely edit {}: {reason}. Add this under `extensions:` by hand:\n{}",
-            path.display(),
-            by_hand()
-        )
-    })?;
-    match config.foremerge_entry() {
+    let entry = match GooseConfig::parse(&text) {
+        Ok(config) => config.foremerge_entry(),
+        Err(_) => return outcome(false, None, Some(goose_step(&path, foremerge_exe, false))),
+    };
+    match entry {
+        None => outcome(false, None, Some(goose_step(&path, foremerge_exe, false))),
         Some(Some(entry)) if entry.current() => {
-            return Ok(McpOutcome {
-                install: Some(unchanged(&path)),
-                configured: true,
-                command: entry.cmd.clone(),
-                next_step: None,
-                warning: None,
-            });
-        }
-        Some(entry) if !force => bail!(
-            "ALREADY_EXISTS: {} already defines extensions.foremerge ({}); inspect it or rerun `foremerge setup goose --force` to replace it",
-            path.display(),
-            entry.map_or_else(
-                || "an entry setup cannot read".to_string(),
-                |entry| entry.describe()
+            let other = entry.cmd.as_deref() != Some(foremerge_exe.to_string_lossy().as_ref());
+            outcome(
+                true,
+                entry.cmd.clone(),
+                (force && other).then(|| goose_step(&path, foremerge_exe, true)),
             )
+        }
+        Some(entry) => outcome(
+            false,
+            entry.and_then(|entry| entry.cmd),
+            Some(goose_step(&path, foremerge_exe, true)),
         ),
-        _ => {}
     }
-    let updated = config.with_foremerge(foremerge_exe);
-    if !config.accepts(&updated, foremerge_exe) {
-        bail!(
-            "INTERNAL: setup could not produce a Goose configuration it can read back, so {} was left unchanged. Add this under `extensions:` by hand:\n{}",
-            path.display(),
-            by_hand()
-        );
-    }
-    let install = write_managed(&path, updated.as_bytes(), true)?;
-    Ok(McpOutcome {
-        install: Some(install),
-        configured: true,
-        command: Some(foremerge_exe.to_string_lossy().into_owned()),
-        next_step: None,
-        warning: None,
-    })
 }
 
 fn probe_goose() -> Probe {
@@ -792,19 +877,34 @@ fn probe_goose() -> Probe {
         Ok(config) => config,
         Err(reason) => {
             return Probe::problem(format!(
-                "Setup cannot safely edit {}: {reason}. Add the `foremerge` entry under `extensions:` by hand (`foremerge setup goose` prints it), then run `foremerge doctor --client goose` again.",
+                "Foremerge cannot tell whether {} has its entry: {reason}. `foremerge setup goose` prints the entry to compare; Goose's own extension list shows whether it loaded.",
                 path.display()
             ));
         }
     };
     match config.foremerge_entry() {
         None => Probe::default(),
-        Some(None) => Probe::entry(false, None),
-        Some(Some(entry)) => Probe::entry(entry.current(), entry.cmd.clone()),
+        Some(Some(entry)) if entry.current() => Probe {
+            configured: true,
+            command: entry.cmd,
+            ..Probe::default()
+        },
+        Some(entry) => Probe {
+            command: entry.as_ref().and_then(|entry| entry.cmd.clone()),
+            problem: Some(format!(
+                "The `foremerge` entry under `extensions:` in {} is not one Goose can start here ({}). Run `foremerge setup goose`, which prints the entry to replace it with.",
+                path.display(),
+                entry.map_or_else(
+                    || "Foremerge cannot read it".to_string(),
+                    |entry| entry.describe()
+                )
+            )),
+            ..Probe::default()
+        },
     }
 }
 
-/// The entry setup writes, one line per element, at `indent` spaces. It
+/// The entry setup prints, one line per element, at `indent` spaces. It
 /// carries no `--cwd`: Goose's configuration is user level, so one entry
 /// serves every repository, and Goose starts each extension in the session's
 /// working directory, where the server resolves its repository.
@@ -825,12 +925,9 @@ fn goose_entry_lines(indent: usize, foremerge_exe: &Path) -> Vec<String> {
     ]
 }
 
-/// One line of the file: its text without the line break, and the byte range
-/// it occupies including the break.
+/// One line of the file, without its line break.
 struct Line<'a> {
     text: &'a str,
-    start: usize,
-    end: usize,
 }
 
 impl<'a> Line<'a> {
@@ -854,30 +951,6 @@ impl<'a> Line<'a> {
     fn is_blank(&self) -> bool {
         self.is_empty() || self.is_comment()
     }
-
-    fn terminated(&self) -> bool {
-        self.end > self.start + self.text.len()
-    }
-}
-
-fn split_lines(text: &str) -> Vec<Line<'_>> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let end = text[start..]
-            .find('\n')
-            .map_or(text.len(), |offset| start + offset + 1);
-        let raw = &text[start..end];
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        lines.push(Line {
-            text: raw,
-            start,
-            end,
-        });
-        start = end;
-    }
-    lines
 }
 
 /// Goose's `config.yaml`, read only as far as setup needs.
@@ -885,38 +958,24 @@ fn split_lines(text: &str) -> Vec<Line<'_>> {
 /// This is not a YAML parser. It reads the block-mapping layout Goose itself
 /// writes (Goose rewrites the whole file through serde_yaml whenever a
 /// setting changes) and refuses anything else rather than guessing at it.
-/// Goose discards a configuration it cannot parse the next time it saves, so
-/// a wrong edit here would cost the user every setting they have.
+/// Foremerge never writes the file: a wrong edit would cost the user every
+/// setting they have, because Goose discards a configuration it cannot parse.
 struct GooseConfig<'a> {
-    text: &'a str,
     lines: Vec<Line<'a>>,
-    newline: &'static str,
-    top_keys: Vec<String>,
-    extensions: Extensions,
+    foremerge: Option<EntryLines>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Extensions {
-    /// No top-level `extensions` key.
-    Absent,
-    /// `extensions:` holding nothing. `rewrite` is set when the line carries
-    /// a value (`{}`, `~` or `null`) that must go before it can hold entries.
-    Empty { line: usize, rewrite: bool },
-    /// Named entries, each indented by `indent`.
-    Block {
-        indent: usize,
-        /// The last line the block's entries occupy.
-        last: usize,
-        names: Vec<String>,
-        /// The first and last line of the `foremerge` entry.
-        foremerge: Option<(usize, usize)>,
-    },
+/// The lines of the `foremerge` entry under `extensions`.
+#[derive(Debug, Clone, Copy)]
+struct EntryLines {
+    indent: usize,
+    first: usize,
+    last: usize,
 }
 
 impl<'a> GooseConfig<'a> {
     fn parse(text: &'a str) -> Result<GooseConfig<'a>, String> {
-        let lines = split_lines(text);
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let lines = text.lines().map(|text| Line { text }).collect::<Vec<_>>();
         let mut top: Vec<(usize, String, &str)> = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let number = index + 1;
@@ -947,155 +1006,42 @@ impl<'a> GooseConfig<'a> {
             .iter()
             .enumerate()
             .filter(|(_, (_, key, _))| key == "extensions");
-        let extensions = match (headers.next(), headers.next()) {
-            (None, _) => Extensions::Absent,
+        let foremerge = match (headers.next(), headers.next()) {
+            (None, _) => None,
             (Some(_), Some(_)) => return Err("it defines `extensions` more than once".to_string()),
             (Some((position, (header, _, rest))), None) => {
                 let end = top
                     .get(position + 1)
                     .map_or(lines.len(), |(index, _, _)| *index);
-                extensions_block(&lines, *header, end, rest)?
+                foremerge_lines(&lines, *header, end, rest)?
             }
         };
-        Ok(GooseConfig {
-            text,
-            lines,
-            newline,
-            top_keys: top.into_iter().map(|(_, key, _)| key).collect(),
-            extensions,
-        })
+        Ok(GooseConfig { lines, foremerge })
     }
 
     /// `None` when there is no `foremerge` entry; `Some(None)` when there is
     /// one in a shape setup does not read.
     fn foremerge_entry(&self) -> Option<Option<GooseEntry>> {
-        match &self.extensions {
-            Extensions::Block {
-                indent,
-                foremerge: Some(range),
-                ..
-            } => Some(goose_entry(&self.lines, *range, *indent)),
-            _ => None,
-        }
-    }
-
-    fn names(&self) -> Vec<String> {
-        match &self.extensions {
-            Extensions::Block { names, .. } => names.clone(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The file with setup's entry in place of any `foremerge` entry, or
-    /// added after the last one.
-    fn with_foremerge(&self, foremerge_exe: &Path) -> String {
-        let newline = self.newline;
-        let block = |indent: usize| -> String {
-            let mut block = String::new();
-            for line in goose_entry_lines(indent, foremerge_exe) {
-                block.push_str(&line);
-                block.push_str(newline);
-            }
-            block
-        };
-        match &self.extensions {
-            Extensions::Absent => {
-                let mut text = self.text.to_string();
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push_str(newline);
-                }
-                text.push_str("extensions:");
-                text.push_str(newline);
-                text.push_str(&block(2));
-                text
-            }
-            Extensions::Empty { line, rewrite } => {
-                let line = &self.lines[*line];
-                let header = if *rewrite { "extensions:" } else { line.text };
-                self.splice(
-                    line.start,
-                    line.end,
-                    &format!("{header}{newline}{}", block(2)),
-                )
-            }
-            Extensions::Block {
-                indent,
-                foremerge: Some((first, last)),
-                ..
-            } => self.splice(
-                self.lines[*first].start,
-                self.lines[*last].end,
-                &block(*indent),
-            ),
-            Extensions::Block {
-                indent,
-                last,
-                foremerge: None,
-                ..
-            } => {
-                let line = &self.lines[*last];
-                let separator = if line.terminated() { "" } else { newline };
-                self.splice(
-                    line.end,
-                    line.end,
-                    &format!("{separator}{}", block(*indent)),
-                )
-            }
-        }
-    }
-
-    fn splice(&self, start: usize, end: usize, replacement: &str) -> String {
-        format!("{}{replacement}{}", &self.text[..start], &self.text[end..])
-    }
-
-    /// Whether `updated`, which [`Self::with_foremerge`] produced from this
-    /// file, reads back with every top-level key and every other extension
-    /// where it was, and setup's own entry in place. A check on this reader's
-    /// own edit, so a mistake in it leaves the file alone.
-    fn accepts(&self, updated: &str, foremerge_exe: &Path) -> bool {
-        let Ok(after) = GooseConfig::parse(updated) else {
-            return false;
-        };
-        let mut top_keys = self.top_keys.clone();
-        if self.extensions == Extensions::Absent {
-            top_keys.push("extensions".to_string());
-        }
-        let others = |names: Vec<String>| -> Vec<String> {
-            names
-                .into_iter()
-                .filter(|name| name != "foremerge")
-                .collect()
-        };
-        let entry_is_setups = matches!(
-            after.foremerge_entry(),
-            Some(Some(entry)) if entry.enabled.as_deref() == Some("true")
-                && entry.kind.as_deref() == Some("stdio")
-                && entry.cmd.as_deref() == Some(foremerge_exe.to_string_lossy().as_ref())
-                && entry.args.as_deref() == Some(&["mcp".to_string()][..])
-                && entry.cwd.is_none()
-        );
-        after.top_keys == top_keys
-            && others(after.names()) == others(self.names())
-            && entry_is_setups
+        self.foremerge
+            .map(|entry| goose_entry(&self.lines, (entry.first, entry.last), entry.indent))
     }
 }
 
-fn extensions_block(
+/// Finds the `foremerge` entry in the `extensions` block between lines
+/// `header` and `end`.
+fn foremerge_lines(
     lines: &[Line<'_>],
     header: usize,
     end: usize,
     rest: &str,
-) -> Result<Extensions, String> {
+) -> Result<Option<EntryLines>, String> {
     let value = value_text(rest).ok_or("the `extensions` line has a value setup cannot read")?;
     let body: Vec<usize> = (header + 1..end)
         .filter(|&index| !lines[index].is_blank())
         .collect();
     if !value.is_empty() {
         return if matches!(value, "{}" | "~" | "null" | "Null" | "NULL") && body.is_empty() {
-            Ok(Extensions::Empty {
-                line: header,
-                rewrite: true,
-            })
+            Ok(None)
         } else {
             Err(format!(
                 "`extensions` holds `{value}` rather than indented entries"
@@ -1103,10 +1049,7 @@ fn extensions_block(
         };
     }
     let Some(&first) = body.first() else {
-        return Ok(Extensions::Empty {
-            line: header,
-            rewrite: false,
-        });
+        return Ok(None);
     };
     let indent = lines[first].indent();
     let mut children: Vec<(String, usize)> = Vec::new();
@@ -1144,14 +1087,13 @@ fn extensions_block(
             return Err("`extensions` defines `foremerge` more than once".to_string());
         }
         let next = children.get(position + 1).map_or(end, |(_, index)| *index);
-        foremerge = Some((*start, last_line(*start, next)));
+        foremerge = Some(EntryLines {
+            indent,
+            first: *start,
+            last: last_line(*start, next),
+        });
     }
-    Ok(Extensions::Block {
-        indent,
-        last: last_line(first, end),
-        names: children.into_iter().map(|(name, _)| name).collect(),
-        foremerge,
-    })
+    Ok(foremerge)
 }
 
 /// The fields of a Goose extension entry setup checks.
@@ -1496,31 +1438,6 @@ GOOSE_MODE: smart_approve
 ";
 
     #[test]
-    fn goose_entry_is_added_after_the_others_and_everything_else_is_kept() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = executable(temp.path());
-        let config = GooseConfig::parse(GOOSE_WRITTEN).unwrap();
-        assert_eq!(config.foremerge_entry().map(|_| ()), None);
-        let updated = config.with_foremerge(&exe);
-        assert!(config.accepts(&updated, &exe), "{updated}");
-        assert!(
-            updated.starts_with(&GOOSE_WRITTEN[..GOOSE_WRITTEN.find("GOOSE_MODEL").unwrap()]),
-            "everything before the insertion point is untouched:\n{updated}"
-        );
-        assert!(
-            updated.ends_with("GOOSE_MODEL: claude-sonnet\nGOOSE_MODE: smart_approve\n"),
-            "{updated}"
-        );
-        let reread = GooseConfig::parse(&updated).unwrap();
-        assert_eq!(reread.names(), ["developer", "memory", "foremerge"]);
-        let entry = reread.foremerge_entry().unwrap().unwrap();
-        assert!(entry.current(), "{entry:?}");
-        // Adding it again changes nothing.
-        assert!(reread.accepts(&reread.with_foremerge(&exe), &exe));
-        assert_eq!(reread.with_foremerge(&exe), updated);
-    }
-
-    #[test]
     fn goose_reads_its_own_rewrite_of_the_entry_as_current() {
         let temp = tempfile::tempdir().unwrap();
         let exe = executable(temp.path());
@@ -1575,82 +1492,6 @@ GOOSE_MODE: smart_approve
     }
 
     #[test]
-    fn goose_replaces_its_entry_in_place_and_keeps_the_neighbours() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = executable(temp.path());
-        let text = "\
-extensions:
-  alpha:
-    enabled: true
-    type: builtin
-    name: alpha
-  foremerge:
-    enabled: false
-    type: stdio
-    cmd: /old/foremerge
-    args:
-    - --cwd
-    - /old/repo
-    - mcp
-  # omega is the last one
-  omega:
-    enabled: true
-    type: builtin
-    name: omega
-";
-        let config = GooseConfig::parse(text).unwrap();
-        let entry = config.foremerge_entry().unwrap().unwrap();
-        assert_eq!(
-            entry.args.as_deref(),
-            Some(
-                &[
-                    "--cwd".to_string(),
-                    "/old/repo".to_string(),
-                    "mcp".to_string()
-                ][..]
-            )
-        );
-        let updated = config.with_foremerge(&exe);
-        assert!(config.accepts(&updated, &exe), "{updated}");
-        assert!(
-            updated.contains("timeout: 300\n  # omega is the last one\n  omega:\n"),
-            "the comment above omega stays with it:\n{updated}"
-        );
-        assert_eq!(
-            GooseConfig::parse(&updated).unwrap().names(),
-            ["alpha", "foremerge", "omega"]
-        );
-    }
-
-    #[test]
-    fn goose_adds_extensions_to_a_file_without_them_and_fills_an_empty_one() {
-        let temp = tempfile::tempdir().unwrap();
-        let exe = executable(temp.path());
-        for text in [
-            "GOOSE_PROVIDER: openai\n",
-            "GOOSE_PROVIDER: openai",
-            "",
-            "extensions: {}\nGOOSE_PROVIDER: openai\n",
-            "extensions:\nGOOSE_PROVIDER: openai\n",
-            "extensions: null # nothing yet\n",
-            "GOOSE_PROVIDER: openai\r\nextensions: {}\r\n",
-        ] {
-            let config = GooseConfig::parse(text).unwrap();
-            let updated = config.with_foremerge(&exe);
-            assert!(
-                config.accepts(&updated, &exe),
-                "{text:?} became {updated:?}"
-            );
-            if text.contains("\r\n") {
-                assert!(
-                    !updated.replace("\r\n", "").contains('\n'),
-                    "CRLF files stay CRLF: {updated:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn goose_refuses_layouts_it_does_not_read() {
         for (text, why) in [
             ("extensions: {developer: {enabled: true}}\n", "flow mapping"),
@@ -1678,7 +1519,7 @@ extensions:
     }
 
     #[test]
-    fn goose_entries_in_shapes_it_does_not_read_need_force() {
+    fn goose_entries_in_shapes_it_does_not_read_are_never_current() {
         for text in [
             "extensions:\n  foremerge: {enabled: true}\n",
             "extensions:\n  foremerge:\n    cmd: \"\\x41\"\n",
@@ -1695,21 +1536,25 @@ extensions:
     }
 
     #[test]
-    fn goose_writes_any_path_as_a_valid_double_quoted_scalar() {
+    fn the_goose_entry_setup_prints_reads_back_as_current_for_any_path() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("dir with: odd # chars \"and\" 'quotes'");
         fs::create_dir(&directory).unwrap();
         let exe = executable(&directory);
-        let config = GooseConfig::parse("extensions: {}\n").unwrap();
-        let updated = config.with_foremerge(&exe);
-        assert!(config.accepts(&updated, &exe), "{updated}");
-        let entry = GooseConfig::parse(&updated)
-            .unwrap()
-            .foremerge_entry()
-            .unwrap()
-            .unwrap();
-        assert_eq!(entry.cmd.as_deref(), Some(exe.to_string_lossy().as_ref()));
-        assert!(entry.current());
+        let entry = goose_entry_lines(2, &exe).join("\n");
+        for text in [
+            format!("extensions:\n{entry}\n"),
+            GOOSE_WRITTEN.replace("GOOSE_MODEL:", &format!("{entry}\nGOOSE_MODEL:")),
+            format!("GOOSE_PROVIDER: openai\nextensions:\n{entry}").replace('\n', "\r\n"),
+        ] {
+            let entry = GooseConfig::parse(&text)
+                .unwrap()
+                .foremerge_entry()
+                .unwrap_or_else(|| panic!("no entry in {text}"))
+                .unwrap();
+            assert_eq!(entry.cmd.as_deref(), Some(exe.to_string_lossy().as_ref()));
+            assert!(entry.current(), "{entry:?}");
+        }
     }
 
     #[test]
