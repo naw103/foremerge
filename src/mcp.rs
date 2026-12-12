@@ -2892,6 +2892,30 @@ mod tests {
         assert!(!interactive_parse_hint("hello").contains('\u{2014}'));
     }
 
+    /// The skill calls its list the complete lifecycle surface, and it is what
+    /// an agent reads when its client loads tool schemas on demand. A tool left
+    /// out there is one that agent may never look for.
+    #[test]
+    fn the_skill_lists_every_tool_and_no_other() {
+        let section = crate::integrations::SKILL_CONTENT
+            .split_once("\n## MCP tools\n")
+            .expect("the skill has an MCP tools section")
+            .1;
+        let mut listed = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .flat_map(|line| line.split('`').skip(1).step_by(2))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        listed.sort();
+        let mut catalog = tool_catalog()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        catalog.sort();
+        assert_eq!(listed, catalog);
+    }
+
     #[tokio::test]
     async fn lists_the_complete_lifecycle_tools_in_deterministic_order() {
         let service = Foremerge::new(Store::in_memory().unwrap());
