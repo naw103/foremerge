@@ -67,6 +67,7 @@ pub struct HeartbeatCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CommandReceipt {
     pub command_id: String,
     pub project_id: String,

@@ -609,6 +609,7 @@ repository is linked nothing is sent anywhere. See the
 | [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |
+| [JSON Schemas](docs/schemas/v1) | What shape are the events, records and MCP results? |
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |
 | [Validation exclusion ADR](docs/adr/0001-validation-exclusion-rules.md) | Which generated paths may validation ignore, and why? |
 | [Roadmap](docs/roadmap.md) | What is current, next, later, or a non-goal? |

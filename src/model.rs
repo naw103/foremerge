@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 /// commits. As with `run_verification`, the caller names a registered check
 /// and never supplies the command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PairValidationRequest {
     pub changeset_ids: [String; 2],
@@ -19,6 +20,7 @@ pub struct PairValidationRequest {
 
 /// One of the two ChangeSets a pair validation merged.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PairMember {
     pub changeset_id: String,
     pub intent_id: String,
@@ -34,6 +36,7 @@ pub struct PairMember {
 
 /// A recorded finding between the two intents of a pair.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PairFinding {
     pub conflict_id: String,
     pub kind: String,
@@ -46,6 +49,7 @@ pub struct PairFinding {
 /// conflict detection did not see only if the same check passes on each side
 /// alone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PairOverlap {
     /// Every finding recorded between the two intents, in any status.
     pub findings: Vec<PairFinding>,
@@ -55,6 +59,7 @@ pub struct PairOverlap {
 
 /// What Git's merge of the two candidates produced.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PairMerge {
     pub merge_bases: Vec<String>,
     pub clean: bool,
@@ -70,6 +75,7 @@ pub struct PairMerge {
 /// recording it never changes either ChangeSet or intent, and it neither
 /// satisfies nor fails the acceptance gate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PairValidation {
     pub id: String,
     pub changesets: Vec<PairMember>,

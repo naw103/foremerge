@@ -1753,6 +1753,8 @@ async fn call_tool(
     };
     let mut result = match outcome {
         Ok(value) => {
+            #[cfg(test)]
+            crate::schemas::check_tool_result(name, &value);
             let subject = acting_agent.or_else(|| {
                 (name == "register_agent")
                     .then(|| value["id"].as_str().map(str::to_string))

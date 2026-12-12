@@ -1,0 +1,2646 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/naw103/foremerge/main/docs/schemas/v1/events.schema.json",
+  "title": "Foremerge event",
+  "description": "One entry of the append-only event log, as `foremerge --json events list` and GET /v1/events return it. `payload` depends on `event_type`. Within 1.x a release may add a field, and a value to a field that lists x-known-values, so accept ones you do not know. Accept an event type you do not know, too. The schemas describe what 1.0 writes: an event an earlier release wrote can lack a field that was added since.",
+  "$defs": {
+    "AddedLinesCheck": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The commit, or for a root commit the empty tree, that the added lines\nwere measured from: the ChangeSet's recorded diff base."
+        },
+        "files_checked": {
+          "type": "integer",
+          "description": "How many files the ChangeSet changed and left as regular files. Each\none holds every line it added unless `dropped` or `not_compared`\nlists it.",
+          "minimum": 0
+        },
+        "dropped": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DroppedLines"
+          },
+          "description": "Files whose added lines are not all in the integration commit."
+        },
+        "not_compared": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Files that were not compared line by line: binary, over a comparison\nbudget, or no longer a regular file."
+        },
+        "skipped": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set when the check could not run at all, with the reason. The\nintegration is recorded regardless."
+        }
+      },
+      "required": [
+        "files_checked"
+      ],
+      "description": "A hint `record_commit` gives about an integration commit: whether the lines\nthe accepted ChangeSet added seem to be there. It counts lines, so a clean\nresult does not prove that all of the work survived.\n\nA line counts as added when the accepted commit holds more copies of it\nthan the ChangeSet's recorded base did, and as present when the\nintegration commit's version of the file holds at least that many copies\n(a multiset comparison per file). Lines are compared with leading and\ntrailing whitespace removed and every inner run of whitespace read as one\nspace, so re-indenting or re-spacing a line is not a drop; blank lines are\nnot counted at all. Lines are matched within the same path, so a file\nrenamed after acceptance reads as dropped."
+    },
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "ACTIVE"
+          ]
+        },
+        "registered_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "model",
+        "capabilities",
+        "worktree",
+        "git_branch",
+        "git_head",
+        "status",
+        "registered_at"
+      ]
+    },
+    "Assessment": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "related_intent_id": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/AssessmentVerdict"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/AssessmentAction"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "intent_id",
+        "related_intent_id",
+        "verdict",
+        "rationale",
+        "action",
+        "created_at"
+      ]
+    },
+    "AssessmentAction": {
+      "type": "string",
+      "x-known-values": [
+        "proceeding",
+        "rescoping",
+        "waiting",
+        "abandoning"
+      ]
+    },
+    "AssessmentVerdict": {
+      "type": "string",
+      "x-known-values": [
+        "conflicts",
+        "compatible",
+        "duplicate",
+        "depends_on"
+      ]
+    },
+    "ChangeSet": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TestEvidence"
+          }
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DecisionInput"
+          }
+        },
+        "provenance": {
+          "description": "The publisher's own JSON, to which Foremerge adds git, scope_check and, once the work has landed, integration. docs/protocol.md describes them, and entities.schema.json defines ScopeCheck and IntegrationEvidence."
+        },
+        "base_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accepted_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "integration_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "supersedes_changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "SUPERSEDED"
+          ]
+        },
+        "acceptance_verification": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What Foremerge actually knew about this work when it was accepted:\n`VERIFIED`, `FAILED` or `UNVERIFIED`. `None` until acceptance.",
+          "default": null,
+          "x-known-values": [
+            "VERIFIED",
+            "FAILED",
+            "UNVERIFIED"
+          ]
+        },
+        "acceptance_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why unverified or failing work was accepted anyway. Recorded so the\naudit trail never has to imply a check ran when none did.",
+          "default": null
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "open_conflicts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenConflicts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Open or coordinating conflicts touching this ChangeSet's intent at the\nmoment the response was produced. Populated on `publish_changeset`\nresponses so an earlier publisher learns about conflicts created by\nlater publishes; absent on stored records and other reads."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the call that returned this ChangeSet. On\n`accept_changeset`, set when the intent was accepted past an OPEN or\nCOORDINATING finding it has not assessed. On `record_commit`, entries\nstarting `dropped_lines` when the commit seems to lack lines the\naccepted ChangeSet added, and `intent_trailer_mismatch` when its\n`Foremerge-Intent` trailers name only other intents; the evidence\nbehind them stays in `provenance.integration`. Never a refusal: the\ngates decide exactly as they would without it. Absent on stored records\nand other reads."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "task_id",
+        "intent_id",
+        "summary",
+        "files",
+        "symbols",
+        "contracts",
+        "dependencies",
+        "tests",
+        "decisions",
+        "provenance",
+        "base_ref",
+        "git_ref",
+        "accepted_commit",
+        "integration_commit",
+        "supersedes_changeset_id",
+        "fingerprint",
+        "status",
+        "acceptance_verification",
+        "acceptance_reason",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "ChangeSetAccepted": {
+      "type": "object",
+      "properties": {
+        "git_ref": {
+          "type": "string"
+        },
+        "accepted_commit": {
+          "type": "string"
+        },
+        "accepted_ref": {
+          "type": "string",
+          "description": "The Git ref that pins the accepted commit."
+        },
+        "verification": {
+          "type": "string",
+          "description": "What Foremerge knew about the work: `VERIFIED`, `FAILED` or\n`UNVERIFIED`.",
+          "x-known-values": [
+            "VERIFIED",
+            "FAILED",
+            "UNVERIFIED"
+          ]
+        },
+        "acceptance_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SatisfiedDependency"
+          }
+        }
+      },
+      "required": [
+        "git_ref",
+        "accepted_commit",
+        "accepted_ref",
+        "verification",
+        "acceptance_reason",
+        "dependencies"
+      ],
+      "description": "The ChangeSet passed the acceptance gate."
+    },
+    "ChangeSetCommitted": {
+      "type": "object",
+      "properties": {
+        "git_ref": {
+          "type": "string"
+        },
+        "accepted_commit": {
+          "type": "string"
+        },
+        "integration_commit": {
+          "type": "string"
+        },
+        "integration": {
+          "$ref": "#/$defs/IntegrationEvidence"
+        }
+      },
+      "required": [
+        "git_ref",
+        "accepted_commit",
+        "integration_commit",
+        "integration"
+      ],
+      "description": "The accepted work reached its target branch."
+    },
+    "ChangeSetRevised": {
+      "type": "object",
+      "properties": {
+        "supersedes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "invalidated_state": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "new_state": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        }
+      },
+      "required": [
+        "supersedes",
+        "invalidated_state",
+        "new_state"
+      ],
+      "description": "A new ChangeSet revision reset the verification of an earlier one."
+    },
+    "Claim": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "ACTIVE",
+            "RELEASED"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "intent_id",
+        "scope",
+        "status",
+        "reason",
+        "lease_expires_at",
+        "created_at"
+      ]
+    },
+    "Conflict": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "destructive_vs_additive",
+            "divergent_rewrite",
+            "shared_contract",
+            "duplicate_work",
+            "overlapping_claim"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "score": {
+          "type": "number"
+        },
+        "source_intent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_intent_id": {
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "suggestion": {
+          "type": "string"
+        },
+        "evidence": {
+          "description": "What the rule saw, as an object. Its members depend on the rule; docs/conflict-detection.md describes them."
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "OPEN",
+            "COORDINATING",
+            "RESOLVED",
+            "DISMISSED",
+            "OVERRIDDEN"
+          ]
+        },
+        "detected_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "previously_settled": {
+          "type": "boolean",
+          "description": "True when this response came from a new detection of an identity whose\nlifecycle was already settled. Redetection never silently reopens a\nresolved, dismissed, or operator-overridden conflict."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "severity",
+        "score",
+        "source_intent_id",
+        "target_intent_id",
+        "scope",
+        "explanation",
+        "suggestion",
+        "evidence",
+        "status",
+        "detected_at"
+      ]
+    },
+    "ConflictDetection": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "conflict_id": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "score": {
+          "type": "number"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "suggestion": {
+          "type": "string"
+        },
+        "evidence": {
+          "description": "What the rule saw at this observation, as an object. Its members depend on the rule; docs/conflict-detection.md describes them."
+        },
+        "previously_settled": {
+          "type": "boolean"
+        },
+        "detected_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "conflict_id",
+        "severity",
+        "score",
+        "scope",
+        "explanation",
+        "suggestion",
+        "evidence",
+        "previously_settled",
+        "detected_at"
+      ],
+      "description": "One immutable observation of a stable conflict identity."
+    },
+    "ConflictDismissed": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "intent_id"
+      ],
+      "description": "The conflict closed because one side's work was discarded."
+    },
+    "ConflictLifecycleStatus": {
+      "type": "string",
+      "description": "The canonical lifecycle states understood by the shared conflict kernel.\n\nThis is purpose-built for storage adapters. Existing public read models\nretain their string statuses so adding the coordination lifecycle does not break\ndownstream Rust construction of those records.",
+      "x-known-values": [
+        "OPEN",
+        "COORDINATING",
+        "RESOLVED",
+        "DISMISSED",
+        "OVERRIDDEN"
+      ]
+    },
+    "ConflictObserved": {
+      "type": "object",
+      "properties": {
+        "conflict": {
+          "$ref": "#/$defs/Conflict",
+          "description": "The conflict as it is stored."
+        },
+        "detection": {
+          "$ref": "#/$defs/ConflictDetection",
+          "description": "This observation of it."
+        }
+      },
+      "required": [
+        "conflict",
+        "detection"
+      ],
+      "description": "A conflict was found, for the first time or again."
+    },
+    "ConflictOverridden": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "decision_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "decision_id"
+      ],
+      "description": "An operator accepted work past its HIGH conflicts."
+    },
+    "ConflictResolutionApproval": {
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "type": "string"
+        },
+        "conflict_id": {
+          "type": "string"
+        },
+        "approver_agent_id": {
+          "type": "string"
+        },
+        "resolution": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "proposal_digest": {
+          "type": "string"
+        },
+        "approved_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "approval_id",
+        "conflict_id",
+        "approver_agent_id",
+        "resolution",
+        "rationale",
+        "proposal_digest",
+        "approved_at"
+      ],
+      "description": "A materialized canonical approval bound to one exact proposal digest."
+    },
+    "ConflictResolutionApproved": {
+      "type": "object",
+      "properties": {
+        "approval": {
+          "$ref": "#/$defs/ConflictResolutionApproval"
+        },
+        "transition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConflictStatusTransition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "approval",
+        "transition"
+      ],
+      "description": "One party approved an exact resolution."
+    },
+    "ConflictResolved": {
+      "type": "object",
+      "properties": {
+        "resolution": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "decision_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "resolution",
+        "rationale",
+        "decision_id"
+      ],
+      "description": "The parties settled the conflict."
+    },
+    "ConflictStatusTransition": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/ConflictLifecycleStatus"
+        },
+        "to": {
+          "$ref": "#/$defs/ConflictLifecycleStatus"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "description": "A lifecycle transition draft. Persistence adapters add no identity or time\nto it, so independent implementations can compare it directly."
+    },
+    "CoordinationMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "from_agent_id": {
+          "type": "string"
+        },
+        "to_agent_id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "conflict_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "UNREAD"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "from_agent_id",
+        "to_agent_id",
+        "message",
+        "conflict_id",
+        "changeset_id",
+        "status",
+        "created_at"
+      ]
+    },
+    "DecisionInput": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "title",
+        "rationale",
+        "alternatives"
+      ]
+    },
+    "DroppedLines": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "lines_added": {
+          "type": "integer",
+          "description": "Lines the ChangeSet added to this file, blank lines not counted.",
+          "minimum": 0
+        },
+        "lines_missing": {
+          "type": "integer",
+          "description": "How many of them the integration commit's version does not hold.",
+          "minimum": 0
+        },
+        "absent": {
+          "type": "boolean",
+          "description": "The path is absent from the integration commit, so every added line\nis missing. A rename after acceptance looks like this."
+        }
+      },
+      "required": [
+        "path",
+        "lines_added",
+        "lines_missing"
+      ],
+      "description": "One file in which the integration commit lacks lines the ChangeSet added."
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer"
+        },
+        "event_id": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "integer",
+          "description": "The version of the payload formats in `docs/schemas/`. It changes only\nwhen a payload changes in a way that is not an addition."
+        },
+        "event_type": {
+          "type": "string",
+          "x-known-values": [
+            "agent.registered",
+            "intent.published",
+            "intent.assessed",
+            "intent.waiting",
+            "intent.resumed",
+            "intent.adopted",
+            "intent.proceeded_past_findings",
+            "lifecycle.transitioned",
+            "work.discarded",
+            "claim.created",
+            "conflict.detected",
+            "conflict.redetected",
+            "conflict.resolved",
+            "conflict.dismissed",
+            "conflict.overridden",
+            "conflict.resolution_approved",
+            "coordination.sent",
+            "changeset.published",
+            "changeset.revised",
+            "changeset.accepted",
+            "changeset.committed",
+            "validation.completed",
+            "validation.stale",
+            "validation.invalidated",
+            "pair_validation.completed"
+          ]
+        },
+        "entity_type": {
+          "type": "string"
+        },
+        "entity_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "description": "What happened. Its shape depends on event_type."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "prev_hash": {
+          "type": "string"
+        },
+        "event_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "event_id",
+        "schema_version",
+        "event_type",
+        "entity_type",
+        "entity_id",
+        "agent_id",
+        "payload",
+        "created_at",
+        "prev_hash",
+        "event_hash"
+      ]
+    },
+    "IntegrationEvidence": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "description": "`ancestor` when the accepted commit is in the integration commit's\nhistory. `content` when it is not, because a squash or rebase merge\nrewrote it, and every path the candidate changed since its merge base\nwith the integration commit was found holding the candidate's change.",
+          "x-known-values": [
+            "ancestor",
+            "content"
+          ]
+        },
+        "merge_bases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "For `content`: the merge bases the candidate's changes were measured\nagainst."
+        },
+        "paths_checked": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "For `content`: how many paths the candidate changed, all found.",
+          "minimum": 0
+        },
+        "paths_with_other_changes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "For `content`: paths that hold the candidate's change together with\nother changes, such as edits that reached the target branch first."
+        },
+        "added_lines": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AddedLinesCheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the lines the accepted ChangeSet added are still in the\nintegration commit. Recorded by `record_commit`, whichever `method`\nshowed containment; absent on records made before it existed and on\nwork closed as landed. Advisory: what it finds is a warning, never a\nrefusal."
+        },
+        "intent_trailers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The values of the integration commit's `Foremerge-Intent` trailers, in\norder. Provenance, not attestation: anyone who writes a commit message\ncan write one, the opt-in `prepare-commit-msg` hook included."
+        },
+        "intent_trailers_skipped": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the trailers could not be read, when they could not. Without it an\nempty `intent_trailers` means the commit carries none."
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "description": "How a recorded integration commit was shown to contain an accepted\ncandidate. `record_commit` stores it in the ChangeSet's\n`provenance.integration`, so every later read returns it, and in the\n`changeset.committed` event, which is the immutable copy."
+    },
+    "Intent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScopeClaim"
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "metadata": {
+          "description": "The publisher's own JSON. Foremerge adds base_commit, the commit the plan was made against, unless the publisher set it."
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "When something last happened on this intent: a lifecycle change, a\nclaim or a lease renewal, a ChangeSet, a validation run (pass or fail,\nwhoever ran it), a waiting mark, or an adoption. Assessments are kept\nin their own table and count too. Liveness is measured from this, per\nintent, rather than from the owning agent's last call.",
+          "format": "date-time"
+        },
+        "open_conflicts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenConflicts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Open or coordinating conflicts touching this intent at the moment the\nresponse was produced. Populated on `start_work` responses; absent on\nstored records and other reads."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the call that returned this intent. On\n`start_work`, set when work started past an OPEN or COORDINATING\nfinding whose other intent this intent has not assessed. Never a\nrefusal, and absent on stored records and other reads."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "task_id",
+        "task",
+        "summary",
+        "rationale",
+        "scopes",
+        "depends_on",
+        "metadata",
+        "status",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "IntentAdopted": {
+      "type": "object",
+      "properties": {
+        "previous_agent_id": {
+          "type": "string"
+        },
+        "adopted_by_agent_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "published_changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set when the intent already had a published ChangeSet and the adopter\npassed the flag that allows it."
+        }
+      },
+      "required": [
+        "previous_agent_id",
+        "adopted_by_agent_id",
+        "reason"
+      ],
+      "description": "Another agent took the intent over after its owner stopped."
+    },
+    "IntentProceededPastFindings": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "description": "`start_work` or `accept_changeset`.",
+          "x-known-values": [
+            "start_work",
+            "accept_changeset"
+          ]
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnassessedFinding"
+          }
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set for `accept_changeset`."
+        }
+      },
+      "required": [
+        "action",
+        "findings"
+      ],
+      "description": "Work went ahead past findings it had not assessed."
+    },
+    "IntentResumed": {
+      "type": "object",
+      "properties": {
+        "by": {
+          "type": "string",
+          "description": "`resume` or `claim_work` when the owner did it, `human` when a person\ndid it from the CLI.",
+          "x-known-values": [
+            "resume",
+            "claim_work",
+            "human"
+          ]
+        }
+      },
+      "required": [
+        "by"
+      ],
+      "description": "A wait ended."
+    },
+    "IntentWaiting": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "The intent's status, which the mark does not change.",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        }
+      },
+      "required": [
+        "reason",
+        "status"
+      ],
+      "description": "The owner marked finished work as waiting on a person."
+    },
+    "LifecycleTransitioned": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "to": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "description": "The intent moved from one lifecycle state to another."
+    },
+    "OpenConflicts": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "as_of_event": {
+          "type": "integer",
+          "default": 0,
+          "description": "The ledger's latest event sequence number, read in the same\ntransaction as `ids`. On a write response it includes that write's\nown events."
+        }
+      },
+      "required": [
+        "count",
+        "ids",
+        "as_of_event"
+      ],
+      "description": "A snapshot of the OPEN or COORDINATING conflicts touching one intent."
+    },
+    "Operation": {
+      "description": "What an intent will do to one semantic scope.\n\nDeclared by the agent rather than inferred from its prose. The agent\nalready knows which it means, and English paraphrase is not recoverable by\nkeyword matching: \"consolidate onto Stripe\", \"cut over to Stripe\" and\n\"replace with Stripe\" are one operation written three ways, and a fixed\nvocabulary will always be one phrasing behind.",
+      "type": "string",
+      "x-known-values": [
+        "add",
+        "extend",
+        "modify",
+        "replace",
+        "remove",
+        "rename",
+        "migrate"
+      ]
+    },
+    "PairFinding": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "destructive_vs_additive",
+            "divergent_rewrite",
+            "shared_contract",
+            "duplicate_work",
+            "overlapping_claim"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "OPEN",
+            "COORDINATING",
+            "RESOLVED",
+            "DISMISSED",
+            "OVERRIDDEN"
+          ]
+        }
+      },
+      "required": [
+        "conflict_id",
+        "kind",
+        "severity",
+        "status"
+      ],
+      "description": "A recorded finding between the two intents of a pair."
+    },
+    "PairMember": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "The ChangeSet's status when the pair was validated. Pair validation\nnever changes it.",
+          "x-known-values": [
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "SUPERSEDED"
+          ]
+        },
+        "commit": {
+          "type": "string",
+          "description": "The candidate commit that was merged: the accepted commit once there\nis one, otherwise the commit the ChangeSet was published from."
+        }
+      },
+      "required": [
+        "changeset_id",
+        "intent_id",
+        "agent_id",
+        "summary",
+        "status",
+        "commit"
+      ],
+      "description": "One of the two ChangeSets a pair validation merged."
+    },
+    "PairMerge": {
+      "type": "object",
+      "properties": {
+        "merge_bases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "clean": {
+          "type": "boolean"
+        },
+        "tree": {
+          "type": "string",
+          "description": "The merged tree, which is exactly what the check ran on."
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The throwaway merge commit that was checked out for the check. `None`\nwhen the merge conflicted and nothing ran."
+        },
+        "conflicted_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "merge_bases",
+        "clean",
+        "tree",
+        "commit",
+        "conflicted_paths"
+      ],
+      "description": "What Git's merge of the two candidates produced."
+    },
+    "PairOverlap": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PairFinding"
+          },
+          "description": "Every finding recorded between the two intents, in any status."
+        },
+        "shared_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Paths both candidates changed, each relative to its own diff base."
+        }
+      },
+      "required": [
+        "findings",
+        "shared_paths"
+      ],
+      "description": "How the two ChangeSets of a pair overlap. Both lists can be empty: the\npair is still validated. A failing check on such a pair is something\nconflict detection did not see only if the same check passes on each side\nalone."
+    },
+    "PairValidationCompleted": {
+      "type": "object",
+      "properties": {
+        "changesets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PairMember"
+          }
+        },
+        "check": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "overlap": {
+          "$ref": "#/$defs/PairOverlap"
+        },
+        "merge": {
+          "$ref": "#/$defs/PairMerge"
+        },
+        "outcome": {
+          "type": "string",
+          "description": "`PASSED`, `FAILED`, `MERGE_CONFLICT` or `STALE`.",
+          "x-known-values": [
+            "PASSED",
+            "FAILED",
+            "MERGE_CONFLICT",
+            "STALE"
+          ]
+        },
+        "passed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exclusion_ruleset_digest": {
+          "type": "string"
+        },
+        "excluded_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "stdout_sha256": {
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "type": "string"
+        },
+        "run_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "changesets",
+        "check",
+        "command",
+        "timeout_seconds",
+        "overlap",
+        "merge",
+        "outcome",
+        "passed",
+        "exit_code",
+        "duration_ms",
+        "authoritative",
+        "stale_reason",
+        "exclusion_ruleset_digest",
+        "excluded_paths",
+        "stdout_sha256",
+        "stderr_sha256",
+        "run_at"
+      ],
+      "description": "A check ran on the merged tree of two ChangeSets."
+    },
+    "SatisfiedDependency": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "changeset_id": {
+          "type": "string"
+        },
+        "satisfied_by": {
+          "type": "string",
+          "description": "Which of its commits this work contains: `accepted_commit` or\n`integration_commit`."
+        },
+        "commit": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent_id",
+        "changeset_id",
+        "satisfied_by",
+        "commit"
+      ],
+      "description": "A dependency acceptance found satisfied."
+    },
+    "Scope": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "symbol",
+            "api",
+            "schema",
+            "config",
+            "infra",
+            "test",
+            "migration",
+            "env",
+            "file",
+            "component",
+            "contract",
+            "domain"
+          ]
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "key"
+      ]
+    },
+    "ScopeClaim": {
+      "type": "object",
+      "description": "A semantic scope together with what the declaring intent will do to it.\n\nAn intent commonly treats its scopes differently, replacing one while\nadding another, so the operation belongs here rather than on the intent.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "symbol",
+            "api",
+            "schema",
+            "config",
+            "infra",
+            "test",
+            "migration",
+            "env",
+            "file",
+            "component",
+            "contract",
+            "domain"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/Operation"
+        },
+        "inferred": {
+          "type": "boolean",
+          "description": "True when the operation was inferred from prose instead of declared,\nwhich happens only for CLI callers who write a `--scope` without the\n`=OPERATION` suffix. An inferred operation never produces an asserted\nconflict."
+        }
+      },
+      "required": [
+        "kind",
+        "key",
+        "operation"
+      ]
+    },
+    "TestEvidence": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "command",
+        "status",
+        "summary"
+      ]
+    },
+    "UnassessedFinding": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string"
+        },
+        "related_intent_id": {
+          "type": "string",
+          "description": "The other party to the conflict: the intent an assessment would name."
+        },
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "destructive_vs_additive",
+            "divergent_rewrite",
+            "shared_contract",
+            "duplicate_work",
+            "overlapping_claim"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "OPEN",
+            "COORDINATING",
+            "RESOLVED",
+            "DISMISSED",
+            "OVERRIDDEN"
+          ]
+        }
+      },
+      "required": [
+        "conflict_id",
+        "related_intent_id",
+        "kind",
+        "severity",
+        "status"
+      ],
+      "description": "An OPEN or COORDINATING conflict on an intent whose other intent it has\nrecorded no assessment of. `start_work` and `accept_changeset` name these\nin an `intent.proceeded_past_findings` event when they go ahead anyway."
+    },
+    "ValidationCompleted": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "stdout_sha256": {
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "changeset_id",
+        "passed",
+        "exit_code",
+        "duration_ms",
+        "fingerprint",
+        "stdout_sha256",
+        "stderr_sha256"
+      ],
+      "description": "A validation ran to the end and counts."
+    },
+    "ValidationInvalidated": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "to": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "validation_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "validation_id"
+      ],
+      "description": "A failed validation took the intent back from VALIDATED."
+    },
+    "ValidationStale": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expected_fingerprint": {
+          "type": "string"
+        },
+        "observed_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authoritative": {
+          "type": "boolean"
+        },
+        "stale_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excluded_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclusion_ruleset_digest": {
+          "type": "string"
+        },
+        "stdout_sha256": {
+          "type": "string"
+        },
+        "stderr_sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "changeset_id",
+        "passed",
+        "exit_code",
+        "duration_ms",
+        "expected_fingerprint",
+        "observed_fingerprint",
+        "authoritative",
+        "stale_reason",
+        "changed_files",
+        "excluded_paths",
+        "exclusion_ruleset_digest",
+        "stdout_sha256",
+        "stderr_sha256"
+      ],
+      "description": "A validation ran, but the work or the worktree changed under it, so its\nresult does not count."
+    },
+    "WorkDiscarded": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "to": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`human` when a person closed it from the CLI; absent otherwise.",
+          "x-known-values": [
+            "human"
+          ]
+        },
+        "disposition": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`landed` when the work reached Git without acceptance, or\n`rejected_after_acceptance`. Absent when the work was abandoned.",
+          "x-known-values": [
+            "landed",
+            "rejected_after_acceptance"
+          ]
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The ChangeSet the disposition is about. Null when accepted work had\nnone on record."
+        },
+        "landed_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "candidate_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrationEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "reason"
+      ],
+      "description": "The intent closed without being committed through acceptance."
+    }
+  },
+  "$ref": "#/$defs/Event",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "agent.registered"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Agent"
+          },
+          "payload": {
+            "$ref": "#/$defs/Agent"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.published"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/Intent"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.assessed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/Assessment"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.waiting"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/IntentWaiting"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.resumed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/IntentResumed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.adopted"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/IntentAdopted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "intent.proceeded_past_findings"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/IntentProceededPastFindings"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "lifecycle.transitioned"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/LifecycleTransitioned"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "work.discarded"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/WorkDiscarded"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "claim.created"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Claim"
+          },
+          "payload": {
+            "$ref": "#/$defs/Claim"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.detected"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Conflict"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictObserved"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.redetected"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Conflict"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictObserved"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.resolved"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Conflict"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictResolved"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.dismissed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Conflict"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictDismissed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.overridden"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictOverridden"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "conflict.resolution_approved"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "ConflictResolutionApproval"
+          },
+          "payload": {
+            "$ref": "#/$defs/ConflictResolutionApproved"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "coordination.sent"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "CoordinationMessage"
+          },
+          "payload": {
+            "$ref": "#/$defs/CoordinationMessage"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "changeset.published"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "ChangeSet"
+          },
+          "payload": {
+            "$ref": "#/$defs/ChangeSet"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "changeset.revised"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "ChangeSet"
+          },
+          "payload": {
+            "$ref": "#/$defs/ChangeSetRevised"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "changeset.accepted"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "ChangeSet"
+          },
+          "payload": {
+            "$ref": "#/$defs/ChangeSetAccepted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "changeset.committed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "ChangeSet"
+          },
+          "payload": {
+            "$ref": "#/$defs/ChangeSetCommitted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "validation.completed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Result"
+          },
+          "payload": {
+            "$ref": "#/$defs/ValidationCompleted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "validation.stale"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Result"
+          },
+          "payload": {
+            "$ref": "#/$defs/ValidationStale"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "validation.invalidated"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "Intent"
+          },
+          "payload": {
+            "$ref": "#/$defs/ValidationInvalidated"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "pair_validation.completed"
+          },
+          "schema_version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "event_type",
+          "schema_version"
+        ]
+      },
+      "then": {
+        "properties": {
+          "entity_type": {
+            "const": "PairValidation"
+          },
+          "payload": {
+            "$ref": "#/$defs/PairValidationCompleted"
+          }
+        }
+      }
+    }
+  ]
+}

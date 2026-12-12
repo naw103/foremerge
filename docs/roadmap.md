@@ -56,6 +56,8 @@ The current local release establishes the core thesis on one developer machine:
   detection;
 - an optional connector to Foremerge Cloud that sends nothing until a
   repository is linked;
+- published JSON Schemas for events, entities and all 23 MCP tools, held to what
+  the code writes;
 - MCP protocol revision 2026-07-28 alongside 2025-11-25, decided per request
   ([#23](https://github.com/naw103/foremerge/issues/23)), with an older client
   answered in the earlier revision it asked for;
@@ -74,8 +76,6 @@ validation must leave the target Git ref unchanged.
 
 ## Next: protocol fidelity and integrations
 
-- Publish versioned JSON Schemas for events, entities, and all 23 MCP
-  tools.
 - Add export/import and migration tooling for local provenance.
 - Add language adapters for symbols and references while retaining manual scopes
   for APIs, schemas, config, infrastructure, tests, migrations, and environment

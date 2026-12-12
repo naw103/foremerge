@@ -26,6 +26,8 @@ pub mod ledger;
 pub mod mcp;
 pub mod model;
 pub mod protocol;
+#[cfg(test)]
+mod schemas;
 pub mod service;
 mod updates;
 pub mod upgrade;

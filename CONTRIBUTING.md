@@ -133,7 +133,10 @@ accepted or committed state.
 Maintainers may ask for an architecture decision to be documented before merging
 a protocol or storage change. Within 1.x, a change may add to the public
 interfaces but not break them; [Compatibility](docs/protocol.md#compatibility)
-lists what that covers.
+lists what that covers. When a change adds to an event, a stored record or an MCP
+result, run `FOREMERGE_WRITE_SCHEMAS=1 cargo test --lib schemas` and commit the
+files it rewrites under `docs/schemas/`. A line it removes from them is a
+breaking change.
 
 ## Changelog entries
 
