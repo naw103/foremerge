@@ -124,6 +124,13 @@ jobs:
       - name: Test client setup and doctor round trip
         run: cargo test --test client_setup_roundtrip
 
+      - name: Test upgrades and the changelog tool
+        run: cargo test --test upgrade --test changelog_fragments
+
+      - name: Test export on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --test e2e export_
+
       - name: Test complete integration suite on macOS
         if: runner.os == 'macOS'
         run: cargo test --test e2e
