@@ -316,6 +316,22 @@ Named checks are an interface boundary, not a sandbox. They execute with the
 Foremerge process's local permissions. Review them like any other repository
 automation.
 
+## Make coordination a rule of the repository
+
+Setup makes Foremerge available to an agent. It does not make the agent use it,
+and an agent whose Foremerge server is broken may go on without saying so. Put
+the rule where every agent reads it, such as `AGENTS.md`, with a `CLAUDE.md` that
+imports it (`@AGENTS.md`):
+
+```markdown
+Several agents work in this repository at once. Coordinate through Foremerge:
+follow the `foremerge` skill before you change any file. If Foremerge is
+unavailable, stop and say so.
+```
+
+`foremerge setup claude` warns when neither file mentions Foremerge, because
+setup installs nothing else that would notice a server that never started.
+
 ## The Claude Code edit hook
 
 Foremerge only sees work that an agent declares, and one agent that skips it
@@ -354,11 +370,16 @@ worktree and the main checkout are different worktrees, and an agent
 registered without a worktree counts for none.
 
 The hook never blocks an edit. It makes no permission decision and exits 0 on
-every path. It prints nothing when `foremerge` is not on `PATH`, when the
-installed release has no `hook edit`, when the repository has no Foremerge
-ledger, or on any other error. Context added before an edit reaches the agent
-with that edit's result, so it changes what the agent does next, not the edit
-already sent. Edits made through a shell command are outside its matcher, and
+every path. When `foremerge` is not on `PATH`, the plugin's MCP server cannot
+start either, so in a repository that has a Foremerge ledger the hook tells the
+agent and the user, once per session and per subagent, that the plugin cannot
+coordinate the session. If it cannot write to the temporary directory to
+remember that, it says it on every edit instead. That is the only startup
+failure it notices: a `foremerge` that is on `PATH` and fails for another reason
+is not reported here. It prints nothing when the installed release has no
+`hook edit`, when the repository has no Foremerge ledger, or on any other error.
+Context added before an edit reaches the agent with that edit's result, so it
+changes what the agent does next, not the edit already sent. Edits made through a shell command are outside its matcher, and
 a reminder is not proof that the agent declared anything.
 
 Each edit costs one `foremerge` process, which runs one `git` process and

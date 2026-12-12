@@ -2000,11 +2000,25 @@ fn run_edit_reminder(input: &Value, path: &[PathBuf], markers: &Path, off: bool)
 
 #[cfg(unix)]
 fn run_edit_hook(input: &Value, path: &[PathBuf], markers: &Path, env: &[(&str, &str)]) -> Output {
+    let cwd = input["cwd"].as_str().expect("hook input names its cwd");
+    run_edit_hook_in(Path::new(cwd), input, path, markers, env)
+}
+
+/// Claude Code runs a hook in the session's working directory.
+#[cfg(unix)]
+fn run_edit_hook_in(
+    cwd: &Path,
+    input: &Value,
+    path: &[PathBuf],
+    markers: &Path,
+    env: &[(&str, &str)],
+) -> Output {
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/foremerge/hooks/edit-reminder.sh");
     let mut command = Command::new("sh");
     command
         .arg(script)
+        .current_dir(cwd)
         .env("PATH", std::env::join_paths(path).expect("join PATH"))
         .env("TMPDIR", markers)
         .env_remove("FOREMERGE_DB")
@@ -2052,6 +2066,120 @@ fn write_hook_input(session: &str, root: &Path) -> Value {
         },
         "tool_use_id": "toolu_fixture",
     })
+}
+
+#[cfg(unix)]
+fn marker_names(markers: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(markers)
+        .expect("read marker directory")
+        .map(|entry| entry.expect("marker entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// With no `foremerge` on PATH the plugin's MCP server cannot start either, so
+/// the script is the only part of Foremerge left to say that the session is not
+/// coordinated (I-026).
+#[cfg(unix)]
+#[test]
+fn the_edit_hook_says_once_that_a_coordinated_session_has_no_foremerge() {
+    let repo = create_repo();
+    cli_success(&repo.root, None, ["init"]);
+    let markers = TempDir::new().expect("marker directory");
+    let path = path_without_foremerge();
+    let run = |input: &Value, env: &[(&str, &str)]| {
+        let output = run_edit_hook_in(&repo.root, input, &path, markers.path(), env);
+        String::from_utf8(output.stdout).expect("UTF-8 hook output")
+    };
+
+    let first = run(&write_hook_input("lost", &repo.root), &[]);
+    let said: Value = serde_json::from_str(&first).expect("one JSON object");
+    let hook = &said["hookSpecificOutput"];
+    assert_eq!(hook["hookEventName"], "PreToolUse");
+    assert!(
+        hook.get("permissionDecision").is_none(),
+        "it never decides the edit"
+    );
+    let context = hook["additionalContext"]
+        .as_str()
+        .expect("context for the agent");
+    assert!(context.contains("not coordinated") && context.contains("tell the user"));
+    assert!(
+        said["systemMessage"]
+            .as_str()
+            .is_some_and(|text| text.contains("cannot coordinate this session")),
+        "the user is told directly too: {said}"
+    );
+
+    assert!(run(&write_hook_input("lost", &repo.root), &[]).is_empty());
+    let mut subagent = write_hook_input("lost", &repo.root);
+    subagent["agent_id"] = json!("sub-1");
+    assert!(
+        !run(&subagent, &[]).is_empty(),
+        "a subagent has its own context"
+    );
+    assert!(run(&subagent, &[]).is_empty());
+
+    assert!(
+        run(
+            &write_hook_input("muted", &repo.root),
+            &[("FOREMERGE_EDIT_REMINDER", "off")]
+        )
+        .is_empty()
+    );
+    // The tool's own input is nested in the same JSON and may hold any key. Only
+    // the top-level ids say which session this is.
+    let mut nested = write_hook_input("nested", &repo.root);
+    nested["tool_input"] = json!({
+        "session_id": "inner",
+        "agent_id": "inner",
+        "content": "{\"session_id\": \"quoted\"} \\",
+    });
+    assert!(!run(&nested, &[]).is_empty());
+    assert!(
+        run(&write_hook_input("nested", &repo.root), &[]).is_empty(),
+        "the same session is told once, whatever its tool input holds"
+    );
+    assert!(
+        !run(&write_hook_input("inner", &repo.root), &[]).is_empty(),
+        "a nested id marks no session"
+    );
+
+    // An id that is not a plain name is not used as one, and then the warning
+    // is given without being recorded.
+    let before = marker_names(markers.path());
+    for _ in 0..2 {
+        assert!(!run(&write_hook_input("../escape", &repo.root), &[]).is_empty());
+    }
+    assert_eq!(marker_names(markers.path()), before);
+
+    // Nor is it lost when it cannot be recorded at all.
+    let gone = markers.path().join("no-such-directory");
+    for _ in 0..2 {
+        let output = run_edit_hook_in(
+            &repo.root,
+            &write_hook_input("unrecorded", &repo.root),
+            &path,
+            &gone,
+            &[],
+        );
+        assert!(!output.stdout.is_empty(), "losing it would be silent");
+    }
+
+    let bare = create_repo();
+    let output = run_edit_hook_in(
+        &bare.root,
+        &write_hook_input("bare", &bare.root),
+        &path,
+        markers.path(),
+        &[],
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a repository that never opted in hears nothing"
+    );
+    assert!(!bare.root.join(".git").join("foremerge").exists());
 }
 
 #[cfg(unix)]
@@ -2138,7 +2266,10 @@ fn the_edit_reminder_hook_reminds_once_per_session_and_never_blocks() {
         markers.path(),
         false,
     );
-    assert!(missing.stdout.is_empty(), "no foremerge on PATH, no output");
+    assert!(
+        String::from_utf8_lossy(&missing.stdout).contains("Foremerge unavailable"),
+        "a coordinated repository without foremerge on PATH is said out loud"
+    );
 
     let mut read = write_hook_input("session-read", &repo.root);
     read["tool_name"] = json!("Read");
@@ -14956,6 +15087,43 @@ fn doctor_and_setup_read_a_joined_cwd_as_the_server_does() {
     }
 }
 
+/// Claude Code told its model that the server had failed and the model edited
+/// without a word (I-026). Setup installs nothing that would notice, so it says
+/// what would, until the repository has a rule.
+#[cfg(unix)]
+#[test]
+fn setup_claude_suggests_a_repository_rule_until_there_is_one() {
+    let repo = create_repo();
+    let home = repo.temp.path().join("home");
+    fs::create_dir(&home).expect("create home");
+    let suggested = |client: &str| {
+        let report = isolated_success(
+            &repo.root,
+            &home,
+            "/usr/bin:/bin",
+            &["setup", client, "--force"],
+        );
+        report["data"]["warnings"]
+            .as_array()
+            .expect("setup warnings")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|text| text.contains("Add a rule to AGENTS.md or CLAUDE.md"))
+            .count()
+    };
+
+    assert_eq!(suggested("claude"), 1);
+    assert_eq!(suggested("cursor"), 0, "only Claude Code was seen to do it");
+    fs::write(repo.root.join("AGENTS.md"), "# Rules\n\nUse tabs.\n").expect("write rules");
+    assert_eq!(suggested("claude"), 1, "a file without the rule is no rule");
+    fs::write(
+        repo.root.join("AGENTS.md"),
+        "Coordinate through Foremerge. If it is unavailable, stop.\n",
+    )
+    .expect("write rules");
+    assert_eq!(suggested("claude"), 0);
+}
+
 /// Committing the generated file is what binds every other clone and worktree
 /// to one checkout. The tracked portable template, with no absolute path in
 /// it, is the control.
@@ -15051,6 +15219,12 @@ fn doctor_warns_when_a_generated_mcp_file_is_tracked() {
 #[test]
 fn setup_warns_when_path_resolves_foremerge_to_a_different_binary() {
     let repo = create_repo();
+    // A repository rule, so that setup has nothing else to warn about.
+    fs::write(
+        repo.root.join("AGENTS.md"),
+        "Coordinate through Foremerge.\n",
+    )
+    .expect("write rules");
     let home = repo.temp.path().join("home");
     fs::create_dir(&home).expect("create home");
     let sentinel = repo.temp.path().join("stub-was-executed");

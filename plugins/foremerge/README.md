@@ -99,12 +99,17 @@ something to say:
   last edit, such as a HIGH conflict, a message, or related work that landed,
   read at most once every 15 seconds. Each line names the agent it is for.
 
-It never blocks or fails an edit. It stays silent when `foremerge` is not on
-`PATH`, when the installed release has no `hook edit`, when the repository has
-not run `foremerge init`, and when anything else goes wrong.
+When `foremerge` is not on `PATH`, the MCP server cannot start either. In a
+repository that has run `foremerge init`, the hook then tells the agent and you,
+once per session and per subagent, that the plugin cannot coordinate the
+session. It does not notice a server that fails for another reason.
 
-To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` or
-`FOREMERGE_UPDATES=off` in the environment Claude Code runs hooks with, for
+It never blocks or fails an edit. It stays silent when the installed release has
+no `hook edit`, when the repository has not run `foremerge init`, and when
+anything else goes wrong.
+
+To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` (the reminder and that
+warning) or `FOREMERGE_UPDATES=off` in the environment Claude Code runs hooks with, for
 example:
 
 ```json

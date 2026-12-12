@@ -585,6 +585,42 @@ back to the snapshot content hash for `diff_hash` rather than misrecording
 `root_commit`. Pass `base_ref` explicitly (after fetching the true base) to
 get a real commit-range diff hash from a shallow clone.
 
+### What identifies the code
+
+A ChangeSet records what an agent said it did, and where Git was when it said
+so. Only some of that locates the code:
+
+- `provenance.git.candidate` is the full hash of the commit the ChangeSet was
+  published against: the one `git_ref` named, or else the worktree's `HEAD`. It
+  never changes. It is `null` when the repository had no commit yet.
+- `provenance.git.head` is the worktree's `HEAD` at that moment. It differs from
+  the candidate when the caller passed another `git_ref`. The worktree facts
+  below describe `head`, not the candidate.
+- `provenance.git.dirty` says whether Git reported changes in the worktree that
+  were not committed. When it is `true`, some of the described work may be in no
+  commit. The `fingerprint` covers those changes, so it can show that the
+  worktree is unchanged, but nothing can be recovered from it. Such a ChangeSet
+  can be published and validated, never accepted or closed as landed.
+- `dirty: false` does not count files Git ignores, or untracked files the
+  operator's validation exclusions cover. The second kind is listed in
+  `provenance.git.excluded_paths`.
+- `git_ref` moves: it is what the caller gave at publish, stored as written and
+  so possibly the word `HEAD`, or else the worktree's `HEAD` commit; then the
+  accepted commit; then the landing commit. Read `provenance.git.candidate`,
+  `accepted_commit` or `integration_commit` when you mean one of them.
+- `files`, `symbols` and `summary` are the agent's own description. Compare
+  them with `provenance.scope_check`, which reads the changed files from Git.
+
+So a published ChangeSet is not by itself proof that a commit contains the
+work. An agent that published before it had changed anything, or from the wrong
+worktree, names a commit that is not its own, with `dirty: false`. Two things
+hint at that, and neither is proof. `scope_check` shows it when that commit
+touched files outside the declared scopes. And the candidate can equal the
+intent's `metadata.base_commit`, which normally means the commit was there
+before the work was declared; a caller may set that field itself, and Foremerge
+keeps what it was given without checking it. Foremerge reports neither as an
+error, and does not store the patch.
+
 The publish response also carries `open_conflicts` (count and ids of OPEN or
 COORDINATING conflicts touching the intent at that moment, and the
 `as_of_event` they were read at), so a publisher
@@ -921,6 +957,33 @@ as an immutable detection occurrence. The first emits `conflict.detected`;
 later observations emit `conflict.redetected`. Redetection preserves original
 evidence and never auto-reopens a settled decision; responses identify that case
 with `previously_settled: true`.
+
+## Adapters
+
+An adapter here means something that extracts scopes: it reads code, a schema or
+a framework's own description and turns it into protocol facts, namely a scope
+(one of the [scope kinds](#scope-kinds) and a key), an operation, and the
+evidence for both. None ships today. The rule for any that does: **adapters
+canonicalize, they never adjudicate.**
+
+- The same thing gets the same canonical scope, whichever adapter named it and
+  whether an adapter or an agent declared it.
+- An adapter does not set a severity, add or suppress a finding, judge two
+  intents compatible, resolve a conflict, or accept work.
+- Conflict rules never see which adapter a fact came from, so no rule can
+  treat one adapter's facts differently. Provenance may record it.
+- What an adapter cannot determine it leaves out or reports as not checked. An
+  operation it guessed is marked inferred, like one read from prose, and so can
+  never reach `HIGH`.
+
+Foremerge will not ship an adapter before there is a shared set of conformance
+fixtures that every adapter must pass, including that a guessed operation comes
+out marked inferred.
+
+The CLI, HTTP and MCP surfaces and the Cloud connector are transports, not
+adapters. They do enforce who may do what: MCP, for example, refuses the
+operator's acceptance overrides. What a conflict means is not theirs to decide
+either. That is the shared conflict rules' job on every surface.
 
 ## Event envelope
 
