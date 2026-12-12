@@ -1,7 +1,7 @@
-//! `foremerge update` and `doctor --check-updates`, against a release server
+//! `foremerge upgrade` and `doctor --check-updates`, against a release server
 //! this suite runs itself on loopback, or a `file://` mirror. Nothing here
 //! reaches the network, the real home directory or a real installation: every
-//! run gets a temporary HOME, cache and Cargo home, and the binaries `update`
+//! run gets a temporary HOME, cache and Cargo home, and the binaries `upgrade`
 //! may replace are copies in temporary directories.
 
 use serde_json::{Value, json};
@@ -237,6 +237,22 @@ fn doctor(sandbox: &Sandbox, url: &str, extra: &[&str]) -> Output {
         .expect("run doctor")
 }
 
+/// `foremerge updates` reads what other agents did. One letter less must not
+/// replace the program, so there is no `update` command.
+#[test]
+fn there_is_no_update_command_to_mistake_for_the_updates_feed() {
+    let sandbox = Sandbox::new();
+    let server = ReleaseServer::latest_only(NEWER_TAG);
+    let output = sandbox
+        .command(foremerge_bin(), &server.url)
+        .arg("update")
+        .output()
+        .expect("run foremerge update");
+    assert!(!output.status.success());
+    assert!(spoken(&output).contains("upgrade"), "{}", spoken(&output));
+    assert_eq!(server.connections(), 0);
+}
+
 #[test]
 fn doctor_makes_no_request_unless_asked() {
     let sandbox = Sandbox::new();
@@ -363,6 +379,9 @@ fn a_mirror_url_with_credentials_or_plain_http_is_refused_without_repeating_it()
     let sandbox = Sandbox::new();
     let server = ReleaseServer::latest_only(NEWER_TAG);
     let address = server.url.trim_start_matches("http://");
+    // Once: macOS kills a program whose file was written over after it ran.
+    #[cfg(unix)]
+    let binary = install_copies(&sandbox.path("tools/bin"));
     for (url, reason) in [
         (
             format!("http://user:hunter2@{address}"),
@@ -393,13 +412,12 @@ fn a_mirror_url_with_credentials_or_plain_http_is_refused_without_repeating_it()
 
         #[cfg(unix)]
         {
-            let binary = install_copies(&sandbox.path("tools/bin"));
-            for args in [&["--json", "update"][..], &["update", "--check"]] {
+            for args in [&["--json", "upgrade"][..], &["upgrade", "--check"]] {
                 let output = sandbox
                     .isolated(&binary, &url)
                     .args(args)
                     .output()
-                    .expect("run update");
+                    .expect("run upgrade");
                 assert!(!output.status.success(), "{}", spoken(&output));
                 assert!(spoken(&output).contains(reason), "{}", spoken(&output));
                 assert!(!spoken(&output).contains("hunter2"), "{}", spoken(&output));
@@ -569,7 +587,7 @@ fn write_mcp_entry(path: &Path, command: &str, cwd: &Path) {
 
 #[cfg(unix)]
 #[test]
-fn update_replaces_an_archive_install_in_place_and_names_the_clients_to_restart() {
+fn upgrade_replaces_an_archive_install_in_place_and_names_the_clients_to_restart() {
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
         return;
@@ -589,9 +607,9 @@ fn update_replaces_an_archive_install_in_place_and_names_the_clients_to_restart(
 
     let output = sandbox
         .isolated(&binary, &server.url)
-        .args(["--json", "update"])
+        .args(["--json", "upgrade"])
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     let data = succeeded(&output)["data"].clone();
     assert_eq!(data["install_method"], "release_archive");
     assert_eq!(data["action"], "replaced");
@@ -649,7 +667,7 @@ fn update_replaces_an_archive_install_in_place_and_names_the_clients_to_restart(
 /// Foremerge is replaced, and it is read, never run, to find out.
 #[cfg(unix)]
 #[test]
-fn update_leaves_an_unrelated_fmg_alone_and_says_so() {
+fn upgrade_leaves_an_unrelated_fmg_alone_and_says_so() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
@@ -664,12 +682,15 @@ fn update_leaves_an_unrelated_fmg_alone_and_says_so() {
     fs::write(&fmg, &unrelated).expect("write an unrelated fmg");
     fs::set_permissions(&fmg, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    for args in [&["--json", "update", "--check"][..], &["--json", "update"]] {
+    for args in [
+        &["--json", "upgrade", "--check"][..],
+        &["--json", "upgrade"],
+    ] {
         let output = sandbox
             .isolated(&binary, &server.url)
             .args(args)
             .output()
-            .expect("run update");
+            .expect("run upgrade");
         let data = succeeded(&output)["data"].clone();
         assert_eq!(data["files"].as_array().map(Vec::len), Some(1), "{data}");
         let left = data["left_alone"][0].as_str().unwrap_or_default();
@@ -681,14 +702,14 @@ fn update_leaves_an_unrelated_fmg_alone_and_says_so() {
         assert_eq!(fs::read_to_string(&fmg).unwrap(), unrelated);
     }
     assert_eq!(fs::read_to_string(&binary).unwrap(), release.foremerge);
-    assert!(!ran.exists(), "update ran the unrelated program");
+    assert!(!ran.exists(), "upgrade ran the unrelated program");
 }
 
-/// Update looks at every client Foremerge can set up, and names only those
+/// Upgrade looks at every client Foremerge can set up, and names only those
 /// configured here.
 #[cfg(unix)]
 #[test]
-fn update_names_the_other_clients_configured_here_and_no_more() {
+fn upgrade_names_the_other_clients_configured_here_and_no_more() {
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
         return;
@@ -704,9 +725,9 @@ fn update_names_the_other_clients_configured_here_and_no_more() {
 
     let output = sandbox
         .isolated(&binary, &server.url)
-        .args(["--json", "update", "--check"])
+        .args(["--json", "upgrade", "--check"])
         .output()
-        .expect("run update --check");
+        .expect("run upgrade --check");
     let data = succeeded(&output)["data"].clone();
     let names: Vec<&str> = data["clients"]
         .as_array()
@@ -725,7 +746,7 @@ fn update_names_the_other_clients_configured_here_and_no_more() {
 
 #[cfg(unix)]
 #[test]
-fn update_refuses_an_archive_whose_checksum_does_not_match() {
+fn upgrade_refuses_an_archive_whose_checksum_does_not_match() {
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
         return;
@@ -739,9 +760,9 @@ fn update_refuses_an_archive_whose_checksum_does_not_match() {
 
     let output = sandbox
         .isolated(&binary, &server.url)
-        .args(["--json", "update"])
+        .args(["--json", "upgrade"])
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     let error = failed(&output)["error"].clone();
     assert_eq!(error["code"], "CHECKSUM_MISMATCH", "{error}");
     assert!(
@@ -762,7 +783,7 @@ fn update_refuses_an_archive_whose_checksum_does_not_match() {
 
 #[cfg(unix)]
 #[test]
-fn update_check_reports_the_plan_and_changes_nothing() {
+fn upgrade_check_reports_the_plan_and_changes_nothing() {
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
         return;
@@ -774,9 +795,9 @@ fn update_check_reports_the_plan_and_changes_nothing() {
 
     let output = sandbox
         .isolated(&binary, &server.url)
-        .args(["--json", "update", "--check"])
+        .args(["--json", "upgrade", "--check"])
         .output()
-        .expect("run update --check");
+        .expect("run upgrade --check");
     let data = succeeded(&output)["data"].clone();
     assert_eq!(data["action"], "would_replace");
     assert_eq!(data["dry_run"], true);
@@ -789,9 +810,9 @@ fn update_check_reports_the_plan_and_changes_nothing() {
 
     let text = sandbox
         .isolated(&binary, &server.url)
-        .args(["update", "--check"])
+        .args(["upgrade", "--check"])
         .output()
-        .expect("run update --check");
+        .expect("run upgrade --check");
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("Would download"), "{text}");
@@ -811,7 +832,7 @@ fn update_check_reports_the_plan_and_changes_nothing() {
 
 #[cfg(unix)]
 #[test]
-fn update_says_when_this_is_already_the_latest_release() {
+fn upgrade_says_when_this_is_already_the_latest_release() {
     let sandbox = Sandbox::new();
     let server = ReleaseServer::latest_only(&format!("v{}", env!("CARGO_PKG_VERSION")));
     let binary = install_copies(&sandbox.path("tools/bin"));
@@ -819,9 +840,9 @@ fn update_says_when_this_is_already_the_latest_release() {
     let data = succeeded(
         &sandbox
             .isolated(&binary, &server.url)
-            .args(["--json", "update"])
+            .args(["--json", "upgrade"])
             .output()
-            .expect("run update"),
+            .expect("run upgrade"),
     )["data"]
         .clone();
     assert_eq!(data["action"], "up_to_date");
@@ -845,7 +866,7 @@ fn file_mirror(sandbox: &Sandbox, tag: &str) -> String {
 
 #[cfg(unix)]
 #[test]
-fn update_prints_the_cargo_command_for_a_cargo_install_and_leaves_it_alone() {
+fn upgrade_prints_the_cargo_command_for_a_cargo_install_and_leaves_it_alone() {
     let sandbox = Sandbox::new();
     let mirror = file_mirror(&sandbox, NEWER_TAG);
     let cargo_home = sandbox.path("home").join(".cargo");
@@ -866,9 +887,9 @@ fn update_prints_the_cargo_command_for_a_cargo_install_and_leaves_it_alone() {
 
     let output = sandbox
         .isolated(&binary, &mirror)
-        .args(["--json", "update"])
+        .args(["--json", "upgrade"])
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     let data = succeeded(&output)["data"].clone();
     assert_eq!(data["install_method"], "cargo");
     assert_eq!(data["action"], "run_command");
@@ -889,7 +910,7 @@ fn update_prints_the_cargo_command_for_a_cargo_install_and_leaves_it_alone() {
 
 #[cfg(unix)]
 #[test]
-fn update_prints_the_npm_command_for_an_npm_install_and_leaves_it_alone() {
+fn upgrade_prints_the_npm_command_for_an_npm_install_and_leaves_it_alone() {
     let sandbox = Sandbox::new();
     let mirror = file_mirror(&sandbox, NEWER_TAG);
     // npm's global layout: the platform package nested under the launcher.
@@ -902,9 +923,9 @@ fn update_prints_the_npm_command_for_an_npm_install_and_leaves_it_alone() {
 
     let output = sandbox
         .isolated(&binary, &mirror)
-        .args(["--json", "update"])
+        .args(["--json", "upgrade"])
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     let data = succeeded(&output)["data"].clone();
     assert_eq!(data["install_method"], "npm");
     assert_eq!(data["action"], "run_command");
@@ -914,7 +935,7 @@ fn update_prints_the_npm_command_for_an_npm_install_and_leaves_it_alone() {
 
 #[cfg(unix)]
 #[test]
-fn update_refuses_a_development_build_without_asking_anything() {
+fn upgrade_refuses_a_development_build_without_asking_anything() {
     let sandbox = Sandbox::new();
     let server = ReleaseServer::latest_only(NEWER_TAG);
     // A copy under a `target` directory, so a fault in the guard could never
@@ -924,9 +945,9 @@ fn update_refuses_a_development_build_without_asking_anything() {
 
     let output = sandbox
         .isolated(&binary, &server.url)
-        .args(["--json", "update"])
+        .args(["--json", "upgrade"])
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     let error = failed(&output)["error"].clone();
     assert_eq!(error["code"], "REFUSED", "{error}");
     assert!(
@@ -940,9 +961,9 @@ fn update_refuses_a_development_build_without_asking_anything() {
     let data = succeeded(
         &sandbox
             .isolated(&binary, &server.url)
-            .args(["--json", "update", "--check"])
+            .args(["--json", "upgrade", "--check"])
             .output()
-            .expect("run update --check"),
+            .expect("run upgrade --check"),
     )["data"]
         .clone();
     assert_eq!(data["install_method"], "development_build");
@@ -1056,7 +1077,7 @@ impl Drop for OpenFileHolder {
 
 #[cfg(unix)]
 #[test]
-fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
+fn upgrade_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
     let sandbox = Sandbox::new();
     let Some(release) = FakeRelease::build(&sandbox, NEWER_TAG, NEWER_VERSION) else {
         return;
@@ -1065,11 +1086,11 @@ fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
     let bin = sandbox.path("tools/bin");
     let binary = install_copies(&bin);
     // The sandbox's working directory is not a repository, so its ledger is
-    // .foremerge/state.sqlite3 there. update never opens it, so its contents
+    // .foremerge/state.sqlite3 there. upgrade never opens it, so its contents
     // do not matter.
     let database = sandbox.work().join(".foremerge").join("state.sqlite3");
     fs::create_dir_all(database.parent().expect("ledger directory")).expect("create ledger dir");
-    fs::write(&database, b"not opened by update").expect("write ledger");
+    fs::write(&database, b"not opened by upgrade").expect("write ledger");
     let database = database.canonicalize().expect("canonical ledger path");
 
     // Negative control: a ledger nobody holds is named, with no holders and
@@ -1077,9 +1098,9 @@ fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
     let data = succeeded(
         &sandbox
             .isolated(&binary, &server.url)
-            .args(["--json", "update", "--check"])
+            .args(["--json", "upgrade", "--check"])
             .output()
-            .expect("run update --check"),
+            .expect("run upgrade --check"),
     )["data"]
         .clone();
     assert_eq!(data["ledger"], database.display().to_string());
@@ -1093,9 +1114,9 @@ fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
     let data = succeeded(
         &sandbox
             .isolated(&binary, &server.url)
-            .args(["--json", "update", "--check"])
+            .args(["--json", "upgrade", "--check"])
             .output()
-            .expect("run update --check"),
+            .expect("run upgrade --check"),
     )["data"]
         .clone();
     assert_eq!(data["action"], "would_replace", "{data}");
@@ -1126,15 +1147,15 @@ fn update_names_the_processes_that_hold_the_ledger_open_and_does_not_refuse() {
         "{steps}"
     );
 
-    // The real update goes ahead while the ledger is held, and says so.
+    // The real upgrade goes ahead while the ledger is held, and says so.
     let output = sandbox
         .isolated(&binary, &server.url)
-        .arg("update")
+        .arg("upgrade")
         .output()
-        .expect("run update");
+        .expect("run upgrade");
     assert!(
         output.status.success(),
-        "update refused while the ledger was held: {}",
+        "upgrade refused while the ledger was held: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8_lossy(&output.stdout);

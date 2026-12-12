@@ -1,13 +1,13 @@
 //! Upgrading Foremerge: the opt-in version check in `doctor`, and
-//! `foremerge update`.
+//! `foremerge upgrade`.
 //!
 //! Both need the network, and Foremerge's default local workflow makes no
 //! network request, so neither runs unless someone asks for it: `doctor`
-//! checks only with `--check-updates` or [`CHECK_UPDATES_ENV`], and `update` is
+//! checks only with `--check-updates` or [`CHECK_UPDATES_ENV`], and `upgrade` is
 //! a command of its own. Neither opens a ledger. The version check's answer is
 //! cached for a day in the user's cache directory, never in a ledger.
 //!
-//! `update` replaces a binary itself only where it can do so safely: one
+//! `upgrade` replaces a binary itself only where it can do so safely: one
 //! unpacked from a release archive, by hand or by `install.sh`, on macOS or
 //! Linux. It downloads that platform's archive and the `.sha256` file published
 //! beside it, refuses a mismatch before writing anything, then unpacks the new
@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Points the version check and `update` at a mirror, or at a test server,
+/// Points the version check and `upgrade` at a mirror, or at a test server,
 /// instead of GitHub. `{url}/latest` must answer with the JSON GitHub's
 /// latest-release endpoint returns (only `tag_name` is read), and
 /// `{url}/download/{tag}/{file}` must serve each release archive and its
@@ -71,7 +71,7 @@ const ACCEPT_ANY: &str = "*/*";
 /// `fmg`, the same program under a short name.
 const BINARY_NAMES: [&str; 2] = ["foremerge", "fmg"];
 
-/// Carried by every Foremerge program from 1.0 on, so `update` can tell
+/// Carried by every Foremerge program from 1.0 on, so `upgrade` can tell
 /// Foremerge's own `fmg` from an unrelated program of that name by reading it,
 /// without running it. A static, and read through `black_box`, so the compiler
 /// keeps the bytes together in the program.
@@ -456,7 +456,7 @@ impl VersionCheck {
             source: source.to_string(),
             error: None,
             next_step: newer.then(|| {
-                "Run `foremerge update --check` to see how to upgrade this installation, then `foremerge update`".to_string()
+                "Run `foremerge upgrade --check` to see how to upgrade this installation, then `foremerge upgrade`".to_string()
             }),
         }
     }
@@ -482,7 +482,7 @@ impl VersionCheck {
         let latest = self.latest.as_deref().unwrap_or("unknown");
         match self.update_available {
             Some(true) => format!(
-                "Foremerge {latest} is available; this is {}. Run `foremerge update --check` to see how to upgrade this installation.",
+                "Foremerge {latest} is available; this is {}. Run `foremerge upgrade --check` to see how to upgrade this installation.",
                 self.current
             ),
             _ if latest == self.current => {
@@ -520,7 +520,7 @@ pub async fn check_for_update() -> VersionCheck {
     }
 }
 
-/// How the running binary was installed, which decides what `update` may do.
+/// How the running binary was installed, which decides what `upgrade` may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallMethod {
@@ -777,7 +777,7 @@ fn cargo_command(source: &str) -> (String, String) {
     }
 }
 
-/// Paths a system package manager owns. `update` leaves those to it.
+/// Paths a system package manager owns. `upgrade` leaves those to it.
 fn package_managed(binary: &Path) -> bool {
     const SYSTEM_PREFIXES: [&str; 9] = [
         "/nix/",
@@ -845,10 +845,10 @@ fn release_target() -> Option<&'static str> {
     }
 }
 
-/// What `update` did, or would do with `--check`.
+/// What `upgrade` did, or would do with `--check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum UpdateAction {
+pub enum UpgradeAction {
     /// This build is the latest release, or newer.
     UpToDate,
     /// `--check`: the binary would be replaced from the release archive.
@@ -859,7 +859,7 @@ pub enum UpdateAction {
     RunCommand,
     /// Windows: download and replace by hand, following `next_steps`.
     DownloadManually,
-    /// A development build, which `update` never replaces.
+    /// A development build, which `upgrade` never replaces.
     Refused,
 }
 
@@ -870,7 +870,7 @@ pub struct ClientLaunch {
     pub client: String,
     /// The command the client's Foremerge MCP entry launches.
     pub launches: String,
-    /// Whether that is the binary this update concerns.
+    /// Whether that is the binary this upgrade concerns.
     pub launches_this_binary: bool,
     /// Whether `foremerge setup` must run again before the client can start
     /// the upgraded binary, because the path its entry pins goes stale.
@@ -878,7 +878,7 @@ pub struct ClientLaunch {
     pub advice: String,
 }
 
-/// A process that had the repository's ledger open when `update` ran.
+/// A process that had the repository's ledger open when `upgrade` ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerHolder {
     pub pid: u32,
@@ -887,11 +887,11 @@ pub struct LedgerHolder {
     pub command: Option<String>,
 }
 
-/// The result of `foremerge update`.
+/// The result of `foremerge upgrade`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateReport {
+pub struct UpgradeReport {
     pub current_version: String,
-    /// The latest published release. Absent when update refused before asking.
+    /// The latest published release. Absent when it refused before asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<String>,
     pub update_available: bool,
@@ -899,9 +899,9 @@ pub struct UpdateReport {
     pub binary: String,
     pub install_method: InstallMethod,
     pub installed_by: String,
-    pub action: UpdateAction,
+    pub action: UpgradeAction,
     /// True for `--check`, which replaces nothing. It asks for the latest
-    /// release as `update` does, and remembers the answer in the user cache.
+    /// release as `upgrade` does, and remembers the answer in the user cache.
     pub dry_run: bool,
     /// The command that upgrades an install another tool owns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,16 +920,16 @@ pub struct UpdateReport {
     /// they are Foremerge, and so are left as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_alone: Vec<String>,
-    /// Agent clients configured in the repository update ran in.
+    /// Agent clients configured in the repository it ran in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientLaunch>,
-    /// The ledger of the repository update ran in, when one exists there.
+    /// The ledger of the repository it ran in, when one exists there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<String>,
     /// Processes that had that ledger open, checked before anything was
     /// replaced. A pid does not show what a process runs: it may be an old
     /// Foremerge session, or another program such as a database viewer.
-    /// `update` warns about them and does not refuse.
+    /// `upgrade` warns about them and does not refuse.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ledger_holders: Vec<LedgerHolder>,
     pub next_steps: Vec<String>,
@@ -937,37 +937,37 @@ pub struct UpdateReport {
     pub warnings: Vec<String>,
 }
 
-/// What `foremerge update` was asked to do.
+/// What `foremerge upgrade` was asked to do.
 #[derive(Debug, Clone)]
-pub struct UpdateRequest {
+pub struct UpgradeRequest {
     /// The running binary.
     pub binary: PathBuf,
     /// The repository whose client configuration to inspect.
     pub root: PathBuf,
-    /// The directory update was run in, where a client would look for nearer
+    /// The directory it was run in, where a client would look for nearer
     /// configuration than the repository's root.
     pub start: PathBuf,
     /// The clients to inspect there.
     pub clients: Vec<Client>,
     /// That repository's ledger, checked for processes holding it open.
-    /// `update` never opens it.
+    /// `upgrade` never opens it.
     pub database: PathBuf,
     /// `--check`: report, replace nothing.
     pub dry_run: bool,
 }
 
-/// Runs `foremerge update`.
-pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
+/// Runs `foremerge upgrade`.
+pub async fn upgrade(request: UpgradeRequest) -> Result<UpgradeReport> {
     let binary = canonical(&request.binary);
     let detected = detect(&binary, cargo_home().as_deref());
-    let mut report = UpdateReport {
+    let mut report = UpgradeReport {
         current_version: CURRENT_VERSION.to_string(),
         latest_version: None,
         update_available: false,
         binary: binary.display().to_string(),
         install_method: detected.method,
         installed_by: detected.installed_by.clone(),
-        action: UpdateAction::UpToDate,
+        action: UpgradeAction::UpToDate,
         dry_run: request.dry_run,
         command: None,
         archive_url: None,
@@ -983,13 +983,13 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
     };
     if detected.method == InstallMethod::DevelopmentBuild {
         let reason = format!(
-            "{} is a development build in a Cargo build directory, and `foremerge update` never replaces one. Rebuild it from source, or install a release with install.sh, cargo install or npm.",
+            "{} is a development build in a Cargo build directory, and `foremerge upgrade` never replaces one. Rebuild it from source, or install a release with install.sh, cargo install or npm.",
             binary.display()
         );
         if !request.dry_run {
             bail!("REFUSED: {reason}");
         }
-        report.action = UpdateAction::Refused;
+        report.action = UpgradeAction::Refused;
         report.next_steps.push(reason);
         return Ok(report);
     }
@@ -1033,7 +1033,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
     );
     report.warnings = other_installations(&installations, &files);
     // Before anything is replaced, and with no connection of this process's
-    // own to the ledger, so the check cannot see `update` itself.
+    // own to the ledger, so the check cannot see `upgrade` itself.
     check_ledger(&mut report, &request.database);
 
     match (detected.method, release_target()) {
@@ -1042,7 +1042,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
             let archive_url = source.asset(&tag, &archive);
             let checksum_url = format!("{archive_url}.sha256");
             let directory = binary.parent().unwrap_or(&binary);
-            report.action = UpdateAction::DownloadManually;
+            report.action = UpgradeAction::DownloadManually;
             report.next_steps =
                 windows_steps(&archive, &archive_url, &checksum_url, directory, &files);
             report_left_alone(&mut report, &left_alone);
@@ -1059,7 +1059,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
                 .collect();
             report_left_alone(&mut report, &left_alone);
             if request.dry_run {
-                report.action = UpdateAction::WouldReplace;
+                report.action = UpgradeAction::WouldReplace;
             } else {
                 let archive_bytes = fetch(
                     &archive_url,
@@ -1070,7 +1070,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
                 .await
                 .map_err(|error| {
                     anyhow!(
-                        "UPDATE_FAILED: could not download {archive_url}: {}; nothing was changed",
+                        "UPGRADE_FAILED: could not download {archive_url}: {}; nothing was changed",
                         one_line(&format!("{error:#}"))
                     )
                 })?;
@@ -1083,7 +1083,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
                 .await
                 .map_err(|error| {
                     anyhow!(
-                        "UPDATE_FAILED: could not download {checksum_url}: {}; nothing was changed",
+                        "UPGRADE_FAILED: could not download {checksum_url}: {}; nothing was changed",
                         one_line(&format!("{error:#}"))
                     )
                 })?;
@@ -1095,14 +1095,14 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
                     );
                 }
                 replace_in_place(&files, &archive_bytes, &archive, &latest.to_string())?;
-                report.action = UpdateAction::Replaced;
+                report.action = UpgradeAction::Replaced;
                 report.sha256 = Some(actual);
             }
             report.archive_url = Some(archive_url);
             report.checksum_url = Some(checksum_url);
         }
         (InstallMethod::ReleaseArchive, None) => {
-            report.action = UpdateAction::RunCommand;
+            report.action = UpgradeAction::RunCommand;
             report.installed_by = format!(
                 "{}; no release archive is published for this platform",
                 report.installed_by
@@ -1110,7 +1110,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
             report.command = Some("cargo install --locked foremerge".to_string());
         }
         _ => {
-            report.action = UpdateAction::RunCommand;
+            report.action = UpgradeAction::RunCommand;
             report.command.clone_from(&detected.command);
         }
     }
@@ -1120,7 +1120,7 @@ pub async fn update(request: UpdateRequest) -> Result<UpdateReport> {
     Ok(report)
 }
 
-/// What an archive update does with the files beside the running binary.
+/// What an archive upgrade does with the files beside the running binary.
 struct ReleaseFiles {
     /// The running binary, and its twin under the other name.
     files: Vec<PathBuf>,
@@ -1128,7 +1128,7 @@ struct ReleaseFiles {
     left_alone: Vec<PathBuf>,
 }
 
-/// The files an archive update replaces: the running binary, and its twin
+/// The files an archive upgrade replaces: the running binary, and its twin
 /// under the other name when that is a regular file beside it, as install.sh
 /// and the archives leave them, and carries Foremerge's own marker. `fmg` is a
 /// short name another program may have. A twin that is a symbolic link is
@@ -1176,7 +1176,7 @@ fn is_foremerge_program(path: &Path) -> bool {
         })
 }
 
-fn report_left_alone(report: &mut UpdateReport, left_alone: &[PathBuf]) {
+fn report_left_alone(report: &mut UpgradeReport, left_alone: &[PathBuf]) {
     for file in left_alone {
         let file = file.display().to_string();
         report.warnings.push(format!(
@@ -1271,7 +1271,7 @@ fn launch_advice(
             false,
             false,
             format!(
-                "{client} launches {command}, another installation that this update does not change. To move {client} to {}, run `foremerge setup {client} --force` with it, then restart {client}.",
+                "{client} launches {command}, another installation that this upgrade does not change. To move {client} to {}, run `foremerge setup {client} --force` with it, then restart {client}.",
                 binary.display()
             ),
         )
@@ -1285,7 +1285,7 @@ fn launch_advice(
     }
 }
 
-/// A warning for each other `foremerge` found, which this update leaves as it
+/// A warning for each other `foremerge` found, which this upgrade leaves as it
 /// is. The npm launcher runs this binary, so it is not another one.
 fn other_installations(installations: &[Installation], files: &[PathBuf]) -> Vec<String> {
     installations
@@ -1298,7 +1298,7 @@ fn other_installations(installations: &[Installation], files: &[PathBuf]) -> Vec
         })
         .map(|installation| {
             format!(
-                "Another foremerge is installed at {}, and this update does not change it. A shell or a client that launches it keeps the old version; remove it, or upgrade it the way it was installed.",
+                "Another foremerge is installed at {}, and this upgrade does not change it. A shell or a client that launches it keeps the old version; remove it, or upgrade it the way it was installed.",
                 installation.path
             )
         })
@@ -1309,7 +1309,7 @@ fn other_installations(installations: &[Installation], files: &[PathBuf]) -> Vec
 /// binary does not disturb them, and a Foremerge session among them keeps the
 /// version it loaded until it restarts. Only this repository's ledger is
 /// checked. A platform that cannot list them gets a warning instead.
-fn check_ledger(report: &mut UpdateReport, database: &Path) {
+fn check_ledger(report: &mut UpgradeReport, database: &Path) {
     if ledger::ledger_files(database).is_empty() {
         return;
     }
@@ -1342,13 +1342,13 @@ fn describe_holders(holders: &[LedgerHolder]) -> String {
         .join(", ")
 }
 
-fn next_steps(report: &UpdateReport, root: &Path, latest: &Version) -> Vec<String> {
+fn next_steps(report: &UpgradeReport, root: &Path, latest: &Version) -> Vec<String> {
     let mut steps = Vec::new();
     match (report.action, report.command.as_deref()) {
-        (UpdateAction::RunCommand, Some(command)) => steps.push(format!(
+        (UpgradeAction::RunCommand, Some(command)) => steps.push(format!(
             "Run `{command}`. Foremerge leaves this install to the tool that made it, so that tool's own record of it stays right."
         )),
-        (UpdateAction::RunCommand, None) => steps.push(format!(
+        (UpgradeAction::RunCommand, None) => steps.push(format!(
             "Upgrade it with the package manager that installed it, or replace it with a release from {RELEASES_PAGE}."
         )),
         _ => {}
@@ -1381,7 +1381,7 @@ fn next_steps(report: &UpdateReport, root: &Path, latest: &Version) -> Vec<Strin
     steps
 }
 
-/// Windows locks a running executable, so `update` gives the steps instead of
+/// Windows locks a running executable, so `upgrade` gives the steps instead of
 /// replacing one.
 fn windows_steps(
     archive: &str,
@@ -1397,7 +1397,7 @@ fn windows_steps(
         .collect::<Vec<_>>()
         .join(" and ");
     vec![
-        "foremerge update does not replace a binary on Windows, where a running .exe cannot be overwritten. These are the steps instead.".to_string(),
+        "foremerge upgrade does not replace a binary on Windows, where a running .exe cannot be overwritten. These are the steps instead.".to_string(),
         format!("Download {archive_url} and {checksum_url}."),
         format!(
             "In PowerShell, run `(Get-FileHash {archive} -Algorithm SHA256).Hash.ToLower()` and compare it with the digest in {archive}.sha256. Stop if they differ."
@@ -1415,7 +1415,7 @@ fn published_checksum(text: &str, archive: &str) -> Result<String> {
     let mut tokens = text.split_whitespace();
     let digest = tokens.next().unwrap_or_default().to_ascii_lowercase();
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("UPDATE_FAILED: {archive}.sha256 holds no SHA-256 digest; nothing was changed");
+        bail!("UPGRADE_FAILED: {archive}.sha256 holds no SHA-256 digest; nothing was changed");
     }
     if let Some(name) = tokens.next() {
         let name = name.trim_start_matches('*');
@@ -1439,12 +1439,12 @@ struct Staging {
 impl Staging {
     fn create(directory: &Path) -> Result<Self> {
         let path = directory.join(format!(
-            ".foremerge-update-{}",
+            ".foremerge-upgrade-{}",
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir(&path).map_err(|error| {
             anyhow!(
-                "UPDATE_FAILED: cannot write to {} ({error}), so the binary there cannot be replaced; nothing was changed. Re-run with permission to write there, or reinstall with install.sh",
+                "UPGRADE_FAILED: cannot write to {} ({error}), so the binary there cannot be replaced; nothing was changed. Re-run with permission to write there, or reinstall with install.sh",
                 directory.display()
             )
         })?;
@@ -1474,7 +1474,7 @@ fn replace_in_place(
     let staging = Staging::create(directory)?;
     let archive_path = staging.path.join(archive_name);
     fs::write(&archive_path, archive)
-        .with_context(|| format!("UPDATE_FAILED: write {}", archive_path.display()))?;
+        .with_context(|| format!("UPGRADE_FAILED: write {}", archive_path.display()))?;
     let unpacked = staging.path.join("unpacked");
     fs::create_dir(&unpacked)?;
     unpack(&archive_path, &unpacked)?;
@@ -1486,7 +1486,7 @@ fn replace_in_place(
         let is_file = fs::symlink_metadata(&candidate).is_ok_and(|metadata| metadata.is_file());
         if !is_file {
             bail!(
-                "UPDATE_FAILED: {archive_name} holds no {} to install; nothing was changed",
+                "UPGRADE_FAILED: {archive_name} holds no {} to install; nothing was changed",
                 name.to_string_lossy()
             );
         }
@@ -1496,7 +1496,7 @@ fn replace_in_place(
         let reported = probe_version(&candidate, &staging.path)?;
         if reported != version {
             bail!(
-                "UPDATE_FAILED: the new {} reports version {reported}, not {version}; nothing was changed",
+                "UPGRADE_FAILED: the new {} reports version {reported}, not {version}; nothing was changed",
                 name.to_string_lossy()
             );
         }
@@ -1512,7 +1512,7 @@ fn replace_in_place(
                 format!("Already replaced: {}.", replaced.join(", "))
             };
             bail!(
-                "UPDATE_FAILED: could not move the new binary to {}: {error}. {done}",
+                "UPGRADE_FAILED: could not move the new binary to {}: {error}. {done}",
                 target.display()
             );
         }
@@ -1523,7 +1523,7 @@ fn replace_in_place(
 
 #[cfg(not(unix))]
 fn replace_in_place(_: &[PathBuf], _: &[u8], _: &str, _: &str) -> Result<()> {
-    bail!("UPDATE_FAILED: replacing a binary in place is supported on macOS and Linux only")
+    bail!("UPGRADE_FAILED: replacing a binary in place is supported on macOS and Linux only")
 }
 
 /// Unpacks a `.tar.gz` with the system `tar`, as install.sh does, so no
@@ -1542,16 +1542,16 @@ fn unpack(archive: &Path, into: &Path) -> Result<()> {
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| {
             anyhow!(
-                "UPDATE_FAILED: tar is needed to unpack the release archive; nothing was changed"
+                "UPGRADE_FAILED: tar is needed to unpack the release archive; nothing was changed"
             )
         })?;
     let mut command = std::process::Command::new(&tar);
     command.arg("-xzf").arg(archive).arg("-C").arg(into);
     let output = integrations::run_bounded_with_timeout(command, UNPACK_TIMEOUT)
-        .with_context(|| format!("UPDATE_FAILED: run {}; nothing was changed", tar.display()))?;
+        .with_context(|| format!("UPGRADE_FAILED: run {}; nothing was changed", tar.display()))?;
     if !output.success {
         bail!(
-            "UPDATE_FAILED: {} could not unpack {}: {}; nothing was changed",
+            "UPGRADE_FAILED: {} could not unpack {}: {}; nothing was changed",
             tar.display(),
             archive.display(),
             one_line(&String::from_utf8_lossy(&output.stderr))
@@ -1570,13 +1570,13 @@ fn probe_version(binary: &Path, cwd: &Path) -> Result<String> {
     let output = integrations::run_bounded_with_timeout(command, VERSION_PROBE_TIMEOUT)
         .with_context(|| {
             format!(
-                "UPDATE_FAILED: the new {} did not answer --version; nothing was changed",
+                "UPGRADE_FAILED: the new {} did not answer --version; nothing was changed",
                 binary.display()
             )
         })?;
     if !output.success {
         bail!(
-            "UPDATE_FAILED: the new {} failed to run; nothing was changed",
+            "UPGRADE_FAILED: the new {} failed to run; nothing was changed",
             binary.display()
         );
     }
@@ -1587,8 +1587,8 @@ fn probe_version(binary: &Path, cwd: &Path) -> Result<String> {
         .to_string())
 }
 
-/// `update`'s report as plain text.
-pub fn render(report: &UpdateReport) -> String {
+/// `upgrade`'s report as plain text.
+pub fn render(report: &UpgradeReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1602,13 +1602,13 @@ pub fn render(report: &UpdateReport) -> String {
     let archive = report.archive_url.as_deref().unwrap_or_default();
     let checksum = report.checksum_url.as_deref().unwrap_or_default();
     match report.action {
-        UpdateAction::WouldReplace => {
+        UpgradeAction::WouldReplace => {
             let _ = writeln!(
                 out,
                 "Would download {archive}, refuse it unless its SHA-256 matches {checksum}, then replace {files}. Nothing was replaced."
             );
         }
-        UpdateAction::Replaced => {
+        UpgradeAction::Replaced => {
             let _ = writeln!(
                 out,
                 "Replaced {files} with {}. The archive's SHA-256 matched the published {} ({}).",
@@ -1617,13 +1617,13 @@ pub fn render(report: &UpdateReport) -> String {
                 report.sha256.as_deref().unwrap_or_default()
             );
         }
-        UpdateAction::RunCommand => {
+        UpgradeAction::RunCommand => {
             let _ = writeln!(
                 out,
                 "Left this binary as it is: the first step below upgrades it."
             );
         }
-        UpdateAction::UpToDate | UpdateAction::DownloadManually | UpdateAction::Refused => {}
+        UpgradeAction::UpToDate | UpgradeAction::DownloadManually | UpgradeAction::Refused => {}
     }
     if !report.next_steps.is_empty() {
         let _ = writeln!(out, "\nNext:");

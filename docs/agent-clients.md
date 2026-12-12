@@ -274,7 +274,7 @@ the generated files being committed.
 
 A client starts `foremerge mcp` when a session begins and keeps that process
 for the whole session, so it goes on running the old binary after an upgrade
-until the session restarts. `foremerge update`, and `foremerge update --check`,
+until the session restarts. `foremerge upgrade`, and `foremerge upgrade --check`,
 read each client's Foremerge MCP entry in the repository they run in and say,
 for each client:
 
@@ -283,7 +283,7 @@ for each client:
 - run `foremerge setup <client>` with the upgraded binary, then restart it,
   when its entry pins a path that no longer exists, or one the upgrade moves
   (npx unpacks each version into its own cache directory);
-- that it launches another installation, which this update does not change,
+- that it launches another installation, which this upgrade does not change,
   and that `foremerge setup <client> --force` run with the upgraded binary
   moves it.
 
