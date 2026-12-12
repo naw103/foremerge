@@ -21,7 +21,7 @@ Small fixes can go directly to a pull request.
 
 Prerequisites:
 
-- Rust 1.85 or newer
+- Rust 1.89 or newer
 - a recent Git release with worktree support
 
 From your clone of the repository, run the verification suite:

@@ -42,7 +42,7 @@ make npm-test
 `make verify` runs fmt, check, clippy, the full test suite, the `query-smoke`
 harness (one 200-row run, not the full `query-benchmark`) and a warning-free doc
 build. `make msrv` repeats clippy and the tests
-on the pinned minimum supported Rust version, currently 1.85.0. Clippy's lint set
+on the pinned minimum supported Rust version, currently 1.89.0. Clippy's lint set
 differs between the MSRV toolchain and stable, so a green `make verify` on a
 newer toolchain does not predict a green CI run.
 

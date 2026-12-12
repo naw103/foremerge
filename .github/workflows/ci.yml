@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.85.0", stable]
+        rust: ["1.89.0", stable]
 
     steps:
       - name: Check out source

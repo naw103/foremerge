@@ -1899,6 +1899,33 @@ async fn a_tampered_snapshot_is_rejected_before_cursor_or_cache_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_signed_by_another_key_is_rejected_before_cursor_or_cache_changes() {
+    let repo = create_repo();
+    let snapshot_head_hash = "ab".repeat(32);
+    let (mut snapshot, key) = signed_snapshot(3, &snapshot_head_hash, 4, 3);
+    // The payload hash still matches, so only the signature can refuse it.
+    let canonical = snapshot_canonical_bytes(&snapshot).expect("canonical snapshot");
+    let another_key = SigningKey::from_bytes(&[8_u8; 32]);
+    snapshot.signature.value = STANDARD.encode(another_key.sign(&canonical).to_bytes());
+    let cloud = MockCloud::new(status(5, &"cd".repeat(32), 4), BTreeMap::new())
+        .with_snapshot(snapshot, key);
+    let server = spawn_mock(cloud).await;
+    link(&repo, &server);
+
+    let error = cloud::sync(&repo.store, &repo.root, default_sync_options())
+        .await
+        .expect_err("a snapshot signed by another key must fail");
+    assert!(
+        format!("{error:#}").contains("CLOUD_SIGNATURE_INVALID"),
+        "{error:#}"
+    );
+    let state = cloud::status(&repo.store, &repo.root).expect("status after refusal");
+    assert_eq!(state.cursor, 0);
+    assert_eq!(state.inbound_events, 0);
+    assert!(state.snapshot_id.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_validly_signed_snapshot_for_another_tenant_is_rejected() {
     let repo = create_repo();
     let snapshot_head_hash = "ab".repeat(32);

@@ -9791,6 +9791,30 @@ mod tests {
     use foremerge_protocol::sync::ProviderObservation;
     use serde_json::json;
 
+    /// RFC 8032, section 7.1, test 2. The other snapshot tests sign with the
+    /// library that verifies, so they would not notice one that agrees only
+    /// with itself; Cloud signs elsewhere.
+    #[test]
+    fn ed25519_verification_agrees_with_the_published_test_vector() {
+        fn bytes<const N: usize>(hex: &str) -> [u8; N] {
+            let decoded: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+                .collect();
+            decoded.try_into().unwrap()
+        }
+        let key = VerifyingKey::from_bytes(&bytes(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        ))
+        .unwrap();
+        let signature = Signature::from_bytes(&bytes(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        ));
+        assert!(key.verify(&[0x72], &signature).is_ok());
+        assert!(key.verify(&[0x73], &signature).is_err());
+    }
+
     #[test]
     fn provider_evidence_is_immutable_scoped_and_requires_verified_assurance() {
         let temp = tempfile::tempdir().unwrap();

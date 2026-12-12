@@ -49,7 +49,7 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 
 ## Stack
 
-- Rust, edition 2024, minimum supported version 1.85 (pinned in `Cargo.toml`,
+- Rust, edition 2024, minimum supported version 1.89 (pinned in `Cargo.toml`,
   the `Makefile` and CI). Users install one crate, `foremerge`: a library and
   two binaries, `foremerge` and `fmg`, which are thin wrappers over
   `foremerge::cli::run`. It depends on two library crates in `crates/`, which
@@ -76,7 +76,7 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 
 ```console
 make verify      # fmt-check, check, clippy, test, query-smoke, doc: the local gate
-make msrv        # clippy and tests again on Rust 1.85.0, as CI does
+make msrv        # clippy and tests again on Rust 1.89.0, as CI does
 make npm-test    # npm launcher and package builder (Node 18+, tar, zip)
 make benchmarks  # the five committed benchmark scenarios
 ```
@@ -104,7 +104,7 @@ cargo test --lib <module>::
 ## Conventions an agent gets wrong
 
 - **A green `make verify` does not predict a green CI run.** Clippy's lint set
-  differs between 1.85 and stable, in both directions. Run `make msrv` too.
+  differs between 1.89 and stable, in both directions. Run `make msrv` too.
 - **`cargo test` only compiles the query example.** `make verify` runs it
   (`query-smoke`). A schema change can break its seed while every test passes.
 - **A shared `target/` gives phantom failures.** Two sessions building at once
