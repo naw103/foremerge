@@ -67,6 +67,30 @@ jobs:
         if: matrix.rust == 'stable'
         run: cargo build --workspace --all-features --release
 
+  # Its own job, so a newly published advisory does not hide the test results.
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Select stable Rust
+        run: rustup override set stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.22.2
+
+      - name: Audit locked dependencies
+        run: cargo audit
+
   platform:
     name: ${{ matrix.os }} portability
     runs-on: ${{ matrix.os }}
