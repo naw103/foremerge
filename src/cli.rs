@@ -1277,6 +1277,14 @@ async fn execute(cli: Cli) -> Result<Completion> {
                     "MIGRATION_REQUIRED: the ledger is database schema {stored_version} and this build uses schema {DATABASE_SCHEMA_VERSION}, so clients cannot use it yet. Once every client is set up, close their sessions, run `foremerge ledger migrate` to see what it will do, then `foremerge ledger migrate --yes`"
                 ));
             }
+            if clients.contains(&integrations::Client::Claude)
+                && !repository_rule_names_foremerge(&repo.root)
+            {
+                warnings.push(
+                    "if Claude Code cannot start Foremerge later, its agent may edit without saying so, and setup installs nothing that would. Add a rule to AGENTS.md or CLAUDE.md, such as: \"Coordinate through Foremerge: follow the foremerge skill before you change any file. If Foremerge is unavailable, stop and say so.\" See https://github.com/naw103/foremerge/blob/main/docs/agent-clients.md#make-coordination-a-rule-of-the-repository"
+                        .to_string(),
+                );
+            }
             for warning in &warnings {
                 eprintln!("warning: {warning}");
             }
@@ -1748,6 +1756,16 @@ fn run_demo(keep: bool, cli: &Cli) -> Result<()> {
     } else {
         write_stdout_line(crate::demo::render(&report, &program_name()).trim_end())
     }
+}
+
+/// Whether `AGENTS.md` or `CLAUDE.md` at the repository root mentions Foremerge.
+/// It is a word search, so it can tell that nobody wrote a rule, not that the
+/// rule is a good one.
+fn repository_rule_names_foremerge(root: &Path) -> bool {
+    ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"]
+        .iter()
+        .filter_map(|name| fs::read_to_string(root.join(name)).ok())
+        .any(|text| text.to_lowercase().contains("foremerge"))
 }
 
 /// The name this binary was invoked as, `fmg` or `foremerge`, for commands

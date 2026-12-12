@@ -677,6 +677,25 @@ clients, because that erases ownership and model provenance.
 - Ensure global flags such as `--database` appear before the `mcp` subcommand.
 - Check the MCP client's stderr log for Git discovery errors.
 
+### The tools are missing and nothing says why
+
+If the client cannot start the server at all, for example because the
+configured binary was moved or removed, Foremerge never runs and cannot report
+anything. What you see then depends on the client. Claude Code tells its agent
+that the server failed, but the agent may edit without mentioning it. Codex CLI
+0.165.0 starts the session without the tools and tells neither you nor its
+agent.
+
+A rule in the repository that says to stop depends on neither the client nor
+the cause. See [Make coordination a rule of the
+repository](agent-clients.md#make-coordination-a-rule-of-the-repository). The
+Claude Code plugin's [edit hook](agent-clients.md#the-claude-code-edit-hook)
+also says so, only for the plugin, and only when `foremerge` is not on `PATH`.
+
+To fix it, run `foremerge doctor --client all`, check the binary path it reports
+for that client, run `foremerge setup` again if it is wrong, and restart the
+session.
+
 ### Tools answer "Foremerge unavailable"
 
 The server started but could not open the coordination ledger, or there was

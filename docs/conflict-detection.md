@@ -73,6 +73,44 @@ so it must not carry the severity that stops an agent.
 Every finding carries `asserted` in its evidence, along with
 `source_operation_inferred` and `target_operation_inferred`.
 
+### What severity promises
+
+`severity` says what a finding does, not how sure Foremerge is of it. The
+detector produces two values:
+
+| Value | What it means |
+| --- | --- |
+| `HIGH` | The finding is [asserted](#what-foremerge-asserts-and-what-it-only-surfaces), and at least one of the two operations does not preserve what the other relies on. An `OPEN` or `COORDINATING` one blocks acceptance. |
+| `MEDIUM` | Worth reading. It does not block acceptance. |
+
+This is about conflicts only. Acceptance can still refuse work with no conflict
+at all, for example because its check failed or a dependency has not landed.
+
+For all of 1.x:
+
+- `HIGH` is the only severity that blocks acceptance. If another value is ever
+  added it will not block, so treat any value but `HIGH` as advisory. The
+  `blocking` field of a conflict report says the same thing directly.
+- The first detection of a conflict is history and is kept as it was stored.
+  Later detections are appended beside it and never rewrite it.
+- `score` ranks findings within the ruleset and does not gate. If a confidence
+  field is added it will be descriptive in the same way, and will not gate by
+  itself.
+- Which pairs reach `HIGH` can change when a rule is corrected. The changelog
+  says so when it does.
+
+One consequence today, which is not a promise: acceptance reads the stored
+severity. If a newer build detects an old `MEDIUM` conflict as `HIGH`, the
+[updates](protocol.md#updates) say so, but that conflict does not start to
+block.
+
+`MEDIUM` covers two different things: an asserted overlap whose operations can
+coexist, and an unasserted one that could be serious, because anything
+unasserted is capped there. `evidence.asserted` tells them apart. It is more
+than both operations being declared, since the scopes must also match closely
+enough: replacing `api:POST /payments` against extending
+`contract:POST /payments` declares both operations and is still unasserted.
+
 ## Prose inference
 
 Prose inference survives for one caller: a person at a terminal who writes
@@ -603,6 +641,9 @@ declarations, and surface everything else for the agent to judge. Candidates
 include deeper scope hierarchies, dependency reachability, tree-sitter symbol
 extraction, and API/schema compatibility rules. Deterministic rules should
 remain available as the offline baseline and test oracle.
+
+An adapter that supplies scopes is not an analyzer and gets no say in a
+finding; see [Adapters](protocol.md#adapters).
 
 Foremerge deliberately ships no model of its own. The clients driving it are
 already models, and asking the calling agent to judge an overlap costs no
