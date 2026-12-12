@@ -50,8 +50,11 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 ## Stack
 
 - Rust, edition 2024, minimum supported version 1.85 (pinned in `Cargo.toml`,
-  the `Makefile` and CI). One crate, `foremerge`: a library and two binaries,
-  `foremerge` and `fmg`, which are thin wrappers over `foremerge::cli::run`.
+  the `Makefile` and CI). Users install one crate, `foremerge`: a library and
+  two binaries, `foremerge` and `fmg`, which are thin wrappers over
+  `foremerge::cli::run`. It depends on two library crates in `crates/`, which
+  the Cloud service also uses: `foremerge-protocol` (the wire types) and
+  `foremerge-core` (the conflict rules).
 - SQLite through bundled `rusqlite`. Tokio, Axum for the loopback JSON API,
   clap for the CLI, MCP over stdio.
 - `npm/` holds the npm launcher and its package builder: plain Node 18+,
@@ -110,7 +113,7 @@ cargo test --lib <module>::
 - **The skill exists in five copies.** `.codex/skills/foremerge/SKILL.md` is
   canonical and the other four are byte-for-byte copies.
   `tests/skill_parity.rs` fails on drift. See `CONTRIBUTING.md`.
-- **The version string lives in seven files plus the lockfile.** Do not bump
+- **The version string lives in nine files plus the lockfile.** Do not bump
   it outside a release commit. User-visible changes go under `Unreleased` in
   `CHANGELOG.md`, in the same pull request as the change.
 - **A ledger schema bump is a breaking change.** An older binary refuses a
@@ -146,7 +149,7 @@ Nothing deploys from `main`. A push or pull request there runs
 | --- | --- | --- |
 | push to `gh-pages` | the website at foremerge.com, through GitHub Pages | none on the host: maintainer only |
 | push of a `v*` tag | `.github/workflows/release.yml`: version check, tests on three platforms, five release archives, then the GitHub release | the publish job waits for the maintainer's approval in the `release` environment |
-| `cargo publish` | the crate on crates.io, which cannot be replaced | manual, maintainer only |
+| `cargo publish` | the three crates on crates.io, which cannot be replaced | manual, maintainer only |
 | `npm publish` | the launcher and five platform packages | manual, maintainer only, second factor |
 | `mcp-publisher publish` | the MCP registry listing from `server.json` | manual, maintainer only |
 
