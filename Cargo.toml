@@ -5,7 +5,7 @@ collapsible_if = "allow"
 
 [package]
 name = "foremerge"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "The open-source coordination protocol for autonomous software engineering"
