@@ -24,10 +24,10 @@ const CAPTURE_GRACE: Duration = Duration::from_secs(2);
 const MAX_CLIENT_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-struct BoundedOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct BoundedOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 /// Reads a probe output stream on a detached thread and delivers the captured
@@ -79,7 +79,10 @@ fn run_bounded(command: Command) -> Result<BoundedOutput> {
     run_bounded_with_timeout(command, CLIENT_COMMAND_TIMEOUT)
 }
 
-fn run_bounded_with_timeout(mut command: Command, timeout: Duration) -> Result<BoundedOutput> {
+pub(crate) fn run_bounded_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<BoundedOutput> {
     let program = command.get_program().to_string_lossy().into_owned();
     #[cfg(unix)]
     {
@@ -299,6 +302,17 @@ pub enum Client {
 }
 
 impl Client {
+    /// Every client Foremerge knows. `setup all` covers the first three.
+    pub(crate) const EVERY: [Self; 7] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Cursor,
+        Self::Gemini,
+        Self::Copilot,
+        Self::OpenCode,
+        Self::Goose,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",

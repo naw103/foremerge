@@ -90,7 +90,8 @@ enum Commands {
     /// since each keeps the old version until its client restarts it. It never
     /// opens a ledger, and never replaces a development build.
     Update {
-        /// Report what update would do without changing anything.
+        /// Report what update would do, and replace nothing. Still asks for the
+        /// latest release, and remembers the answer in the user cache.
         #[arg(long)]
         check: bool,
     },
@@ -1449,7 +1450,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 binary: executable,
                 root,
                 start: cwd.clone(),
-                clients: ClientArg::All.clients(),
+                clients: integrations::Client::EVERY.to_vec(),
                 dry_run: check,
                 database: database.clone(),
             })
