@@ -222,7 +222,7 @@ longer `lease_seconds`, up to 24 hours.
 Do not call tools for every keystroke. Foremerge events are semantic boundaries.
 
 What other agents do around your work reaches you without polling: every
-successful call that names your `agent_id` carries, in a second text block,
+successful call you make with your `agent_id` carries, in a second text block,
 the [updates](protocol.md#updates) you have not been shown yet in this
 session, such as a HIGH conflict another agent's publish created with your
 intent, a message, or a conflict of yours the other party resolved. The
@@ -309,7 +309,7 @@ operation on both sides can produce a HIGH finding.
 and, to read on, the `next_cursor` of the previous read:
 
 ```json
-{"agent_id":"agt_...","after":"u1.2401","limit":50}
+{"agent_id":"agt_...","after":"u1.2401.5b0e8c41d7f2","limit":50}
 ```
 
 It returns `{entries, next_cursor, more}`, the same object as

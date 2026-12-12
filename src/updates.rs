@@ -8,10 +8,12 @@
 //! nothing: the cursor is the caller's to keep, so reading twice from the
 //! same cursor returns the same entries.
 
-use crate::model::{Assessment, CoordinationMessage, Scope, UpdateEntry, Updates};
-use anyhow::{Result, anyhow};
+use crate::conflict;
+use crate::model::{Assessment, CoordinationMessage, Scope, ScopeClaim, UpdateEntry, Updates};
+use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 /// Entries returned when the caller names no limit.
@@ -41,26 +43,144 @@ const RELEVANT_EVENTS: &[&str] = &[
     "intent.adopted",
 ];
 
-pub(crate) fn encode_cursor(seq: i64) -> String {
-    format!("{CURSOR_PREFIX}{seq}")
+/// How far one set of agents has been read for in one ledger's event log.
+///
+/// The cursor text carries a tag made from the id of the event it stopped at
+/// and the agents it was read for, as well as that event's number. Numbers
+/// start again in every ledger and every agent has its own updates, so a
+/// number alone would pass for a position in another repository's ledger, in
+/// one that was reset or restored, or for another agent, and the reader would
+/// silently miss what came before it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// Every entry of every event up to this one has been returned, unless
+    /// `within` says where in it the read stopped. Zero is the start of the
+    /// log.
+    seq: i64,
+    tag: String,
+    /// Set when the read stopped inside event `seq`: its entries up to this
+    /// key have been returned, and the rest have not.
+    within: Option<String>,
 }
 
-pub(crate) fn decode_cursor(cursor: &str) -> Result<i64> {
-    cursor
-        .strip_prefix(CURSOR_PREFIX)
-        .and_then(|rest| rest.parse::<i64>().ok())
-        .filter(|seq| *seq >= 0)
-        .ok_or_else(|| {
+impl Position {
+    /// The position after the last event numbered `seq` or lower, or the start
+    /// of the log.
+    fn after(conn: &Connection, agents: &[String], seq: i64) -> Result<Self> {
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE seq <= ?1",
+            [seq],
+            |row| row.get(0),
+        )?;
+        Ok(Self {
+            seq,
+            tag: position_tag(conn, agents, seq)?
+                .ok_or_else(|| anyhow!("event {seq} disappeared while it was read"))?,
+            within: None,
+        })
+    }
+
+    /// Whether this position was taken in the ledger `conn` reads, for these
+    /// agents.
+    fn belongs_to(&self, conn: &Connection, agents: &[String]) -> Result<bool> {
+        Ok(position_tag(conn, agents, self.seq)?.as_ref() == Some(&self.tag))
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        let (seq, tag) = (self.seq, &self.tag);
+        match &self.within {
+            Some(key) => format!("{CURSOR_PREFIX}{seq}.{tag}.{key}"),
+            None => format!("{CURSOR_PREFIX}{seq}.{tag}"),
+        }
+    }
+
+    pub(crate) fn decode(cursor: &str) -> Result<Self> {
+        let parse = || {
+            let mut parts = cursor.strip_prefix(CURSOR_PREFIX)?.splitn(3, '.');
+            let seq = parts.next()?.parse::<i64>().ok().filter(|seq| *seq >= 0)?;
+            let tag = parts.next().filter(|tag| !tag.is_empty())?;
+            let within = parts.next();
+            if within.is_some_and(str::is_empty) {
+                return None;
+            }
+            Some(Self {
+                seq,
+                tag: tag.to_string(),
+                within: within.map(str::to_string),
+            })
+        };
+        parse().ok_or_else(|| {
             anyhow!(
                 "INVALID_INPUT: after must be a next_cursor value from an earlier read_updates, not {cursor:?}"
             )
         })
+    }
+
+    /// Orders positions in one ledger: a read that stopped inside an event is
+    /// before the one that finished it.
+    pub(crate) fn is_past(&self, other: &Self) -> bool {
+        let rank = |position: &Self| {
+            (
+                position.seq,
+                position.within.is_none(),
+                position.within.clone().unwrap_or_default(),
+            )
+        };
+        rank(self) > rank(other)
+    }
+}
+
+/// The tag of the position after event `seq` for these agents, or None when
+/// the ledger has no such event.
+fn position_tag(conn: &Connection, agents: &[String], seq: i64) -> Result<Option<String>> {
+    let event_id = if seq == 0 {
+        String::new()
+    } else {
+        let found: Option<String> = conn
+            .query_row("SELECT event_id FROM events WHERE seq = ?1", [seq], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match found {
+            Some(event_id) => event_id,
+            None => return Ok(None),
+        }
+    };
+    let mut agents = agents.iter().map(String::as_str).collect::<Vec<_>>();
+    agents.sort_unstable();
+    agents.dedup();
+    let digest = Sha256::digest(format!("{event_id}\n{}", agents.join(",")));
+    let mut tag = format!("{digest:x}");
+    tag.truncate(12);
+    Ok(Some(tag))
+}
+
+/// Whether `cursor` can be read on from in the ledger `conn` reads, for these
+/// agents. False for text that is no cursor, and for one taken elsewhere.
+pub(crate) fn cursor_fits(conn: &Connection, agents: &[String], cursor: &str) -> bool {
+    Position::decode(cursor)
+        .is_ok_and(|position| position.belongs_to(conn, agents).unwrap_or(false))
+}
+
+/// What orders the entries of one event, and what a cursor that stopped
+/// inside the event names. An event yields at most one entry per intent and
+/// conflict.
+fn entry_key(entry: &UpdateEntry) -> String {
+    format!(
+        "{}:{}",
+        entry.intent_id.as_deref().unwrap_or_default(),
+        entry.conflict_id.as_deref().unwrap_or_default()
+    )
 }
 
 /// An open intent of one of the subject agents.
 struct SubjectIntent {
     owner: String,
+    scopes: Vec<ScopeClaim>,
     depends_on: Vec<String>,
+    /// The event that published it. What happened before that was already
+    /// there to be read when it was planned.
+    published_at: i64,
 }
 
 struct Subject {
@@ -73,21 +193,31 @@ impl Subject {
         let agents = agent_ids.iter().cloned().collect::<HashSet<_>>();
         let mut intents = HashMap::new();
         let mut statement = conn.prepare_cached(
-            "SELECT id, depends_on_json FROM intents
+            "SELECT id, scopes_json, depends_on_json,
+                    COALESCE((SELECT MIN(seq) FROM events
+                              WHERE entity_type = 'Intent' AND entity_id = intents.id), 0)
+             FROM intents
              WHERE agent_id = ?1 AND status NOT IN ('COMMITTED', 'DISCARDED')",
         )?;
         for agent in &agents {
             let rows = statement
                 .query_map([agent], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, depends_on) in rows {
+            for (id, scopes, depends_on, published_at) in rows {
                 intents.insert(
                     id,
                     SubjectIntent {
                         owner: agent.clone(),
+                        scopes: serde_json::from_str(&scopes).unwrap_or_default(),
                         depends_on: serde_json::from_str(&depends_on).unwrap_or_default(),
+                        published_at,
                     },
                 );
             }
@@ -123,17 +253,32 @@ pub(crate) fn collect(
         // that registers meanwhile starts before its own registration.
         return Ok(Updates {
             entries: Vec::new(),
-            next_cursor: encode_cursor(head),
+            next_cursor: Position::after(conn, agent_ids, head)?.encode(),
             more: false,
         });
     }
-    let mut cursor = match after {
-        Some(after) => decode_cursor(after)?,
-        None => registered_before(conn, agent_ids)?,
-    }
-    .min(head);
+    let start = match after {
+        Some(after) => {
+            let position = Position::decode(after)?;
+            if !position.belongs_to(conn, agent_ids)? {
+                bail!(
+                    "INVALID_INPUT: after is not a position in this ledger for this agent: it was issued for another agent or repository, or this ledger was reset or restored since. Read again without after to start from the agent's registration"
+                );
+            }
+            position
+        }
+        None => Position::after(conn, agent_ids, registered_before(conn, agent_ids)?)?,
+    };
+    // A read that stopped inside an event reads that event again, for the
+    // entries it had no room for.
+    let mut cursor = if start.within.is_some() {
+        start.seq - 1
+    } else {
+        start.seq
+    };
+    let mut within = None;
     let mut lookup = Lookup::default();
-    let mut entries = Vec::new();
+    let mut entries: Vec<UpdateEntry> = Vec::new();
     let mut scanned = 0usize;
     let mut more = false;
     let placeholders = RELEVANT_EVENTS
@@ -171,10 +316,27 @@ pub(crate) fn collect(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let exhausted = (batch.len() as i64) < SCAN_BATCH;
         for event in batch {
-            cursor = event.seq;
             scanned += 1;
-            entries.extend(classify(conn, &subject, &mut lookup, &event)?);
-            if entries.len() >= limit || scanned >= SCAN_CAP {
+            let mut found = classify(conn, &subject, &mut lookup, &event)?;
+            found.sort_by_key(entry_key);
+            if event.seq == start.seq {
+                if let Some(returned) = &start.within {
+                    found.retain(|entry| entry_key(entry) > *returned);
+                }
+            }
+            // One event can concern many intents, so a page may end inside
+            // one: the rest of its entries start the next page.
+            let room = limit - entries.len();
+            cursor = event.seq;
+            if found.len() > room {
+                found.truncate(room);
+                within = found.last().map(entry_key);
+                entries.extend(found);
+                more = true;
+                break 'scan;
+            }
+            entries.extend(found);
+            if entries.len() == limit || scanned >= SCAN_CAP {
                 more = cursor < head;
                 break 'scan;
             }
@@ -186,9 +348,11 @@ pub(crate) fn collect(
             break;
         }
     }
+    let mut next = Position::after(conn, agent_ids, cursor.max(start.seq))?;
+    next.within = within;
     Ok(Updates {
         entries,
-        next_cursor: encode_cursor(cursor),
+        next_cursor: next.encode(),
         more,
     })
 }
@@ -223,11 +387,47 @@ struct RawEvent {
 /// the length of one read.
 #[derive(Default)]
 struct Lookup {
+    other_intents: HashMap<String, Option<OtherIntent>>,
     intent_owner: HashMap<String, Option<String>>,
     changeset_intent: HashMap<String, Option<String>>,
 }
 
+/// What another intent's landing or discard is compared on.
+#[derive(Clone)]
+struct OtherIntent {
+    owner: String,
+    scopes: Vec<ScopeClaim>,
+    depends_on: Vec<String>,
+}
+
 impl Lookup {
+    fn other_intent(&mut self, conn: &Connection, intent_id: &str) -> Result<Option<OtherIntent>> {
+        if let Some(found) = self.other_intents.get(intent_id) {
+            return Ok(found.clone());
+        }
+        let found = conn
+            .query_row(
+                "SELECT agent_id, scopes_json, depends_on_json FROM intents WHERE id = ?1",
+                [intent_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(owner, scopes, depends_on)| OtherIntent {
+                owner,
+                scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+                depends_on: serde_json::from_str(&depends_on).unwrap_or_default(),
+            });
+        self.other_intents
+            .insert(intent_id.to_string(), found.clone());
+        Ok(found)
+    }
+
     fn intent_owner(&mut self, conn: &Connection, intent_id: &str) -> Result<Option<String>> {
         if let Some(owner) = self.intent_owner.get(intent_id) {
             return Ok(owner.clone());
@@ -333,9 +533,71 @@ fn classify(
     }
 }
 
+/// Why a detection is worth reporting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detection {
+    First,
+    /// Seen again after it was settled, for the first time since. The decision
+    /// that settled it still stands: detection never reopens a conflict.
+    AfterSettlement,
+    /// An open conflict seen as HIGH for the first time.
+    RoseToHigh,
+}
+
+/// What a detection tells a reader who has read every earlier event, or None
+/// when it only repeats what one of them said.
+fn detection_news(
+    conn: &Connection,
+    event: &RawEvent,
+    settled: bool,
+    severity: &str,
+) -> Result<Option<Detection>> {
+    if event.event_type == "conflict.detected" {
+        return Ok(Some(Detection::First));
+    }
+    if settled {
+        // Claims renew and plans are published again, and each repeats the
+        // detection, so only the first one after the decision is news.
+        let repeated: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM events
+                     WHERE entity_type = 'Conflict' AND entity_id = ?1 AND seq < ?2
+                     AND event_type = 'conflict.redetected'
+                     AND json_extract(payload_json, '$.conflict.previously_settled') = 1
+                     AND seq > COALESCE((
+                         SELECT MAX(seq) FROM events
+                         WHERE entity_type = 'Conflict' AND entity_id = ?1 AND seq < ?2
+                         AND event_type IN ('conflict.resolved', 'conflict.dismissed')
+                     ), 0)
+                 )",
+            )?
+            .query_row(rusqlite::params![event.entity_id, event.seq], |row| {
+                row.get(0)
+            })?;
+        return Ok((!repeated).then_some(Detection::AfterSettlement));
+    }
+    if severity != "HIGH" {
+        return Ok(None);
+    }
+    let already_high: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM events
+                 WHERE entity_type = 'Conflict' AND entity_id = ?1 AND seq < ?2
+                 AND event_type IN ('conflict.detected', 'conflict.redetected')
+                 AND json_extract(payload_json, '$.detection.severity') = 'HIGH'
+             )",
+        )?
+        .query_row(rusqlite::params![event.entity_id, event.seq], |row| {
+            row.get(0)
+        })?;
+    Ok((!already_high).then_some(Detection::RoseToHigh))
+}
+
 /// A conflict with a subject intent, created by another agent's publish,
-/// claim or check. A redetection is reported only when it reopens a conflict
-/// that had been settled; otherwise the first detection already was.
+/// claim or check. A redetection is reported only when it says something the
+/// earlier detections did not.
 fn conflict_detected(
     conn: &Connection,
     subject: &Subject,
@@ -344,15 +606,16 @@ fn conflict_detected(
     payload: &Value,
 ) -> Result<Vec<UpdateEntry>> {
     let conflict = &payload["conflict"];
-    let reopened = conflict["previously_settled"].as_bool().unwrap_or(false);
-    if event.event_type == "conflict.redetected" && !reopened {
-        return Ok(Vec::new());
-    }
+    let settled = conflict["previously_settled"].as_bool().unwrap_or(false);
     let severity = payload["detection"]["severity"]
         .as_str()
         .or_else(|| conflict["severity"].as_str())
         .unwrap_or("UNKNOWN")
         .to_string();
+    let Some(news) = detection_news(conn, event, settled, &severity)? else {
+        return Ok(Vec::new());
+    };
+    let status = conflict["status"].as_str().unwrap_or("settled").to_string();
     let kind = conflict["kind"].as_str().unwrap_or("conflict").to_string();
     let scope: Option<Scope> = serde_json::from_value(conflict["scope"].clone()).ok();
     let parties = [
@@ -382,21 +645,33 @@ fn conflict_detected(
             (Some(other), None) => format!(" with {other}"),
             _ => String::new(),
         };
-        let verb = if reopened { "reopened" } else { "detected" };
         let mut found = entry(
             event,
             "conflict",
             owner,
-            format!(
-                "{severity} {kind} conflict {}{scope_text} {verb} against your intent {party}{with}.",
-                event.entity_id
-            ),
+            match news {
+                Detection::First => format!(
+                    "{severity} {kind} conflict {}{scope_text} detected against your intent {party}{with}.",
+                    event.entity_id
+                ),
+                Detection::AfterSettlement => format!(
+                    "{severity} {kind} conflict {}{scope_text} was seen again against your intent {party}{with}. It was {status} and that decision still stands.",
+                    event.entity_id
+                ),
+                Detection::RoseToHigh => format!(
+                    "{kind} conflict {}{scope_text} against your intent {party}{with} is now seen as HIGH.",
+                    event.entity_id
+                ),
+            },
         );
         found.intent_id = Some(party.clone());
         found.other_intent_id = other;
         found.conflict_id = Some(event.entity_id.clone());
         found.severity = Some(severity.clone());
         found.conflict_kind = Some(kind.clone());
+        if news == Detection::AfterSettlement {
+            found.status = Some(status.clone());
+        }
         found.scope = scope.clone();
         entries.push(found);
     }
@@ -599,8 +874,13 @@ fn assessed(subject: &Subject, event: &RawEvent, payload: &Value) -> Vec<UpdateE
 }
 
 /// Another intent was accepted, committed or discarded. It concerns a subject
-/// intent that is a party to a recorded conflict with it, in any status, or
-/// that names it, or is named by it, in `depends_on`.
+/// intent that was already published and that is a party to a recorded
+/// conflict with it, in any status, that declared a scope overlapping one of
+/// its own, or that names it, or is named by it, in `depends_on`.
+///
+/// The declared scopes are compared here because not every overlap is a
+/// recorded conflict: below HIGH, one against work that had stopped is not
+/// stored, and the owner of that work comes back knowing nothing of it.
 fn related(
     conn: &Connection,
     subject: &Subject,
@@ -630,63 +910,80 @@ fn related(
             related.push(party);
         }
     }
-    let other_depends_on: Vec<String> = conn
-        .query_row(
-            "SELECT depends_on_json FROM intents WHERE id = ?1",
-            [other],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    let mut ids = subject.intents.keys().cloned().collect::<Vec<_>>();
-    ids.sort();
-    for id in ids {
-        let intent = &subject.intents[&id];
-        let linked =
-            intent.depends_on.iter().any(|dep| dep == other) || other_depends_on.contains(&id);
-        if linked && id != other && !related.contains(&id) {
-            related.push(id);
+    let other_intent = lookup.other_intent(conn, other)?;
+    for (id, intent) in &subject.intents {
+        let linked = intent.depends_on.iter().any(|dep| dep == other)
+            || other_intent.as_ref().is_some_and(|other| {
+                other.depends_on.contains(id)
+                    || !conflict::declared_overlaps(&other.scopes, &intent.scopes).is_empty()
+            });
+        if linked && id != other && !related.contains(id) {
+            related.push(id.clone());
         }
     }
-    let other_owner = lookup.intent_owner(conn, other)?;
-    let (kind, what) = match event.event_type.as_str() {
-        "changeset.accepted" => ("related_landed", "was accepted"),
-        "changeset.committed" => ("related_landed", "landed"),
-        _ => ("related_discarded", "was discarded"),
+    // What happened before an intent was published was there to be read when
+    // it was planned.
+    related.retain(|id| subject.intents[id].published_at < event.seq);
+    let other_owner = other_intent.map(|other| other.owner);
+    let text = |key: &str| payload[key].as_str().map(str::to_string);
+    // A discard closes work that reached Git without acceptance too, and says
+    // so in its disposition. To a related intent that is a landing.
+    let (kind, commit, changeset) = match event.event_type.as_str() {
+        "changeset.accepted" => (
+            "related_accepted",
+            text("accepted_commit").or_else(|| text("git_ref")),
+            Some(event.entity_id.clone()),
+        ),
+        "changeset.committed" => (
+            "related_landed",
+            text("integration_commit").or_else(|| text("git_ref")),
+            Some(event.entity_id.clone()),
+        ),
+        _ if payload["disposition"] == "landed" => (
+            "related_landed",
+            text("landed_commit"),
+            text("changeset_id"),
+        ),
+        _ => ("related_discarded", None, text("changeset_id")),
     };
-    let commit = payload["integration_commit"]
-        .as_str()
-        .or_else(|| payload["accepted_commit"].as_str())
-        .or_else(|| payload["git_ref"].as_str())
-        .map(str::to_string);
+    let at = commit
+        .as_ref()
+        .map(|commit| format!(" at {commit}"))
+        .unwrap_or_default();
+    let what = match kind {
+        "related_accepted" => format!(
+            "was accepted{at}. It is ready to land but has not landed yet, so plan against it before you go on."
+        ),
+        "related_landed" => {
+            format!("landed{at}. Refresh what you know of it before relying on the old state.")
+        }
+        _ => format!(
+            "was discarded by {}. Do not count on its changes.",
+            by_whom(event)
+        ),
+    };
     let mut entries = Vec::new();
     for intent_id in related {
         let owner = &subject.intents[&intent_id].owner;
-        if caused_by(event, owner) || other_owner.as_deref() == Some(owner.as_str()) {
+        // Skip what the owner did itself, not what was done to another intent
+        // it owns: a person can discard one of two it has under way, and the
+        // other may rest on it.
+        if caused_by(event, owner) {
             continue;
         }
-        let at = commit
-            .as_ref()
-            .filter(|_| kind == "related_landed")
-            .map(|commit| format!(" at {commit}"))
-            .unwrap_or_default();
         let mut changed = entry(
             event,
             kind,
             owner,
-            format!(
-                "Intent {other}, related to your intent {intent_id}, {what}{at}. Refresh what you know of it before relying on its old state."
-            ),
+            format!("Intent {other}, related to your intent {intent_id}, {what}"),
         );
         changed.intent_id = Some(intent_id);
         changed.other_intent_id = Some(other.to_string());
         changed.other_agent_id = other_owner.clone().or_else(|| event.agent_id.clone());
-        if kind == "related_landed" {
-            changed.changeset_id = Some(event.entity_id.clone());
-            changed.commit = commit.clone();
-        } else {
-            changed.text = payload["reason"].as_str().map(str::to_string);
+        changed.changeset_id = changeset.clone();
+        changed.commit = commit.clone();
+        if kind != "related_accepted" {
+            changed.text = text("reason");
         }
         entries.push(changed);
     }
@@ -723,11 +1020,38 @@ mod tests {
 
     #[test]
     fn cursors_round_trip_and_reject_anything_else() {
-        assert_eq!(decode_cursor(&encode_cursor(42)).unwrap(), 42);
-        for bad in ["", "42", "u1.", "u1.-3", "u2.5", "u1.x"] {
-            let error = decode_cursor(bad).unwrap_err().to_string();
+        let position = |seq: i64, tag: &str, within: Option<&str>| Position {
+            seq,
+            tag: tag.to_string(),
+            within: within.map(str::to_string),
+        };
+        for good in [
+            position(0, "0f3a9c1b22de", None),
+            position(42, "0f3a9c1b22de", None),
+            position(42, "0f3a9c1b22de", Some("int_1:cfl_2")),
+        ] {
+            assert_eq!(Position::decode(&good.encode()).unwrap(), good);
+        }
+        // A number alone names a place in no particular ledger.
+        for bad in [
+            "",
+            "42",
+            "u1.",
+            "u1.-3",
+            "u2.5.ab",
+            "u1.x.ab",
+            "u1.42",
+            "u1.42.",
+            "u1.42.ab.",
+        ] {
+            let error = Position::decode(bad).unwrap_err().to_string();
             assert!(error.starts_with("INVALID_INPUT:"), "{bad}: {error}");
         }
+        let inside = position(42, "ab", Some("int_1:"));
+        let further = position(42, "ab", Some("int_2:"));
+        let finished = position(42, "ab", None);
+        assert!(further.is_past(&inside) && finished.is_past(&further));
+        assert!(!inside.is_past(&inside) && position(43, "cd", None).is_past(&finished));
     }
 
     #[test]
