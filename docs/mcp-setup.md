@@ -850,9 +850,9 @@ your shell on the new one and your clients on the old one.
 
 To upgrade:
 
-1. Upgrade with the method you installed with. `foremerge update` does this
+1. Upgrade with the method you installed with. `foremerge upgrade` does this
    for a binary from install.sh or a release archive on macOS and Linux, and
-   prints the command for any other install; `foremerge update --check` says
+   prints the command for any other install; `foremerge upgrade --check` says
    which and replaces nothing. If you have used both, remove one copy.
    `foremerge doctor` lists every installation it finds in
    `installations` and warns about each one besides the running binary. The
@@ -874,7 +874,7 @@ To upgrade:
    `backups/<timestamp>-schema<N>-before-migration/` before migrating.
 5. Restart the client sessions.
 
-### What `foremerge update` does and where it looks
+### What `foremerge upgrade` does and where it looks
 
 - It replaces files only for an install from install.sh or a release archive on
   macOS and Linux, and only after the archive matches its published SHA-256.

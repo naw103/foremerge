@@ -147,13 +147,13 @@ https://github.com/naw103/foremerge foremerge`, or `cargo install --locked
 --path .` from a checkout. Windows binaries are on the
 [releases page](https://github.com/naw103/foremerge/releases).
 
-To update later, run `foremerge update`. On macOS and Linux it replaces a
+To update later, run `foremerge upgrade`. On macOS and Linux it replaces a
 binary from the install script or a release archive in place, once the archive
 matches the SHA-256 published beside it. A cargo or npm install gets the
 command that upgrades it instead, and Windows gets the download link and steps.
 It then names the agent clients to restart, says whether `foremerge setup`
 needs to run again, and lists any process that still has this repository's
-ledger open; `foremerge update --check` reports all of that and replaces
+ledger open; `foremerge upgrade --check` reports all of that and replaces
 nothing. [Upgrading Foremerge](docs/mcp-setup.md#upgrading-foremerge) explains
 why each step matters. `foremerge doctor --check-updates` and
 `foremerge status --check-updates` say whether a newer release exists; without

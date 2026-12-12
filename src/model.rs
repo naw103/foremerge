@@ -56,7 +56,7 @@ pub struct DoctorReport {
     /// Whether a newer release exists. Present only when the doctor run was
     /// asked to check, because checking is a network request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_check: Option<crate::update::VersionCheck>,
+    pub update_check: Option<crate::upgrade::VersionCheck>,
 }
 
 /// A typed failure inside a doctor report.
