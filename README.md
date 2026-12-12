@@ -25,9 +25,10 @@ agent, you do not need it.
 | :---: | :---: | :---: | :---: | :---: |
 | Paste one line into Claude Code, Codex, or Cursor | | It installs Foremerge and wires itself up | | Every agent sees what the others are about to change, even in separate worktrees |
 
-> **Status:** Foremerge `0.7.0` is pre-1.0, so public schemas may still change.
-> There are no published benchmark results yet. Coordination is between agents
-> on one machine; across machines it needs
+> **Status:** Foremerge `1.0.0` is the first stable release: within 1.x, its
+> [public interfaces](docs/protocol.md#compatibility) gain things but do not
+> break. There are no published benchmark results yet. Coordination is between
+> agents on one machine; across machines it needs
 > [Foremerge Cloud](docs/cloud-connector.md), a paid service.
 
 ## How it works

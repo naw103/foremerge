@@ -73,7 +73,7 @@ pub(crate) const WRITER_QUERY: &str = "SELECT substr(value, 1, 65) FROM meta WHE
 /// work is not a release, so debug assertions cannot be the test. The release
 /// commit that ships a schema change advances this, after review, with the
 /// other files `docs/RELEASING.md` lists.
-pub(crate) const LATEST_RELEASED_SCHEMA: i64 = 9;
+pub(crate) const LATEST_RELEASED_SCHEMA: i64 = 20;
 
 // A marker ahead of this build's own schema would name a release that cannot
 // exist, and would wave through nothing it should catch. Fail the build instead.
