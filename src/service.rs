@@ -6246,7 +6246,10 @@ fn marked_waiting(
 /// [`WAITABLE_INTENT_STATES`] is waiting when its latest `intent.waiting` or
 /// `intent.resumed` event is `intent.waiting`. Committing or discarding the
 /// intent leaves both sets of states, which ends the wait.
-fn waiting_on_human(conn: &Connection, intent_id: &str) -> Result<Option<WaitingOnHuman>> {
+pub(crate) fn waiting_on_human(
+    conn: &Connection,
+    intent_id: &str,
+) -> Result<Option<WaitingOnHuman>> {
     let status: String = conn.query_row(
         "SELECT status FROM intents WHERE id = ?1",
         [intent_id],

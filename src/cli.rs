@@ -198,8 +198,10 @@ enum Commands {
     /// Markdown, for a pull request or a reviewer without Foremerge.
     ///
     /// Covers the current worktree's branch unless --branch, --task or
-    /// --intent names something else. Reads the ledger without writing to it:
-    /// it never creates, migrates or changes one.
+    /// --intent names something else. Reads this machine's ledger without
+    /// writing to it: it never creates, migrates or changes one. Absolute paths
+    /// outside the repository are withheld. Nothing else is, so read the record
+    /// before you publish it.
     Export(ExportArgs),
     /// Show the status screen live, redrawn every few seconds, without writing
     /// to the ledger. Ctrl-C exits.
@@ -955,9 +957,9 @@ enum WorktreeCommand {
 
 #[derive(Debug, Args)]
 struct ExportArgs {
-    /// Export this branch: intents whose agent registered on it, and intents
-    /// with a ChangeSet published from it. Defaults to the current
-    /// worktree's branch.
+    /// Export this branch: intents published by an agent that registered on
+    /// it, and intents with a ChangeSet published from it. Defaults to the
+    /// current worktree's branch.
     #[arg(long, conflicts_with_all = ["task", "intent"])]
     branch: Option<String>,
     /// Export every intent published under this task name, or task id.
@@ -966,8 +968,9 @@ struct ExportArgs {
     /// Export one intent (int_...).
     #[arg(long)]
     intent: Option<String>,
-    /// Write the Markdown to this file instead of standard output. A relative
-    /// path resolves against --cwd. Refused inside the ledger's directory.
+    /// Write the Markdown to this file instead of standard output, replacing
+    /// a file that is there. A relative path resolves against --cwd. The
+    /// ledger and the files beside it are refused, by any name.
     #[arg(long, value_name = "FILE")]
     output: Option<PathBuf>,
 }
@@ -2463,6 +2466,12 @@ fn run_export(cwd: &Path, database: &Path, args: ExportArgs, json_mode: bool) ->
     // names, so a mistyped one must not reach the ledger or its backups.
     if let Some(output) = output.as_deref() {
         ensure_output_outside_ledger(output, database)?;
+        if fs::metadata(output).is_ok_and(|metadata| !metadata.is_file()) {
+            bail!(
+                "INVALID_INPUT: --output {} is there and is not a regular file",
+                output.display()
+            );
+        }
     }
     let store = open_read_only_store(
         database,
@@ -2473,7 +2482,7 @@ fn run_export(cwd: &Path, database: &Path, args: ExportArgs, json_mode: bool) ->
     drop(store);
     match output {
         Some(output) => {
-            std::fs::write(&output, &record.markdown)
+            write_export(&output, &record.markdown)
                 .with_context(|| format!("write the export to {}", output.display()))?;
             if json_mode {
                 let mut value = serde_json::to_value(&record)?;
@@ -2497,9 +2506,77 @@ fn run_export(cwd: &Path, database: &Path, args: ExportArgs, json_mode: bool) ->
     Ok(())
 }
 
+/// Put `text` at `path` in one step: written to a new file beside it and
+/// renamed into place, so an interrupted export leaves what was there, and the
+/// contents of an existing file are never written into. That file may have
+/// another name somewhere else.
+fn write_export(path: &Path, text: &str) -> Result<()> {
+    // Through a symbolic link, to the file it names.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let existing = fs::metadata(&path).ok();
+    let name = path
+        .file_name()
+        .context("it names no file")?
+        .to_string_lossy();
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
+    let written = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        if let Some(metadata) = existing {
+            fs::set_permissions(&staged, metadata.permissions())?;
+        }
+        fs::rename(&staged, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    written
+}
+
+/// Whether `path` is a second name for a file under `directory`: a hard link.
+#[cfg(unix)]
+fn is_another_name_for_a_file_in(path: &Path, directory: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(target) = fs::metadata(path) else {
+        return false;
+    };
+    if target.nlink() < 2 {
+        return false;
+    }
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).into_iter().flatten().flatten();
+        for entry in entries {
+            match entry.metadata() {
+                Ok(metadata) if metadata.is_dir() => pending.push(entry.path()),
+                Ok(metadata)
+                    if (metadata.dev(), metadata.ino()) == (target.dev(), target.ino()) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Elsewhere the standard library cannot tell. [`write_export`] replaces the
+/// name and leaves the ledger's file as it is.
+#[cfg(not(unix))]
+fn is_another_name_for_a_file_in(_: &Path, _: &Path) -> bool {
+    false
+}
+
 /// Refuse an export path inside the ledger's directory, which holds the
 /// ledger, its write-ahead log, the repository token and ledger backups. A
-/// symbolic link is judged by where it points.
+/// symbolic link is judged by where it points, and a hard link by the file it
+/// is another name for.
 fn ensure_output_outside_ledger(output: &Path, database: &Path) -> Result<()> {
     fn resolve(path: &Path) -> PathBuf {
         if let Ok(resolved) = path.canonicalize() {
@@ -2527,6 +2604,13 @@ fn ensure_output_outside_ledger(output: &Path, database: &Path) -> Result<()> {
         if resolve(output).starts_with(&ledger_dir) {
             bail!(
                 "INVALID_INPUT: --output {} is inside the ledger's directory {}; write the export somewhere else",
+                output.display(),
+                ledger_dir.display()
+            );
+        }
+        if is_another_name_for_a_file_in(output, &ledger_dir) {
+            bail!(
+                "INVALID_INPUT: --output {} is another name for a file in the ledger's directory {}; write the export somewhere else",
                 output.display(),
                 ledger_dir.display()
             );

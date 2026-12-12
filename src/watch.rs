@@ -3,8 +3,7 @@
 //!
 //! Every frame opens the ledger read-only, reads one `status` snapshot in a
 //! single read transaction, and closes the connection before it waits for the
-//! next one, so nothing is held open between frames and a writer never waits
-//! on the view. The screen is redrawn with two plain ANSI sequences, and only
+//! next one, so nothing is held open between frames. The screen is redrawn with two plain ANSI sequences, and only
 //! when standard output is a terminal: piped output gets one frame after
 //! another, and `--once` prints a single frame for tests and scripts.
 

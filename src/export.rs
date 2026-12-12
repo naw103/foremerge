@@ -12,10 +12,13 @@
 //! wall-clock time or ledger-wide counter appears in it, so an unchanged
 //! record regenerates byte for byte. The output may be pasted into a pull
 //! request, so absolute paths in ledger text are made relative to the
-//! repository, or withheld when they point outside it.
+//! repository, or withheld when they point outside it. That is all it
+//! withholds: what agents wrote about the work is shown as they wrote it.
 
 use crate::db::Store;
-use crate::model::{DecisionInput, Scope, ScopeClaim, TestEvidence};
+use crate::model::{
+    DecisionInput, Scope, ScopeClaim, TestEvidence, UnassessedFinding, WaitingOnHuman,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
@@ -23,14 +26,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Which part of the ledger an export covers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selection {
-    /// Intents owned by an agent registered on this branch, and intents with
-    /// a ChangeSet published from it.
+    /// Intents published by an agent registered on this branch, whoever owns
+    /// them now, and intents with a ChangeSet published from it.
     Branch(String),
     /// Intents published under this task name, or this task id.
     Task(String),
@@ -213,6 +216,15 @@ struct AttemptRow {
     run_at: String,
 }
 
+/// One time an intent went ahead past findings it had not assessed.
+struct ProceededRow {
+    intent_id: String,
+    action: String,
+    changeset_id: Option<String>,
+    findings: Vec<UnassessedFinding>,
+    created_at: String,
+}
+
 struct LandedRow {
     intent_id: String,
     commit: String,
@@ -236,6 +248,9 @@ struct Record {
     changesets: Vec<ChangeSetRow>,
     attempts: Vec<AttemptRow>,
     landed: Vec<LandedRow>,
+    proceeded: Vec<ProceededRow>,
+    /// Selected intents that are finished work waiting on a person.
+    waiting: HashMap<String, WaitingOnHuman>,
     as_of_event: i64,
 }
 
@@ -441,9 +456,11 @@ impl Record {
 
         let mut dismissals = HashMap::new();
         let mut landed = Vec::new();
+        let mut proceeded = Vec::new();
         let mut statement = conn.prepare(
             "SELECT event_type, entity_id, payload_json, created_at FROM events
-             WHERE event_type IN ('conflict.dismissed', 'work.discarded') ORDER BY seq",
+             WHERE event_type IN ('conflict.dismissed', 'work.discarded',
+                                  'intent.proceeded_past_findings') ORDER BY seq",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -475,6 +492,21 @@ impl Record {
                         created_at,
                     },
                 );
+            } else if event_type == "intent.proceeded_past_findings" {
+                proceeded.push(ProceededRow {
+                    intent_id: entity_id,
+                    action: text("action").unwrap_or_default(),
+                    changeset_id: text("changeset_id"),
+                    findings: payload
+                        .get("findings")
+                        .map(|findings| serde_json::from_value(findings.clone()))
+                        .transpose()
+                        .context(
+                            "CORRUPT_STORE: an event's findings are not the JSON Foremerge writes",
+                        )?
+                        .unwrap_or_default(),
+                    created_at,
+                });
             } else if text("disposition").as_deref() == Some("landed") {
                 if let Some(commit) = text("landed_commit") {
                     landed.push(LandedRow {
@@ -589,6 +621,15 @@ impl Record {
         }
         drop(statement);
 
+        let waiting = intents
+            .iter()
+            .filter_map(|intent| {
+                crate::service::waiting_on_human(conn, &intent.id)
+                    .transpose()
+                    .map(|waiting| waiting.map(|waiting| (intent.id.clone(), waiting)))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+
         let as_of_event =
             conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
                 row.get(0)
@@ -607,6 +648,8 @@ impl Record {
             changesets,
             attempts,
             landed,
+            proceeded,
+            waiting,
             as_of_event,
         })
     }
@@ -640,10 +683,17 @@ fn select_intents(conn: &Connection, selection: &Selection) -> Result<HashSet<St
     };
     match selection {
         Selection::Branch(branch) => ids(
-            // The branch an agent registered on, and the branch a ChangeSet
-            // was published from, which also covers an agent that registered
-            // elsewhere and moved.
-            "SELECT i.id FROM intents i JOIN agents a ON a.id = i.agent_id
+            // The branch its publisher registered on, so that a record stays
+            // with the branch the work was planned on when another agent
+            // adopts it, and the branch a ChangeSet was published from, which
+            // also covers an agent that registered elsewhere and moved. Work
+            // that came from another machine has no publication event here, and
+            // cannot be adopted, so its owner published it.
+            "SELECT i.id FROM intents i
+             LEFT JOIN (SELECT entity_id, agent_id, MIN(seq) FROM events
+                        WHERE event_type = 'intent.published' GROUP BY entity_id) p
+               ON p.entity_id = i.id
+             JOIN agents a ON a.id = COALESCE(p.agent_id, i.agent_id)
              WHERE a.git_branch = ?1
              UNION
              SELECT c.intent_id FROM changesets c
@@ -776,13 +826,14 @@ impl Renderer<'_> {
 
     /// A scope as code. The key of an `api` scope is a route, never a path on
     /// this machine, so it is shown as declared.
+    /// A scope, with its key read as what its kind says it is.
     fn scope(&self, scope: &Scope) -> String {
-        let text = scope_text(scope);
-        if scope.kind == "api" {
-            code(&text)
-        } else {
-            self.code(&text)
-        }
+        let key = match scope.kind.as_str() {
+            "api" => self.redact.route(&scope.key),
+            "file" => self.redact.file(&scope.key),
+            _ => self.redact.text(&scope.key),
+        };
+        code(&format!("{}:{key}", scope.kind))
     }
 
     fn render(&self, selection: &Selection) -> String {
@@ -794,8 +845,8 @@ impl Renderer<'_> {
         };
         out.push_str(&format!("# Foremerge coordination record: {subject}\n\n"));
         out.push_str(
-            "Generated by `foremerge export` from the Foremerge ledger. It shows what was \
-             declared, what collided with it, how each finding was assessed or settled, the \
+            "Generated by `foremerge export` from the Foremerge ledger on one machine, which \
+             may not hold work recorded on others. It shows what was declared, what collided with it, how each finding was assessed or settled, the \
              coordination messages about it, what the acceptance gate checked, and the \
              commits recorded. Regenerate it instead of editing it.\n",
         );
@@ -816,8 +867,8 @@ impl Renderer<'_> {
             if let Selection::Branch(branch) = selection {
                 out.push_str(&format!(
                     "No intent in this ledger belongs to branch {}. An intent belongs to the \
-                     branch its agent registered on, and to every branch a ChangeSet for it \
-                     was published from.\n\n",
+                     branch the agent that published it registered on, and to every branch a \
+                     ChangeSet for it was published from.\n\n",
                     code(branch)
                 ));
             }
@@ -880,6 +931,41 @@ impl Renderer<'_> {
             out.push_str(&format!("- Task: {}\n", self.inline(&intent.task)));
             out.push_str(&format!("- Agent: {}\n", self.agent_line(&intent.agent_id)));
             out.push_str(&format!("- Published: {}\n", when(&intent.created_at)));
+            if let Some(waiting) = self.record.waiting.get(&intent.id) {
+                out.push_str(&format!(
+                    "- Waiting on a person since {}:\n",
+                    when(&waiting.since)
+                ));
+                self.quote(out, "  ", &waiting.reason);
+            }
+            for proceeded in self
+                .record
+                .proceeded
+                .iter()
+                .filter(|proceeded| proceeded.intent_id == intent.id)
+            {
+                let what = match (proceeded.action.as_str(), &proceeded.changeset_id) {
+                    ("start_work", _) => "Started work".to_string(),
+                    (_, Some(changeset)) => format!("Accepted {}", code(changeset)),
+                    (_, None) => "Went ahead".to_string(),
+                };
+                let findings: Vec<String> = proceeded
+                    .findings
+                    .iter()
+                    .map(|finding| {
+                        format!(
+                            "{} {}",
+                            single_line(&finding.severity),
+                            code(&finding.conflict_id)
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "- {what} past findings it had not assessed ({}): {}\n",
+                    when(&proceeded.created_at),
+                    findings.join(", ")
+                ));
+            }
             if !intent.depends_on.is_empty() {
                 let dependencies: Vec<String> =
                     intent.depends_on.iter().map(|id| code(id)).collect();
@@ -1189,7 +1275,12 @@ impl Renderer<'_> {
             if let Some(previous) = changeset.supersedes.as_deref() {
                 out.push_str(&format!("- Supersedes: {}\n", code(previous)));
             }
-            self.list(out, "Files", &changeset.files);
+            let files: Vec<String> = changeset
+                .files
+                .iter()
+                .map(|file| self.redact.file(file))
+                .collect();
+            self.list(out, "Files", &files);
             self.list(out, "Symbols", &changeset.symbols);
             self.list(out, "Contracts", &changeset.contracts);
             self.list(out, "Dependencies", &changeset.dependencies);
@@ -1376,10 +1467,6 @@ fn integration_method(provenance: &Value) -> String {
     }
 }
 
-fn scope_text(scope: &Scope) -> String {
-    format!("{}:{}", scope.kind, scope.key)
-}
-
 /// Collapse every run of whitespace, line breaks included, to one space.
 fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1487,155 +1574,284 @@ fn duration(milliseconds: i64) -> String {
 /// Text that names a path outside the repository says so instead.
 const OUTSIDE: &str = "[path outside the repository]";
 
-/// Keeps absolute paths on this machine out of an export.
+/// The methods a route is written after, as in `GET /orders`.
+const HTTP_METHODS: [&str; 9] = [
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT",
+];
+
+/// First components that make a path somebody's file even after an HTTP
+/// method, compared letter for letter: `GET /users/1` is a route.
+const SYSTEM_DIRECTORIES: [&str; 12] = [
+    "Users", "home", "root", "private", "Volumes", "tmp", "var", "etc", "opt", "usr", "mnt",
+    "Library",
+];
+
+/// Schemes whose URLs name a host, not a file on this machine.
+const NETWORK_SCHEMES: [&str; 10] = [
+    "http", "https", "ws", "wss", "ssh", "git", "ftp", "ftps", "sftp", "git+ssh",
+];
+
+/// Keeps absolute paths on an agent's machine out of an export.
 ///
-/// A path under one of the repository's worktrees is shown relative to it. A
-/// Windows drive path is withheld, and so is a Unix path of two or more
-/// components whose first one is, letter for letter, a directory at the root
-/// of this machine (`/Users/...`, `/home/...`, `/tmp/...` and so on). Anything
-/// else that starts with a slash, such as the route in `GET /users/:id` or
-/// `POST /orders`, is not a local path and is kept.
+/// A path under one of the repository's worktrees is shown relative to it.
+/// Every other absolute path is withheld: Unix, home (`~/`), Windows drive and
+/// UNC paths, and URLs of a scheme that is not a network one, such as `file:`.
+/// Whether something is a path is decided from the text alone, never by looking
+/// at this machine's files, so a record reads the same wherever it is exported.
+/// Text that could be a path or something else is withheld. A route is kept
+/// where the text shows it is one: after an HTTP method, with a parameter such
+/// as `/:id`, or as an `api` scope.
 struct Redactor {
     /// Worktree roots, longest first so a nested root wins.
     roots: Vec<String>,
-    /// The names at the root of this machine's filesystem, compared exactly:
-    /// a case-insensitive filesystem would otherwise say `/users` exists.
-    top_level: BTreeSet<String>,
 }
 
 impl Redactor {
     fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut forms = BTreeSet::new();
         for root in roots {
-            let canonical = std::fs::canonicalize(&root).ok();
-            for form in std::iter::once(root).chain(canonical) {
-                let text = form.to_string_lossy();
-                let text = text.trim_end_matches(['/', '\\']);
-                if !text.is_empty() && is_absolute_text(text) {
-                    forms.insert(text.to_string());
-                }
+            let text = root.to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            let text = text.trim_end_matches(['/', '\\']);
+            if !text.starts_with('/') && !is_drive_path(&format!("{text}/")) {
+                continue;
             }
+            forms.insert(text.to_string());
+            // macOS names these directories both ways.
+            let shared = |path: &str| {
+                ["/var/", "/tmp/", "/etc/"]
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+            };
+            match text.strip_prefix("/private") {
+                Some(rest) if shared(rest) => forms.insert(rest.to_string()),
+                None if shared(text) => forms.insert(format!("/private{text}")),
+                _ => false,
+            };
         }
         let mut roots: Vec<String> = forms.into_iter().collect();
         roots.sort_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
-        let top_level = std::fs::read_dir("/")
-            .map(|entries| {
-                entries
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self { roots, top_level }
+        Self { roots }
     }
 
+    /// Prose, a command or a key of no particular kind.
     fn text(&self, value: &str) -> String {
         let mut out = String::with_capacity(value.len());
-        let mut previous: Option<char> = None;
         let mut index = 0;
-        while index < value.len() {
-            let rest = &value[index..];
-            if path_starts(previous, rest) {
-                let end = rest
-                    .find(|character: char| {
-                        character.is_whitespace()
-                            || matches!(
-                                character,
-                                '"' | '\''
-                                    | '`'
-                                    | '('
-                                    | ')'
-                                    | '['
-                                    | ']'
-                                    | '{'
-                                    | '}'
-                                    | '<'
-                                    | '>'
-                                    | ','
-                                    | ';'
-                            )
-                    })
-                    .unwrap_or(rest.len());
-                let token = &rest[..end];
-                let trimmed = token.trim_end_matches(['.', ':', '!', '?']);
-                out.push_str(&self.path(trimmed));
-                out.push_str(&token[trimmed.len()..]);
-                previous = token.chars().last();
-                index += end;
-                continue;
+        while let Some(character) = value[index..].chars().next() {
+            let (before, rest) = value.split_at(index);
+            if path_starts(before, rest) {
+                let token = &rest[..path_length(before, rest)];
+                if !token.is_empty() {
+                    out.push_str(&self.path(before, token));
+                    index += token.len();
+                    continue;
+                }
             }
-            let character = rest.chars().next().expect("index is inside the string");
             out.push(character);
-            previous = Some(character);
             index += character.len_utf8();
         }
         out
     }
 
-    fn path(&self, token: &str) -> String {
+    /// A value that names a file: all of it is the path, spaces included.
+    fn file(&self, value: &str) -> String {
+        if path_starts("", value) {
+            self.relative(value).unwrap_or_else(|| OUTSIDE.to_string())
+        } else {
+            self.text(value)
+        }
+    }
+
+    /// A value that names a route, with or without its method.
+    fn route(&self, value: &str) -> String {
+        if value.starts_with('/') && !in_system_directory(value) {
+            value.to_string()
+        } else {
+            self.text(value)
+        }
+    }
+
+    fn path(&self, before: &str, token: &str) -> String {
         if let Some(relative) = self.relative(token) {
             return relative;
         }
-        // The same directory reached another way, such as `/var` for
-        // `/private/var` on macOS, is still inside the repository.
-        if let Some(relative) = canonical_form(token).and_then(|form| self.relative(&form)) {
-            return relative;
+        // A lone slash, `//` or `/*` names nothing.
+        if !token.chars().any(char::is_alphanumeric) || is_route(before, token) {
+            return token.to_string();
         }
-        if is_drive_path(token) {
-            return OUTSIDE.to_string();
-        }
-        let components: Vec<&str> = token.split('/').filter(|part| !part.is_empty()).collect();
-        if components.len() >= 2 && self.top_level.contains(components[0]) {
-            return OUTSIDE.to_string();
-        }
-        token.to_string()
+        OUTSIDE.to_string()
     }
 
-    /// The token relative to the root it is under, if it is under one.
+    /// The token relative to the root it is under, if it is under one and
+    /// stays there.
     fn relative(&self, token: &str) -> Option<String> {
-        for root in &self.roots {
-            let Some(rest) = token.strip_prefix(root.as_str()) else {
-                continue;
-            };
-            if rest.is_empty() {
-                return Some(".".to_string());
-            }
-            if rest.starts_with(['/', '\\']) {
-                let relative = rest.trim_start_matches(['/', '\\']);
-                return Some(if relative.is_empty() {
-                    ".".to_string()
-                } else {
-                    relative.to_string()
-                });
-            }
-        }
-        None
-    }
-}
-
-/// The path with its longest existing ancestor resolved, which may not exist
-/// itself: a file named in a rationale can have been deleted since.
-fn canonical_form(token: &str) -> Option<String> {
-    let path = Path::new(token);
-    let mut ancestor = path;
-    loop {
-        if let Ok(resolved) = std::fs::canonicalize(ancestor) {
-            let rest = path.strip_prefix(ancestor).ok()?;
-            let joined = if rest.as_os_str().is_empty() {
-                resolved
+        // `file:///repo/a.rs` reaches here as `///repo/a.rs`.
+        let token = match token.strip_prefix("///") {
+            Some(rest) if is_drive_path(rest) => rest,
+            Some(_) => &token[2..],
+            None => token.strip_prefix(r"\\?\").unwrap_or(token),
+        };
+        let rest = self.roots.iter().find_map(|root| {
+            let start = token.get(..root.len())?;
+            let same = if is_drive_path(&format!("{root}/")) {
+                // Windows compares neither case nor the kind of slash.
+                start
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&root.replace('\\', "/"))
             } else {
-                resolved.join(rest)
+                start == root
             };
-            return Some(joined.to_string_lossy().into_owned());
+            let rest = &token[root.len()..];
+            (same && (rest.is_empty() || rest.starts_with(['/', '\\']))).then_some(rest)
+        })?;
+        let rest = rest.trim_start_matches(['/', '\\']);
+        if rest.split(['/', '\\']).any(|part| part == "..") {
+            return None;
         }
-        ancestor = ancestor.parent()?;
+        if rest.is_empty() {
+            return Some(".".to_string());
+        }
+        // A command or a path list can name another path further on.
+        Some(self.text(rest))
     }
 }
 
-fn is_absolute_text(value: &str) -> bool {
-    value.starts_with('/') || is_drive_path(value)
+/// Whether an absolute path begins at `rest`, which follows `before`.
+fn path_starts(before: &str, rest: &str) -> bool {
+    let shaped = rest.starts_with('/')
+        || is_drive_path(rest)
+        || is_unc_path(rest)
+        || is_rooted_path(rest)
+        || is_home_path(rest);
+    if !shaped {
+        return false;
+    }
+    let Some(previous) = before.chars().next_back() else {
+        return true;
+    };
+    if previous == ':' && rest.starts_with("//") {
+        let scheme = before[..before.len() - 1]
+            .rsplit(|character: char| {
+                !character.is_ascii_alphanumeric() && !matches!(character, '+' | '-' | '.')
+            })
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        return !NETWORK_SCHEMES.contains(&scheme.as_str());
+    }
+    // A closing tag, such as `</div>`.
+    if previous == '<' && rest.starts_with('/') {
+        let name = rest[1..].find(|character: char| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '-' | '.' | '_' | ':')
+        });
+        if name.is_some_and(|end| rest[1 + end..].starts_with('>')) {
+            return false;
+        }
+    }
+    // Inside a word, a relative path or a variable, this is only a separator.
+    // `-I/usr/include` is the exception: an option with its value attached.
+    if previous.is_alphanumeric() {
+        let word = before
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        let mut letters = word.chars();
+        return letters.next() == Some('-')
+            && letters
+                .next()
+                .is_some_and(|letter| letter.is_ascii_alphabetic())
+            && letters.next().is_none();
+    }
+    !matches!(
+        previous,
+        '/' | '\\' | '_' | '-' | '.' | '*' | '~' | ')' | ']' | '}' | '%' | '$'
+    )
 }
 
+/// How much of `rest` the path that begins there takes.
+fn path_length(before: &str, rest: &str) -> usize {
+    // Inside quotes it runs to the closing one, so it may hold spaces.
+    if let Some(quote) = before
+        .chars()
+        .next_back()
+        .filter(|character| matches!(character, '"' | '\'' | '`'))
+    {
+        let line = rest.lines().next().unwrap_or_default();
+        if let Some(end) = line.find(quote) {
+            return end;
+        }
+    }
+    let mut open = Vec::new();
+    let mut previous = None;
+    let mut characters = rest.char_indices().peekable();
+    let mut end = rest.len();
+    while let Some((index, character)) = characters.next() {
+        let next = characters.peek().map(|(_, next)| *next);
+        let ends = match character {
+            '(' => {
+                open.push(')');
+                false
+            }
+            '[' => {
+                open.push(']');
+                false
+            }
+            '{' => {
+                open.push('}');
+                false
+            }
+            ')' | ']' | '}' => open.pop() != Some(character),
+            '"' | '`' | '<' | '>' => true,
+            // An apostrophe in a name, as in `/Users/o'brien`.
+            '\'' => {
+                !(previous.is_some_and(char::is_alphanumeric)
+                    && next.is_some_and(char::is_alphanumeric))
+            }
+            // `My\ Project`, as a shell escapes it.
+            character if character.is_whitespace() => previous != Some('\\'),
+            _ => false,
+        };
+        if ends {
+            end = index;
+            break;
+        }
+        previous = Some(character);
+    }
+    rest[..end]
+        .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+        .len()
+}
+
+/// Whether the text shows that `token`, which follows `before`, is a route.
+fn is_route(before: &str, token: &str) -> bool {
+    if !token.starts_with('/') || token.starts_with("//") || in_system_directory(token) {
+        return false;
+    }
+    let parameter = token.split('/').any(|part| {
+        (part.starts_with('{') && part.ends_with('}'))
+            || part
+                .strip_prefix(':')
+                .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+    });
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    let line = line.trim_end_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '"' | '\'' | '`' | '*')
+    });
+    let word = line
+        .rsplit(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .next()
+        .unwrap_or_default();
+    parameter || HTTP_METHODS.contains(&word)
+}
+
+fn in_system_directory(path: &str) -> bool {
+    path.split('/')
+        .find(|part| !part.is_empty())
+        .is_some_and(|first| SYSTEM_DIRECTORIES.contains(&first))
+}
+
+/// `C:\` or `C:/`.
 fn is_drive_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 3
@@ -1644,23 +1860,44 @@ fn is_drive_path(value: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-/// Whether an absolute path begins here: after a boundary, a slash or a drive
-/// letter. `https://host/path` is a URL, not a path.
-fn path_starts(previous: Option<char>, rest: &str) -> bool {
-    let boundary = previous.is_none_or(|character| {
-        character.is_whitespace()
-            || matches!(
-                character,
-                '"' | '\'' | '`' | '(' | '[' | '{' | '<' | '=' | ',' | ':'
-            )
-    });
-    if !boundary {
-        return false;
+/// `\\server\share`, `\\?\C:\`, or either with its backslashes doubled, as
+/// JSON and source code write them.
+fn is_unc_path(value: &str) -> bool {
+    let name = value.trim_start_matches('\\');
+    value.len() - name.len() >= 2
+        && name
+            .find(['\\', '/'])
+            .is_some_and(|end| end > 0 && !name[..end].contains(char::is_whitespace))
+}
+
+/// `\Users\name`: from the root of the current Windows drive.
+fn is_rooted_path(value: &str) -> bool {
+    value.strip_prefix('\\').is_some_and(|rest| {
+        rest.find('\\').is_some_and(|end| {
+            end >= 2
+                && rest[..end]
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || character == '_')
+        })
+    })
+}
+
+/// `~/`, `~name/`, or a variable that holds the home directory.
+fn is_home_path(value: &str) -> bool {
+    if ["$HOME/", "${HOME}/", "%USERPROFILE%\\", "%USERPROFILE%/"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+    {
+        return true;
     }
-    if rest.starts_with('/') {
-        return !(previous == Some(':') && rest.starts_with("//"));
-    }
-    is_drive_path(rest)
+    value.strip_prefix('~').is_some_and(|rest| {
+        rest.find(['/', '\\']).is_some_and(|end| {
+            rest[..end]
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character))
+                && !rest.starts_with(|character: char| character.is_ascii_digit())
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1672,30 +1909,90 @@ mod tests {
     }
 
     #[test]
-    fn paths_inside_a_worktree_become_relative_and_others_are_withheld() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("repo");
-        std::fs::create_dir(&root).unwrap();
-        let redact = Redactor::new([root.clone()]);
-        let inside = format!("edited {}/src/cli.rs.", root.display());
-        assert_eq!(redact.text(&inside), "edited src/cli.rs.");
-        assert_eq!(redact.text(&root.display().to_string()), ".");
-        let sibling = format!("see ({}/other/notes.txt)", temp.path().display());
-        assert_eq!(redact.text(&sibling), format!("see ({OUTSIDE})"));
-        assert_eq!(redact.text(r"C:\Users\someone\x"), OUTSIDE);
+    fn paths_inside_a_worktree_become_relative() {
+        let redact = redactor(&[
+            "/work/repo",
+            "/private/var/wt",
+            "/tmp/clone",
+            r"C:\work\repo",
+        ]);
+        for (text, shown) in [
+            ("edited /work/repo/src/cli.rs.", "edited src/cli.rs."),
+            ("/work/repo", "."),
+            ("/work/repo/", "."),
+            (
+                "see `/work/repo/docs/my notes.md`",
+                "see `docs/my notes.md`",
+            ),
+            ("[x](/work/repo/a.md)", "[x](a.md)"),
+            ("/work/repo/app/(auth)/page.tsx", "app/(auth)/page.tsx"),
+            ("file:///work/repo/a.rs", "file:a.rs"),
+            // macOS names these both ways.
+            ("/var/wt/a.rs and /private/var/wt/b.rs", "a.rs and b.rs"),
+            ("/private/tmp/clone/a.rs", "a.rs"),
+            // Windows compares neither case nor the kind of slash.
+            (r"c:\work\repo\src\a.rs", r"src\a.rs"),
+            ("C:/Work/Repo/src/a.rs", "src/a.rs"),
+            (r"\\?\C:\work\repo\a.rs", "a.rs"),
+        ] {
+            assert_eq!(redact.text(text), shown, "{text}");
+        }
+        assert_eq!(redact.file("/work/repo/my file.rs"), "my file.rs");
     }
 
-    #[cfg(unix)]
+    /// Nothing here depends on what exists on this machine, so the same
+    /// record is withheld the same way wherever it is exported.
     #[test]
-    fn a_path_reached_through_a_symlink_is_still_inside_the_repository() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("repo");
-        std::fs::create_dir(&root).unwrap();
-        let link = temp.path().join("link");
-        std::os::unix::fs::symlink(&root, &link).unwrap();
-        let redact = Redactor::new([root.canonicalize().unwrap()]);
-        let text = format!("see {}/src/deleted.rs", link.display());
-        assert_eq!(redact.text(&text), "see src/deleted.rs");
+    fn paths_outside_the_repository_are_withheld_in_every_form() {
+        let redact = redactor(&["/work/repo"]);
+        for text in [
+            "/Users/someone/secret/x",
+            "/no-such-directory-here/secret/x",
+            "/secret",
+            "wrote /srv/secret/x, then left",
+            "(see /data/secret/x)",
+            "[/data/secret/x](https://example.com)",
+            "--cwd=/data/secret/x",
+            "-I/data/secret/include",
+            "curl -d @/data/secret/x",
+            "cat x >/data/secret/x",
+            "PATH=/usr/bin:/data/secret/bin",
+            "/work/repo/bin:/data/secret/bin",
+            "`/work/repo/run --out /data/secret/x`",
+            "/work/repo/../secret/x",
+            "/work/repository-secret/x",
+            "'/data/a b/secret/x'",
+            r"/data/a\ b/secret/x",
+            "/Users/o'brien/secret/x",
+            "/data/app/(secret)/x",
+            "/data/a,b/secret/x",
+            "file:///data/secret/x",
+            "vscode://file/data/secret/x",
+            "~/secret/x",
+            "~someone/secret/x",
+            "$HOME/secret/x",
+            r"%USERPROFILE%\secret\x",
+            r"C:\Users\someone\secret",
+            "c:/Users/someone/secret",
+            r"\\server\share\secret",
+            r"\\\\server\\share\\secret",
+            "//server/share/secret",
+            r"\\?\C:\secret\x",
+            r"\\?\UNC\server\share\secret",
+            r"\Users\someone\secret",
+            // Not routes, whatever comes before them.
+            "DELETE /Users/someone/secret",
+            "at HEAD /home/someone/secret",
+            "/home/someone/secret/:id",
+        ] {
+            let shown = redact.text(text);
+            assert!(!shown.contains("secret"), "{text} reads {shown}");
+            assert!(shown.contains(OUTSIDE), "{text} reads {shown}");
+        }
+        for file in ["/data/a b/secret x", r"\\server\a b\secret x", "/secret"] {
+            assert_eq!(redact.file(file), OUTSIDE, "{file}");
+        }
+        assert_eq!(redact.route("/Users/someone/secret"), OUTSIDE);
     }
 
     #[test]
@@ -1703,16 +2000,28 @@ mod tests {
         let redact = redactor(&[]);
         for text in [
             "POST /orders",
-            "GET /users/:id/orders",
+            "`GET /users/1/orders`",
+            "GET `/orders`",
+            "**PUT** /orders/1",
+            "GET|POST /orders",
             "GET /v1/status?x=1",
-            "wrote it to /tmp",
+            "/users/:id/orders",
+            "/users/{id}/orders",
             "see https://foremerge.com/docs/protocol",
-            "src/cli.rs and ./tests/e2e.rs",
-            "a/b",
-            "// comment",
+            "ssh://git@example.com/org/repo",
+            "git@github.com:naw103/foremerge.git",
+            "src/cli.rs and ./tests/e2e.rs or ../x",
+            "a/b, 24/7, and/or, n/a, ~2/3 of it",
+            "**/node_modules/** and ${ROOT}/x",
+            "</div> and <br/> and <a.b/>",
+            "// comment, /* another */ and a / b",
+            r"a\b, \n\t and \d+",
         ] {
             assert_eq!(redact.text(text), text, "{text}");
         }
+        assert_eq!(redact.route("/orders"), "/orders");
+        assert_eq!(redact.route("POST /orders"), "POST /orders");
+        assert_eq!(redact.file("src/my file.rs"), "src/my file.rs");
     }
 
     #[test]
