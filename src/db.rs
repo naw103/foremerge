@@ -1720,6 +1720,17 @@ impl Store {
                  )",
                 [],
             )?;
+            // The graph shows each claim's status too, and nothing later
+            // refreshes a claim that is already released.
+            conn.execute(
+                "UPDATE graph_nodes SET data_json = json_set(data_json, '$.status', 'RELEASED')
+                 WHERE kind = 'Claim' AND json_extract(data_json, '$.status') = 'ACTIVE'
+                 AND EXISTS(
+                   SELECT 1 FROM claims c
+                   WHERE c.id = graph_nodes.node_key AND c.status = 'RELEASED'
+                 )",
+                [],
+            )?;
             // Refilled from `intents.scopes_json` by the reprojection below.
             conn.execute("DELETE FROM intent_scopes", [])?;
         }
@@ -5966,6 +5977,14 @@ mod schema_repair_tests {
             "OPEN",
             "2026-01-01T00:00:00Z",
         );
+        for claim in ["clm_dot", "clm_colons"] {
+            conn.execute(
+                "INSERT INTO graph_nodes(id, kind, node_key, label, data_json, created_at)
+                 VALUES('nod_' || ?1, 'Claim', ?1, ?1, '{\"status\":\"ACTIVE\"}', '2026-01-01T00:00:00Z')",
+                [claim],
+            )
+            .expect("show the claim in the graph");
+        }
         conn.execute(
             "UPDATE meta SET value = '9' WHERE key = 'schema_version'",
             [],
@@ -5985,6 +6004,18 @@ mod schema_repair_tests {
             claim_row(&conn, "clm_colons"),
             (method.canonical(), method.precise(), "RELEASED".to_string())
         );
+        // The graph says the same of each (review of 1.0.0).
+        for (claim, status) in [("clm_dot", "ACTIVE"), ("clm_colons", "RELEASED")] {
+            let shown: String = conn
+                .query_row(
+                    "SELECT json_extract(data_json, '$.status') FROM graph_nodes
+                     WHERE kind = 'Claim' AND node_key = ?1",
+                    [claim],
+                    |row| row.get(0),
+                )
+                .expect("read the claim's node");
+            assert_eq!(shown, status, "{claim}");
+        }
         assert_eq!(
             claim_row(&conn, "clm_cart"),
             (

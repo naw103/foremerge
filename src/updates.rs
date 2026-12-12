@@ -943,6 +943,26 @@ fn detection_news(
     Ok((!already_high).then_some(Detection::RoseToHigh))
 }
 
+/// Whether `owner` has itself resolved or dismissed this conflict since the
+/// detection. It knows of the conflict then, and an update saying it was
+/// detected would send it back to one it has just settled: `resolve_conflict`
+/// is often the first call that reads the detection.
+fn settled_later_by(conn: &Connection, event: &RawEvent, owner: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM events
+                 WHERE entity_type = 'Conflict' AND entity_id = ?1 AND seq > ?2
+                 AND event_type IN ('conflict.resolved', 'conflict.dismissed')
+                 AND agent_id = ?3
+             )",
+        )?
+        .query_row(
+            rusqlite::params![event.entity_id, event.seq, owner],
+            |row| row.get(0),
+        )?)
+}
+
 /// A conflict with a subject intent, created by another agent's publish,
 /// claim or check. A redetection is reported only when it says something the
 /// earlier detections did not.
@@ -976,7 +996,7 @@ fn conflict_detected(
         let Some(owner) = subject.owner(party) else {
             continue;
         };
-        if caused_by(event, owner) {
+        if caused_by(event, owner) || settled_later_by(conn, event, owner)? {
             continue;
         }
         let other = parties[1 - index].clone();

@@ -221,6 +221,9 @@ are compared on their last segments:
   `package-lock.json`, or `useMessageSending.js` and
   `usePaneMessageSending.js`, still match; `Knowledge.vue` and
   `Conversation.vue` do not.
+- Names told apart by a number, a single letter or a word outside ASCII are
+  different files and do not match: `chapter-1.md` and `chapter-2.md`, `a.py`
+  and `b.py`, or `日本語.md` and `中文.md`.
 - The same name in two directories is two files and does not match:
   `src/billing/index.ts` and `src/orders/index.ts`, or two copies of one
   `SKILL.md`.

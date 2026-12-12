@@ -221,6 +221,10 @@ pub fn install(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result
                 chain_line(executable)
             );
         }
+        Existing::Ours { text, .. } if is_edited(&text) => bail!(
+            "HOOK_EXISTS: {} was installed by Foremerge and has been edited since, so it is left as it is. To update it, move your own lines elsewhere, delete the file and run `foremerge hooks install` again",
+            path.display()
+        ),
         Existing::Ours { text, executable } if text == script && executable => "unchanged",
         Existing::Ours { .. } => "updated",
         Existing::Absent => "installed",
@@ -240,6 +244,14 @@ pub fn uninstall(cwd: &Path, database: Option<&Path>) -> Result<HookReport> {
     let path = location.hooks_dir.join(HOOK_NAME);
     let mut report = match existing_hook(&path)? {
         Existing::Absent => location.report("absent"),
+        Existing::Ours { text, .. } if is_edited(&text) => {
+            let mut report = location.report("edited");
+            report.warnings.push(format!(
+                "{} was installed by Foremerge and has been edited since, so it was left as it is; delete it, or the lines from `{MARKER}` on that Foremerge wrote, by hand",
+                path.display()
+            ));
+            report
+        }
         Existing::Ours { .. } => {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             location.report("removed")
@@ -273,6 +285,7 @@ pub fn status(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result<
         Existing::Ours {
             executable: false, ..
         } => "not_executable",
+        Existing::Ours { text, .. } if is_edited(&text) => "edited",
         Existing::Ours { text, .. } if text == hook_script(executable) => "installed",
         Existing::Ours { .. } => "outdated",
         Existing::Foreign { chained: true } => "chained",
@@ -290,6 +303,11 @@ pub fn status(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result<
             location.ledger.display(),
             custom.display()
         ));
+    }
+    if state == "edited" {
+        report.warnings.push(
+            "the installed hook has been edited since Foremerge wrote it, so `foremerge hooks install` and `uninstall` leave it alone".to_string(),
+        );
     }
     if state == "outdated" {
         report.warnings.push(
@@ -338,6 +356,23 @@ fn write_hook(hooks_dir: &Path, path: &Path, script: &str) -> Result<()> {
         let _ = std::fs::remove_file(&staging);
         format!("install {}", path.display())
     })
+}
+
+/// Whether a hook Foremerge installed holds anything Foremerge did not write.
+///
+/// Replacing or removing it would then delete someone's lines. Only the line
+/// naming the binary varies between scripts Foremerge wrote. When a release
+/// changes the script, the texts earlier releases wrote belong here too, or
+/// every hook they installed reads as edited.
+fn is_edited(text: &str) -> bool {
+    let without_binary = |script: &str| {
+        script
+            .lines()
+            .filter(|line| !line.starts_with("foremerge='"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    without_binary(text) != without_binary(&hook_script(Path::new("foremerge")))
 }
 
 /// The hook script. It runs the Foremerge binary that installed it, or the

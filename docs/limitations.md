@@ -158,6 +158,12 @@ paths, validation output, and coordination controls; doing so requires an
 explicit authentication, encryption, and network-isolation plan. MCP stdio
 clients inherit the permissions of the process that launches them.
 
+In a partial clone, Git may contact the remote you cloned from while Foremerge
+reads the repository: publishing a ChangeSet, checking a landing or comparing
+versions needs file contents, and Git downloads the ones your clone left out.
+Set `GIT_NO_LAZY_FETCH=1` (Git 2.45 or newer) to forbid that; a command that
+needs missing contents then fails instead.
+
 ## Scale and portability
 
 Foremerge targets small, local agent teams and repository-sized event histories.

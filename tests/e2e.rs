@@ -2431,6 +2431,80 @@ fn updates_of(cwd: &Path, agent: &str, after: Option<&str>, limit: usize) -> Val
     cli_success(cwd, None, args)["data"].clone()
 }
 
+/// Review of 1.0.0: an agent whose first call after a conflict appears is the
+/// one that resolves it was told, with the answer, to act on that conflict.
+/// Control: the other party still hears of the conflict and of its end.
+#[test]
+fn an_agent_is_not_told_of_a_conflict_it_has_already_resolved() {
+    let repo = create_repo();
+    let root = &repo.root;
+    let first = register_test_agent(root, "first");
+    let second = register_test_agent(root, "second");
+    publish_test_intent(root, &first, "one", "Replace it", "symbol:Ledger=replace");
+    let published = cli_success(
+        root,
+        None,
+        [
+            "intent",
+            "publish",
+            "--agent",
+            second.as_str(),
+            "--task",
+            "two",
+            "--summary",
+            "Extend it",
+            "--scope",
+            "symbol:Ledger=extend",
+        ],
+    );
+    let conflict = published["data"]["conflicts"][0]["id"].as_str().unwrap();
+    let mentions = |updates: &Value| {
+        updates["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["conflict_id"] == conflict)
+            .count()
+    };
+    assert_eq!(mentions(&updates_of(root, &first, None, 50)), 1);
+    cli_success(
+        root,
+        None,
+        [
+            "conflicts",
+            "resolve",
+            conflict,
+            "--agent",
+            first.as_str(),
+            "--resolution",
+            "Keep both behind one interface",
+            "--rationale",
+            "Agreed",
+        ],
+    );
+    assert_eq!(mentions(&updates_of(root, &first, None, 50)), 0);
+    assert_eq!(mentions(&updates_of(root, &second, None, 50)), 1);
+}
+
+/// Review of 1.0.0: an unknown status matched nothing, and an empty answer
+/// reads as "nobody is working on this".
+#[test]
+fn filtering_on_a_status_that_does_not_exist_is_refused() {
+    let repo = create_repo();
+    let root = &repo.root;
+    create_active_test_work(root, "worker", "status-filter");
+    for args in [
+        ["work", "query", "--status", "OPEN"],
+        ["conflicts", "list", "--status", "CLOSED"],
+    ] {
+        let refused = cli_failure(root, None, args);
+        assert_eq!(refused["error"]["code"], "INVALID_INPUT", "{refused}");
+    }
+    let found = cli_success(root, None, ["work", "query", "--status", "in_progress"]);
+    assert_eq!(found["data"].as_array().unwrap().len(), 1, "{found}");
+    cli_success(root, None, ["conflicts", "list", "--status", "open"]);
+}
+
 fn kinds(updates: &Value) -> Vec<String> {
     updates["entries"]
         .as_array()
@@ -18051,6 +18125,48 @@ fn the_commit_hook_writes_trailers_git_reads_back() {
     let output = commit(&["-m", "By hand\n\nForemerge-Intent= int_by_hand"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(head_intent_trailers(&root), vec!["int_by_hand".to_string()]);
+}
+
+/// Review of 1.0.0: installing or uninstalling again must not delete lines
+/// someone added to the hook. Control: a hook that differs only in the binary
+/// it names is still updated.
+#[test]
+fn hooks_leave_an_installed_hook_that_was_edited_alone() {
+    let repo = create_repo();
+    let installed = hooks_success(&repo, &["install"]);
+    let hook = PathBuf::from(data_string(&installed, "path"));
+    let written = fs::read_to_string(&hook).expect("read installed hook");
+
+    let edited = written.replace("exit 0\n", "echo mine >> notes.txt\nexit 0\n");
+    assert_ne!(edited, written);
+    fs::write(&hook, &edited).expect("edit the hook");
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "edited", "{status}");
+    let refused = parse_cli_json(&hooks_cli(&repo, &["install"]));
+    assert_eq!(refused["error"]["code"], "HOOK_EXISTS", "{refused}");
+    let kept = hooks_success(&repo, &["uninstall"]);
+    assert_eq!(kept["data"]["state"], "edited", "{kept}");
+    assert_eq!(fs::read_to_string(&hook).expect("read hook"), edited);
+
+    let elsewhere: String = written
+        .lines()
+        .map(|line| {
+            if line.starts_with("foremerge='") {
+                "foremerge='/another/foremerge'\n".to_string()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    assert_ne!(elsewhere, written);
+    fs::write(&hook, elsewhere).expect("name another binary");
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "outdated", "{status}");
+    let updated = hooks_success(&repo, &["install"]);
+    assert_eq!(updated["data"]["state"], "updated", "{updated}");
+    assert_eq!(fs::read_to_string(&hook).expect("read hook"), written);
+    let removed = hooks_success(&repo, &["uninstall"]);
+    assert_eq!(removed["data"]["state"], "removed", "{removed}");
 }
 
 /// Codex review of I-054: one script serves every worktree and reads each
