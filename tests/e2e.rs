@@ -2551,17 +2551,28 @@ fn mcp_agents_get_updates_with_their_calls_and_their_decisions_from_get_intent()
         &[
             initialize_with(json!("2025-11-25")),
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            // A filter is not a caller: asking about alpha's work tells alpha
+            // nothing, so its updates are still there for its own next call.
             call(
-                2,
+                9,
                 "query_work",
                 json!({ "agent_id": fixture.alpha, "open": true }),
+            ),
+            call(
+                2,
+                "check_conflicts",
+                json!({ "agent_id": fixture.alpha, "intent_id": fixture.alpha_intent }),
             ),
             call(
                 3,
-                "query_work",
-                json!({ "agent_id": fixture.alpha, "open": true }),
+                "check_conflicts",
+                json!({ "agent_id": fixture.alpha, "intent_id": fixture.alpha_intent }),
             ),
-            call(4, "query_work", json!({ "agent_id": fixture.bystander })),
+            call(
+                4,
+                "check_conflicts",
+                json!({ "agent_id": fixture.bystander, "intent_id": fixture.alpha_intent }),
+            ),
             call(
                 5,
                 "read_updates",
@@ -2590,7 +2601,10 @@ fn mcp_agents_get_updates_with_their_calls_and_their_decisions_from_get_intent()
     let attached = content[1]["text"].as_str().unwrap();
     assert!(attached.contains(&fixture.conflict), "{attached}");
     assert!(attached.contains(&fixture.message), "{attached}");
-    let listed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    let filtered = result(9);
+    let filtered = filtered["content"].as_array().unwrap();
+    assert_eq!(filtered.len(), 1, "a filter delivers nothing: {filtered:?}");
+    let listed: Value = serde_json::from_str(filtered[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(
         listed.as_array().unwrap().len(),
         1,
@@ -2641,6 +2655,489 @@ fn mcp_agents_get_updates_with_their_calls_and_their_decisions_from_get_intent()
         "{received}"
     );
     assert!(received.get("assessments").is_none(), "{received}");
+}
+
+/// Make one intent read as stopped work: its agent went quiet long ago.
+fn stop_test_work(database: &Path, intent_id: &str) {
+    let long_ago = "2020-01-01T00:00:00+00:00";
+    let conn = Connection::open(database).expect("open ledger");
+    for sql in [
+        "UPDATE agents SET last_seen_at = ?1 WHERE id = (SELECT agent_id FROM intents WHERE id = ?2)",
+        "UPDATE intents SET updated_at = ?1 WHERE id = ?2",
+        "UPDATE claims SET created_at = ?1, lease_expires_at = ?1 WHERE intent_id = ?2",
+    ] {
+        conn.execute(sql, params![long_ago, intent_id])
+            .expect("backdate the intent's activity");
+    }
+}
+
+/// Codex review of I-019: below HIGH, an overlap with stopped work is not
+/// stored as a conflict, so the declared scopes are the only thing that says
+/// the stopped owner's plan was overtaken. It still hears that the work was
+/// accepted and landed. Controls: a bystander on other scopes hears nothing,
+/// and neither does an overlapping intent published after the landing.
+#[test]
+fn landings_reach_stopped_overlapping_work_that_has_no_recorded_conflict() {
+    let repo = create_repo();
+    let database = database_from_doctor(&repo.root);
+    let stopped = register_test_agent(&repo.root, "stopped");
+    let stopped_intent = publish_test_intent(
+        &repo.root,
+        &stopped,
+        "timing",
+        "Time appends",
+        "symbol:Ledger::append=modify",
+    );
+    let bystander = register_test_agent(&repo.root, "bystander");
+    publish_test_intent(
+        &repo.root,
+        &bystander,
+        "docs",
+        "Document setup",
+        "file:docs/setup.md=modify",
+    );
+    stop_test_work(&database, &stopped_intent);
+    let lander = register_test_agent(&repo.root, "lander");
+    let landed_intent = publish_test_intent(
+        &repo.root,
+        &lander,
+        "batching",
+        "Batch appends",
+        "symbol:Ledger::append=modify",
+    );
+    let recorded: i64 = Connection::open(&database)
+        .expect("open ledger")
+        .query_row("SELECT COUNT(*) FROM conflicts", [], |row| row.get(0))
+        .expect("count conflicts");
+    assert_eq!(recorded, 0, "this overlap leaves no conflict row");
+    claim_test_scope(&repo.root, &lander, &landed_intent, "symbol:Ledger::append");
+    start_test_work(&repo.root, &lander, &landed_intent);
+    let changeset = publish_test_revision(&repo.root, &lander, &landed_intent, "Batch appends");
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "accept",
+            changeset.as_str(),
+            "--allow-unverified",
+            "--override-reason",
+            "fixture has no checks",
+        ],
+    );
+    cli_success(
+        &repo.root,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset.as_str(),
+            "--git-ref",
+            "HEAD",
+        ],
+    );
+    let late = register_test_agent(&repo.root, "late");
+    publish_test_intent(
+        &repo.root,
+        &late,
+        "later",
+        "Rename append",
+        "symbol:Ledger::append=modify",
+    );
+
+    let told = updates_of(&repo.root, &stopped, None, 50);
+    assert_eq!(
+        kinds(&told),
+        ["related_accepted", "related_landed"],
+        "{told}"
+    );
+    for entry in told["entries"].as_array().unwrap() {
+        assert_eq!(entry["intent_id"], stopped_intent.as_str(), "{entry}");
+        assert_eq!(entry["other_intent_id"], landed_intent.as_str(), "{entry}");
+        assert!(entry["commit"].is_string(), "{entry}");
+    }
+    assert!(
+        told["entries"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("has not landed yet"),
+        "{told}"
+    );
+    for unaffected in [&bystander, &late] {
+        let told = updates_of(&repo.root, unaffected, None, 50);
+        assert_eq!(kinds(&told), Vec::<String>::new(), "{told}");
+    }
+}
+
+/// Codex review of I-071: one event can concern many intents. A page never
+/// holds more than its limit, and reading on returns every one of them, once.
+#[test]
+fn a_page_never_exceeds_its_limit_even_inside_one_event() {
+    let repo = create_repo();
+    let root = &repo.root;
+    let base_owner = register_test_agent(root, "base-owner");
+    let base = publish_test_intent(
+        root,
+        &base_owner,
+        "base",
+        "Split the ledger",
+        "file:src/base.rs=modify",
+    );
+    let dependent = register_test_agent(root, "dependent");
+    let mut expected = (0..12)
+        .map(|index| {
+            let published = cli_success(
+                root,
+                None,
+                vec![
+                    "intent".to_string(),
+                    "publish".to_string(),
+                    "--agent".to_string(),
+                    dependent.clone(),
+                    "--task".to_string(),
+                    format!("part-{index}"),
+                    "--summary".to_string(),
+                    format!("Build on the split, part {index}"),
+                    "--scope".to_string(),
+                    format!("file:src/part_{index}.rs=modify"),
+                    "--depends-on".to_string(),
+                    base.clone(),
+                ],
+            );
+            published["data"]["intent"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    discard_test_work(root, &base_owner, &base);
+
+    for limit in [1, 5, 12] {
+        let mut read = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = updates_of(root, &dependent, after.as_deref(), limit);
+            let entries = page["entries"].as_array().unwrap();
+            assert!(entries.len() <= limit, "limit {limit}: {page}");
+            for entry in entries {
+                assert_eq!(entry["kind"], "related_discarded", "{entry}");
+                read.push(entry["intent_id"].as_str().unwrap().to_string());
+            }
+            after = Some(page["next_cursor"].as_str().unwrap().to_string());
+            if page["more"] == false {
+                break;
+            }
+            assert!(!entries.is_empty(), "more without progress: {page}");
+        }
+        read.sort();
+        assert_eq!(read, expected, "limit {limit}");
+    }
+}
+
+/// Codex review of I-071: a cursor is a place in one ledger, for one set of
+/// agents. Anywhere else it is refused, rather than read as an empty page
+/// that hides what came before it.
+#[test]
+fn a_cursor_from_another_agent_or_ledger_is_refused() {
+    let fixture = updates_fixture();
+    let root = &fixture.repo.root;
+    let refused = |cwd: &Path, agent: &str, after: &str| {
+        let error = cli_failure(cwd, None, ["updates", "--agent", agent, "--after", after]);
+        assert_eq!(error["error"]["code"], "INVALID_INPUT", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("without after"),
+            "{error}"
+        );
+    };
+    let page = updates_of(root, &fixture.alpha, None, 50);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    refused(root, &fixture.bystander, cursor);
+
+    let elsewhere = create_repo();
+    let other = register_test_agent(&elsewhere.root, "alpha");
+    for index in 0..40 {
+        publish_test_intent(
+            &elsewhere.root,
+            &other,
+            &format!("task-{index}"),
+            "Fill the log past the cursor's number",
+            &format!("file:src/{index}.rs=modify"),
+        );
+    }
+    refused(&elsewhere.root, &other, cursor);
+
+    // The same agent in the same ledger, rolled back to before the cursor as
+    // a restore from a backup does.
+    let database = database_from_doctor(root);
+    let backup = fixture.repo.temp.path().join("backup.sqlite3");
+    Connection::open(&database)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+    publish_test_intent(
+        root,
+        &fixture.alpha,
+        "after-backup",
+        "Work the backup does not have",
+        "file:src/later.rs=modify",
+    );
+    let newer = updates_of(root, &fixture.alpha, None, 50);
+    let newer = newer["next_cursor"].as_str().unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", database.display()));
+    }
+    fs::copy(&backup, &database).unwrap();
+    refused(root, &fixture.alpha, newer);
+    assert_eq!(
+        updates_of(root, &fixture.alpha, Some(cursor), 50)["entries"],
+        json!([]),
+        "a place from before the backup still holds"
+    );
+}
+
+/// Codex review of I-071: detection never reopens a settled conflict, so the
+/// feed must not say it did. It says the conflict was seen again and that the
+/// decision stands, once, and not at every renewed claim after that.
+#[test]
+fn a_settled_conflict_seen_again_is_not_called_reopened() {
+    let repo = create_repo();
+    let root = &repo.root;
+    let first = register_test_agent(root, "first");
+    let second = register_test_agent(root, "second");
+    let scope = "file:src/shared.rs";
+    let publish = |agent: &str, task: &str| {
+        publish_test_intent(
+            root,
+            agent,
+            task,
+            "Edit the file",
+            &format!("{scope}=modify"),
+        )
+    };
+    let mine = publish(&first, "mine");
+    let theirs = publish(&second, "theirs");
+    claim_test_scope(root, &first, &mine, scope);
+    let warned = claim_test_scope(root, &second, &theirs, scope);
+    let conflict = warned["data"]["warnings"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the second claim overlaps: {warned}"))
+        .to_string();
+    cli_success(
+        root,
+        None,
+        [
+            "conflicts",
+            "resolve",
+            conflict.as_str(),
+            "--agent",
+            first.as_str(),
+            "--resolution",
+            "split",
+            "--rationale",
+            "different halves of the file",
+        ],
+    );
+    let settled = updates_of(root, &first, None, 50);
+    let cursor = settled["next_cursor"].as_str().unwrap();
+    claim_test_scope(root, &second, &theirs, scope);
+    claim_test_scope(root, &second, &theirs, scope);
+
+    let seen = updates_of(root, &first, Some(cursor), 50);
+    assert_eq!(kinds(&seen), ["conflict"], "once, not per renewal: {seen}");
+    let entry = &seen["entries"][0];
+    assert_eq!(entry["conflict_id"], conflict.as_str());
+    assert_eq!(entry["status"], "RESOLVED", "{entry}");
+    let summary = entry["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("seen again") && summary.contains("still stands"),
+        "{summary}"
+    );
+    assert!(!summary.contains("reopened"), "{summary}");
+    let stored: String = Connection::open(database_from_doctor(root))
+        .unwrap()
+        .query_row(
+            "SELECT status FROM conflicts WHERE id = ?1",
+            [&conflict],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "RESOLVED");
+}
+
+/// Codex review of I-071: a person's action on one of an agent's intents is
+/// news to that agent about its others. Control: when the agent does the same
+/// itself, it is not told.
+#[test]
+fn a_person_discarding_a_dependency_is_reported_to_the_agent_that_owns_both() {
+    let repo = create_repo();
+    let root = &repo.root;
+    let owner = register_test_agent(root, "owner");
+    let publish_pair = |name: &str| {
+        let base = publish_test_intent(
+            root,
+            &owner,
+            &format!("{name}-base"),
+            &format!("Lay the {name} groundwork"),
+            &format!("file:src/{name}_base.rs=modify"),
+        );
+        let published = cli_success(
+            root,
+            None,
+            vec![
+                "intent".to_string(),
+                "publish".to_string(),
+                "--agent".to_string(),
+                owner.clone(),
+                "--task".to_string(),
+                format!("{name}-top"),
+                "--summary".to_string(),
+                format!("Build on the {name} groundwork"),
+                "--scope".to_string(),
+                format!("file:src/{name}_top.rs=modify"),
+                "--depends-on".to_string(),
+                base.clone(),
+            ],
+        );
+        let top = published["data"]["intent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (base, top)
+    };
+    let (by_person, waiting) = publish_pair("person");
+    let (by_agent, _) = publish_pair("agent");
+    discard_test_work(root, &owner, &by_agent);
+    cli_success(
+        root,
+        None,
+        [
+            "work",
+            "discard",
+            by_person.as_str(),
+            "--human",
+            "--reason",
+            "the groundwork is cancelled",
+        ],
+    );
+    let told = updates_of(root, &owner, None, 50);
+    assert_eq!(kinds(&told), ["related_discarded"], "{told}");
+    let entry = &told["entries"][0];
+    assert_eq!(entry["intent_id"], waiting.as_str(), "{entry}");
+    assert_eq!(entry["other_intent_id"], by_person.as_str(), "{entry}");
+    assert_eq!(entry["text"], "the groundwork is cancelled", "{entry}");
+    assert!(
+        entry["summary"].as_str().unwrap().contains("an operator"),
+        "{entry}"
+    );
+}
+
+/// Codex review of I-071: one session keeps its place per agent, so moving to
+/// another repository shows what happened there, coming back repeats nothing,
+/// and an agent that joins the worktree later is read for from its start.
+#[cfg(unix)]
+#[test]
+fn the_edit_hook_keeps_its_place_in_every_repository_a_session_edits() {
+    let markers = tempfile::tempdir().expect("create a marker directory");
+    let build = foremerge_bin()
+        .parent()
+        .expect("the build directory")
+        .to_path_buf();
+    let with_build: Vec<PathBuf> = std::iter::once(build)
+        .chain(path_without_foremerge())
+        .collect();
+    let send = |root: &Path, from: &str, to: &str, words: &str| {
+        cli_success(
+            root,
+            None,
+            [
+                "coordinate",
+                "send",
+                "--from",
+                from,
+                "--to",
+                to,
+                "--message",
+                words,
+            ],
+        );
+    };
+    let edit = |root: &Path| -> String {
+        let output = run_edit_hook(
+            &write_hook_input("moving-session", root),
+            &with_build,
+            markers.path(),
+            &[
+                ("FOREMERGE_UPDATES_INTERVAL", "0"),
+                ("FOREMERGE_EDIT_REMINDER", "off"),
+            ],
+        );
+        String::from_utf8(output.stdout).expect("hook output")
+    };
+    let here = create_repo();
+    let there = create_repo();
+    let mut agents = Vec::new();
+    for (repo, words) in [(&here, "news from here"), (&there, "news from there")] {
+        let alpha = register_test_agent(&repo.root, "alpha");
+        let beta = register_test_agent(&repo.root, "beta");
+        send(&repo.root, &beta, &alpha, words);
+        agents.push((alpha, beta));
+    }
+    let first = edit(&here.root);
+    assert!(first.contains("news from here"), "{first}");
+    assert!(
+        first.contains(&format!("For alpha ({})", agents[0].0)),
+        "each line names whom it is for: {first}"
+    );
+    let moved = edit(&there.root);
+    assert!(moved.contains("news from there"), "{moved}");
+    assert!(!moved.contains("news from here"), "{moved}");
+    assert_eq!(edit(&here.root), "", "nothing is repeated on the way back");
+
+    // Registered, and written to, before the session's last read here.
+    let late = register_test_agent(&here.root, "late");
+    send(&here.root, &agents[0].1, &late, "welcome, late one");
+    Connection::open(database_from_doctor(&here.root))
+        .unwrap()
+        .execute(
+            "UPDATE agents SET last_seen_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+            [&late],
+        )
+        .unwrap();
+    send(&here.root, &agents[0].1, &agents[0].0, "one more for alpha");
+    let without_late = edit(&here.root);
+    assert!(
+        without_late.contains("one more for alpha"),
+        "{without_late}"
+    );
+    assert!(
+        !without_late.contains("welcome, late one"),
+        "{without_late}"
+    );
+    publish_test_intent(
+        &here.root,
+        &late,
+        "late-work",
+        "Come back",
+        "file:src/late.rs=modify",
+    );
+    let back = edit(&here.root);
+    assert!(
+        back.contains("welcome, late one"),
+        "an agent that comes back has missed nothing: {back}"
+    );
+    assert!(!back.contains("one more for alpha"), "{back}");
+
+    // The probe for this user's id leaves nothing behind.
+    let left = fs::read_dir(markers.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".foremerge-hook-"))
+        .collect::<Vec<_>>();
+    assert_eq!(left, Vec::<String>::new());
 }
 
 /// One open intent behind fifty discarded ones: the default query returns the
@@ -2742,7 +3239,7 @@ fn updates_report_overridden_conflicts_and_related_work_landing() {
     let landed = updates_of(&repo.root, &alpha, start["next_cursor"].as_str(), 50);
     assert_eq!(
         kinds(&landed),
-        ["conflict_settled", "related_landed", "related_landed"],
+        ["conflict_settled", "related_accepted", "related_landed"],
         "{landed}"
     );
     let entries = landed["entries"].as_array().unwrap();
@@ -7035,7 +7532,14 @@ fn finished_work_can_be_marked_as_waiting_and_resumed_from_the_cli() {
         text.contains("PROVISIONAL (1, 1 waiting on a human)"),
         "{text}"
     );
-    assert!(text.contains("[waiting on a human for 0m]"), "{text}");
+    // Minutes, not "0m": a loaded machine can take more than one to get here.
+    assert!(
+        text.split("[waiting on a human for ")
+            .nth(1)
+            .and_then(|rest| rest.split_once("m]"))
+            .is_some_and(|(minutes, _)| minutes.parse::<u32>().is_ok()),
+        "{text}"
+    );
     assert!(text.contains("review of pull request 61"), "{text}");
 
     let resumed = cli_success(

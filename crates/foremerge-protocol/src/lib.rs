@@ -945,7 +945,7 @@ pub struct Updates {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UpdateEntry {
     /// `conflict`, `conflict_settled`, `message`, `assessed`,
-    /// `related_landed`, `related_discarded` or `adopted`.
+    /// `related_accepted`, `related_landed`, `related_discarded` or `adopted`.
     pub kind: String,
     pub at: String,
     pub event_id: String,
@@ -975,7 +975,9 @@ pub struct UpdateEntry {
     pub conflict_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Scope>,
-    /// For `conflict_settled`: RESOLVED, DISMISSED or OVERRIDDEN.
+    /// For `conflict_settled`: RESOLVED, DISMISSED or OVERRIDDEN. For a
+    /// `conflict` seen again after it was settled: that same decision, which
+    /// still stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// The words someone wrote: a message, an assessment's or resolution's
@@ -987,7 +989,8 @@ pub struct UpdateEntry {
     pub verdict: Option<AssessmentVerdict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<AssessmentAction>,
-    /// For `related_landed`: the accepted or integration commit.
+    /// For `related_accepted`, the accepted commit, which has not landed; for
+    /// `related_landed`, the commit it landed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// One sentence saying what changed, for a person or a context window.

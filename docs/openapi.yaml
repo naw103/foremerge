@@ -98,7 +98,11 @@ paths:
         in the same transaction as every section. wait_cycles lists open
         intents that are each waiting on the other, through waiting
         assessments, with wait_cycles_omitted past the limit; see
-        docs/conflict-detection.md#wait-cycles.
+        docs/conflict-detection.md#wait-cycles. proceeded_past_findings lists
+        open work that started or was accepted past a finding with no
+        assessment recorded of the other intent, with
+        proceeded_past_findings_omitted past the limit; see
+        docs/protocol.md#notices.
       responses:
         "200":
           $ref: "#/components/responses/Success"
@@ -154,7 +158,9 @@ paths:
         The response data is the updated intent and includes an
         open_conflicts snapshot (count and ids of OPEN or COORDINATING
         conflicts touching it, and as_of_event, the ledger event seq they
-        were read at) captured at the transition.
+        were read at) captured at the transition. warnings, omitted when
+        empty, names each open finding whose other intent has no recorded
+        assessment. It never refuses the transition.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       requestBody:
@@ -321,7 +327,9 @@ paths:
         - $ref: "#/components/parameters/AgentId"
         - name: after
           in: query
-          description: A next_cursor from an earlier read. Omit to read from the agent's registration.
+          description: >-
+            A next_cursor from an earlier read for this agent in this ledger.
+            Omit to read from the agent's registration.
           schema:
             type: string
         - name: limit
@@ -638,6 +646,10 @@ paths:
     post:
       operationId: acceptChangeSet
       summary: Apply validation, freshness, dependency, conflict, and Git gates
+      description: >-
+        The response data is the accepted ChangeSet. warnings, omitted when
+        empty, names each finding that was open with no recorded assessment of
+        the other intent. It changes no gate.
       parameters:
         - $ref: "#/components/parameters/ChangeSetId"
       requestBody:
@@ -939,7 +951,9 @@ components:
           items: { $ref: "#/components/schemas/UpdateEntry" }
         next_cursor:
           type: string
-          description: Opaque. Pass back as after to read on.
+          description: >-
+            Opaque. Pass back as after to read on. It is a place in this ledger
+            for this agent; anywhere else it is refused with INVALID_INPUT.
         more:
           type: boolean
           description: True when the read stopped at limit or its scan bound.
@@ -949,7 +963,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [conflict, conflict_settled, message, assessed, related_landed, related_discarded, adopted]
+          enum: [conflict, conflict_settled, message, assessed, related_accepted, related_landed, related_discarded, adopted]
         at: { type: string }
         event_id: { type: string }
         agent_id:
@@ -967,6 +981,9 @@ components:
         status:
           type: string
           enum: [RESOLVED, DISMISSED, OVERRIDDEN]
+          description: >-
+            How a conflict was settled. On a conflict entry it is set when a
+            settled conflict was seen again, and that decision still stands.
         text:
           type: string
           description: Words someone wrote, such as a message or a rationale.
@@ -976,7 +993,11 @@ components:
         action:
           type: string
           enum: [proceeding, rescoping, waiting, abandoning]
-        commit: { type: string }
+        commit:
+          type: string
+          description: >-
+            For related_accepted the accepted commit, which has not landed yet;
+            for related_landed the commit the work landed in.
         summary: { type: string }
     RegisterAgentRequest:
       type: object

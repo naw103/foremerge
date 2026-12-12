@@ -202,13 +202,16 @@ context, each only when there is something to say:
   other agent. When some agent has, it says that another agent's intent does
   not cover this session's or this subagent's work, because Foremerge cannot
   tell which agent a session is.
-- **Updates**: what other agents changed around this worktree's open work
-  since the last edit, such as a HIGH conflict their publish created, a
-  message, a conflict of yours they resolved, or related work they landed or
-  dropped. It reads them with `foremerge updates` (see
+- **Updates**: what changed around the open work of every live agent in this
+  worktree since the last edit, such as a HIGH conflict another agent's publish
+  created, a message, a conflict they resolved, or related work they landed or
+  dropped. Each line names the agent it is for, because the hook cannot tell
+  which of them is editing. It reads them with `foremerge updates` (see
   [Updates](protocol.md#updates)) at most once every
   `FOREMERGE_UPDATES_INTERVAL` seconds (default 15) per session and per
-  subagent, and keeps its place between edits.
+  subagent, and keeps its place for each agent between edits, also when the
+  session moves between repositories. It shows at most 8 entries and counts the
+  rest.
 
 Both read the ledger read-only and never create or migrate one. A linked
 worktree and the main checkout are different worktrees, and an agent

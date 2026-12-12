@@ -692,12 +692,13 @@ updates:
 
 ```bash
 fm_curl --get "$FOREMERGE_URL/v1/agents/agt_PAYPAL/updates" \
-  --data-urlencode 'after=u1.2401' \
+  --data-urlencode 'after=u1.2401.5b0e8c41d7f2' \
   --data-urlencode 'limit=50' | jq .
 ```
 
 It returns `{entries, next_cursor, more}`; pass `next_cursor` back as `after`
-to read on. Unknown query parameters are refused. See
+to read on. A cursor from another agent or ledger, or from before a reset or
+restore, is refused with `INVALID_INPUT`. Unknown query parameters are refused. See
 [Updates](protocol.md#updates) for the entry kinds.
 
 ## Events

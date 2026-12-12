@@ -247,30 +247,36 @@ changes when they are called out here with a migration note.
   and the defect never reached the issue tracker.
 - The skill tells agents to offer their user that link, and not to file the
   issue themselves.
-- The Claude Code plugin reminds an agent that edits with no active intent.
-  Detection only sees declared work, and an agent that skips declaring hides
-  its work from everyone else: on Oct 24 one Claude session did, briefed
 - Agents now hear what other agents change around their work without
   polling. `read_updates` (MCP), `GET /v1/agents/{id}/updates` and
   `foremerge updates` read, from the event log after a cursor, what others
   did around an agent's open intents: a conflict their publish or claim
   created with it, a message, a conflict of its own they resolved or
-  dismissed (either party can resolve alone over MCP), their assessment of
-  it, related work accepted, landed or discarded, and adoption of its intent.
-  It leaves out the agent's own actions, writes nothing, and pages with an
-  opaque `next_cursor`. Over MCP the entries an agent has not yet been shown
-  in the session also arrive as a second text block on every successful call
-  that names its `agent_id`; the result's own block and `structuredContent`
-  are unchanged. No schema change.
+  dismissed (either party can resolve alone over MCP), a settled conflict
+  seen again, an open one that rises to HIGH, their assessment of it, related
+  work accepted, landed or discarded, and adoption of its intent. Related
+  covers a recorded conflict, a `depends_on` either way, and overlapping
+  declared scopes, which below HIGH are not recorded against stopped work.
+  "Accepted" and "landed" are separate entries, because accepted work has not
+  reached the trunk. It leaves out the agent's own actions but not what a
+  person did to one of its intents, and it writes nothing. A page never holds
+  more than its limit, and its opaque `next_cursor` is refused in another
+  ledger, in one that was reset or restored, and for another agent, instead
+  of skipping what came before. Over MCP the entries an agent has not yet
+  been shown in the session also arrive as a second text block on every
+  successful call it makes with its `agent_id`; the result's own block and
+  `structuredContent` are unchanged. No schema change.
 - The Claude Code plugin ships a `PreToolUse` hook on `Edit`, `Write`,
   `MultiEdit` and `NotebookEdit`, which also runs for subagents, through the
   new `foremerge hook edit`. It reminds each session and each subagent once
   to register its own agent and publish its own intent, worded for whether
   the worktree already has declared work, since another agent's intent never
-  covers yours: on Oct 24 a Claude session that skipped declaring briefed
-  subagents that never heard of Foremerge, and an issue was implemented twice
-  in parallel. It also shows what other agents changed around the worktree's
-  open work since the last edit, at most once every 15 seconds. It reads the
+  covers yours: a session that skips declaring hides its own work and its
+  subagents' from everyone else. It also shows what changed around the open
+  work of each agent in the worktree since the last edit, naming the agent
+  each line is for, at most once every 15 seconds. It keeps its place for
+  each agent, so a session that moves between repositories misses and repeats
+  nothing. It reads the
   hook input as JSON, so paths with quotes, backslashes or `\u` escapes are
   read exactly. It never blocks the edit: it makes no permission decision,
   exits 0 on every path, and stays silent without `foremerge` on `PATH`, in a
@@ -295,7 +301,9 @@ changes when they are called out here with a migration note.
   conflicts gated acceptance, so an agent that saw a MEDIUM overlap, skipped
   the assessment and accepted its work left no trace of that. Nothing is
   refused: every gate decides exactly as before, and a refused call records
-  nothing.
+  nothing. One assessment of the other intent covers every finding between
+  the two, so an entry means no assessment was recorded, not that each
+  finding was weighed.
 - If that record cannot be written, the transition still goes ahead and
   the response's `warnings` says what was not recorded.
 

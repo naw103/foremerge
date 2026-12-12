@@ -6,6 +6,7 @@ use crate::{Foremerge, Store, checks, cloud, exclusions, integrations, ledger, m
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -1795,15 +1796,25 @@ fn private_marker_directory() -> Option<PathBuf> {
     let base = std::env::temp_dir();
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        // The uid of this process, read safely from a file it creates.
-        let probe = base.join(format!(".foremerge-hook-{}", std::process::id()));
-        let uid = fs::File::create(&probe)
-            .and_then(|_| fs::metadata(&probe))
-            .map(|metadata| metadata.uid())
-            .ok();
-        let _ = fs::remove_file(&probe);
-        let uid = uid?;
+        // The uid of this process, read from a file it creates. Anyone can
+        // write to the shared temporary directory, so the name cannot be
+        // guessed, and `create_new` refuses a path that exists, links
+        // included, instead of truncating what is there. The answer comes from
+        // the open file, not from a second look at the path.
+        let probe = base.join(format!(".foremerge-hook-{}", uuid::Uuid::new_v4().simple()));
+        let uid = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+            .ok()
+            .map(|file| {
+                let uid = file.metadata().map(|metadata| metadata.uid()).ok();
+                let _ = fs::remove_file(&probe);
+                uid
+            })??;
         let directory = base.join(format!("foremerge-edit-hook-{uid}"));
         let _ = fs::DirBuilder::new().mode(0o700).create(&directory);
         let metadata = fs::symlink_metadata(&directory).ok()?;
@@ -1891,45 +1902,25 @@ fn edit_hook(input: &str, process_cwd: &Path, database: Option<&Path>) -> Option
             .unwrap_or(15);
         let now = chrono::Utc::now().timestamp();
         let state = markers.join(format!("{name}.updates"));
-        let previous = fs::read_to_string(&state).unwrap_or_default();
-        let mut fields = previous.split_whitespace();
-        let last = fields
-            .next()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
-        // A damaged position is dropped rather than refused on every edit:
-        // the read then starts again from the agents' registration.
-        let after = fields
-            .next()
-            .filter(|cursor| crate::updates::decode_cursor(cursor).is_ok())
-            .map(str::to_string);
-        if now - last >= interval {
-            let report = updates_report(
-                &cwd,
-                target.as_deref(),
-                database,
-                &[],
-                after.as_deref(),
-                crate::updates::DEFAULT_LIMIT,
-            );
-            // Recorded on failure too, keeping the old position, so a
+        // A damaged file reads as none, and every agent is then read for from
+        // its registration.
+        let mut told: ToldUpdates = fs::read_to_string(&state)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if now - told.checked_at >= interval {
+            told.checked_at = now;
+            // Recorded on failure too, keeping the old positions, so a
             // repository without a ledger is asked once per interval, not on
             // every edit.
-            let position = match &report {
-                Ok(report) => Some(report.updates.next_cursor.clone()),
-                Err(_) => after.clone(),
-            };
-            let staged = markers.join(format!("{name}.updates.{}", std::process::id()));
-            let line = format!("{now} {}\n", position.unwrap_or_default());
-            if fs::write(&staged, line).is_ok() {
-                let _ = fs::rename(&staged, &state);
-            }
-            if let Ok(UpdatesReport {
-                notice: Some(notice),
-                ..
-            }) = report
+            if let Ok(Some(notice)) =
+                hook_updates(&cwd, target.as_deref(), database, &mut told.positions)
             {
                 context.push(notice);
+            }
+            let staged = markers.join(format!("{name}.updates.{}", std::process::id()));
+            if serde_json::to_string(&told).is_ok_and(|line| fs::write(&staged, line).is_ok()) {
+                let _ = fs::rename(&staged, &state);
             }
         }
     }
@@ -1944,6 +1935,59 @@ fn edit_hook(input: &str, process_cwd: &Path, database: Option<&Path>) -> Option
         }
     }))
     .ok()
+}
+
+/// What one session, or one subagent in it, has been told by the edit hook.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ToldUpdates {
+    /// When the hook last looked, whatever it found.
+    checked_at: i64,
+    /// The next_cursor of the last read for each agent, by agent id. Agent ids
+    /// are unique across ledgers, so a session that moves between repositories
+    /// keeps its place in each of them.
+    positions: BTreeMap<String, String>,
+}
+
+/// The most agents whose positions one session keeps. Past it, only those of
+/// the worktree being edited are kept.
+const TOLD_AGENTS_LIMIT: usize = 200;
+
+/// The notice for the agents of the worktree being edited, moving each one's
+/// position past what the notice covers.
+///
+/// Each agent is read for on its own, from its own position. One position for
+/// the whole worktree would skip what had happened to an agent that registered
+/// or came back since the last read.
+fn hook_updates(
+    cwd: &Path,
+    target: Option<&Path>,
+    database: Option<&Path>,
+    positions: &mut BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    let (store, root) = worktree_ledger(cwd, target, database)?;
+    let conn = store.lock()?;
+    let tx = conn.unchecked_transaction()?;
+    let agents = live_worktree_agents(&tx, &root)?;
+    let mut entries = Vec::new();
+    let mut more = false;
+    for agent in &agents {
+        let reader = std::slice::from_ref(agent);
+        // A position the ledger does not know is from before it was reset or
+        // restored.
+        let after = positions
+            .get(agent)
+            .filter(|cursor| crate::updates::cursor_fits(&tx, reader, cursor))
+            .cloned();
+        let updates =
+            crate::updates::collect(&tx, reader, after.as_deref(), crate::updates::DEFAULT_LIMIT)?;
+        more |= updates.more;
+        entries.extend(updates.entries);
+        positions.insert(agent.clone(), updates.next_cursor);
+    }
+    if positions.len() > TOLD_AGENTS_LIMIT {
+        positions.retain(|agent, _| agents.contains(agent));
+    }
+    updates_notice(&tx, &entries, more)
 }
 
 /// The answer to `updates`: the read, and whom it was read for.
@@ -1965,27 +2009,38 @@ struct UpdatesReport {
 /// Lines in a hook notice before the rest are counted instead.
 const NOTICE_LINES: usize = 8;
 
-fn updates_notice(updates: &Updates) -> Option<String> {
-    let urgent = updates
-        .entries
+fn updates_notice(
+    conn: &rusqlite::Connection,
+    entries: &[UpdateEntry],
+    more: bool,
+) -> Result<Option<String>> {
+    let urgent = entries
         .iter()
         .filter(|entry| match entry.kind.as_str() {
             "conflict" => entry.severity.as_deref() == Some("HIGH"),
-            "message" | "conflict_settled" | "related_landed" | "related_discarded" | "adopted" => {
-                true
-            }
+            "message" | "conflict_settled" | "related_accepted" | "related_landed"
+            | "related_discarded" | "adopted" => true,
             _ => false,
         })
         .collect::<Vec<_>>();
     if urgent.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut notice =
-        "Foremerge: other agents changed things around your open work since you last checked:"
+        "Foremerge: other agents changed things around open work in this worktree since you last checked. Each line names the agent whose work it is about; only the lines for your own agent id are yours to act on:"
             .to_string();
     for entry in urgent.iter().take(NOTICE_LINES) {
-        notice.push_str("\n- ");
-        notice.push_str(&entry.summary);
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM agents WHERE id = ?1",
+                [&entry.agent_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_default();
+        notice.push_str(&format!(
+            "\n- For {name} ({}): {}",
+            entry.agent_id, entry.summary
+        ));
         if let Some(words) = &entry.text {
             let words: String = words.chars().take(200).collect();
             notice.push_str(&format!(" \"{words}\""));
@@ -1994,23 +2049,22 @@ fn updates_notice(updates: &Updates) -> Option<String> {
     if urgent.len() > NOTICE_LINES {
         notice.push_str(&format!("\n- and {} more.", urgent.len() - NOTICE_LINES));
     }
-    if updates.more {
+    if more {
         notice.push_str("\nThere are more updates than fit here.");
     }
     notice.push_str(
-        "\nFinish the edit in hand, then read them in full with read_updates and act on any HIGH conflict (check_conflicts, coordinate_with_agent) before editing further. This notice never blocks the edit.",
+        "\nFinish the edit in hand, then read your own in full with read_updates and act on any HIGH conflict (check_conflicts, coordinate_with_agent) before editing further. This notice never blocks the edit.",
     );
-    Some(notice)
+    Ok(Some(notice))
 }
 
-fn updates_report(
+/// The ledger of the worktree holding `path`, or `cwd`, opened read-only, and
+/// that worktree's root.
+fn worktree_ledger(
     cwd: &Path,
     path: Option<&Path>,
     database: Option<&Path>,
-    agent_ids: &[String],
-    after: Option<&str>,
-    limit: usize,
-) -> Result<UpdatesReport> {
+) -> Result<(Store, PathBuf)> {
     let target = match path {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => cwd.join(path),
@@ -2036,31 +2090,48 @@ fn updates_report(
     let store = Store::open_existing_read_only(&database)?;
     store.ensure_current_schema()?;
     crate::service::ensure_ledger_repository(&database, &common_dir)?;
+    Ok((store, root))
+}
+
+/// The agents registered with the worktree at `root` that are still calling
+/// Foremerge, in registration order.
+fn live_worktree_agents(conn: &rusqlite::Connection, root: &Path) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT id, worktree, last_seen_at FROM agents WHERE worktree IS NOT NULL
+         ORDER BY registered_at, id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, worktree, last_seen_at)| {
+            let worktree = PathBuf::from(worktree);
+            worktree.canonicalize().unwrap_or(worktree) == root
+                && !crate::service::is_stale(last_seen_at)
+        })
+        .map(|(id, _, _)| id)
+        .collect())
+}
+
+fn updates_report(
+    cwd: &Path,
+    path: Option<&Path>,
+    database: Option<&Path>,
+    agent_ids: &[String],
+    after: Option<&str>,
+    limit: usize,
+) -> Result<UpdatesReport> {
+    let (store, root) = worktree_ledger(cwd, path, database)?;
     let conn = store.lock()?;
     let (agents, worktree) = if agent_ids.is_empty() {
-        let mut statement = conn.prepare(
-            "SELECT id, worktree, last_seen_at FROM agents WHERE worktree IS NOT NULL
-             ORDER BY registered_at, id",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let live = rows
-            .into_iter()
-            .filter(|(_, worktree, last_seen_at)| {
-                let worktree = PathBuf::from(worktree);
-                worktree.canonicalize().unwrap_or(worktree) == root
-                    && !crate::service::is_stale(last_seen_at)
-            })
-            .map(|(id, _, _)| id)
-            .collect::<Vec<_>>();
-        (live, Some(root))
+        (live_worktree_agents(&conn, &root)?, Some(root))
     } else {
         for agent in agent_ids {
             let known: Option<String> = conn
@@ -2080,8 +2151,8 @@ fn updates_report(
     };
     let tx = conn.unchecked_transaction()?;
     let updates = crate::updates::collect(&tx, &agents, after, limit)?;
+    let notice = updates_notice(&tx, &updates.entries, updates.more)?;
     drop(tx);
-    let notice = updates_notice(&updates);
     Ok(UpdatesReport {
         updates,
         agent_ids: agents,

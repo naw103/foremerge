@@ -95,9 +95,9 @@ something to say:
 
 - once per session and once per subagent, a reminder to register its own
   agent and publish its own intent with `register_agent` and `publish_intent`;
-- what other agents changed around this worktree's open work since the last
-  edit, such as a HIGH conflict, a message, or related work that landed, read
-  at most once every 15 seconds.
+- what changed around the open work of each agent in this worktree since the
+  last edit, such as a HIGH conflict, a message, or related work that landed,
+  read at most once every 15 seconds. Each line names the agent it is for.
 
 It never blocks or fails an edit. It stays silent when `foremerge` is not on
 `PATH`, when the installed release has no `hook edit`, when the repository has

@@ -8165,6 +8165,71 @@ mod tests {
     /// handover leaves behind rather than only its return value. A handover
     /// that completes and leaves the intent reading as stranded under a new
     /// owner, or a graph still naming the old one, has not rescued anything.
+    /// Codex review of I-071: an open conflict first seen below HIGH and then
+    /// seen as HIGH is news to the other party, once. Controls: seeing it
+    /// again at the old severity, or as HIGH a second time, is not.
+    #[test]
+    fn a_conflict_that_rises_to_high_is_an_update_once() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+        };
+        let first = register("first");
+        let second = register("second");
+        for agent in [&first, &second] {
+            service
+                .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    agent_id: agent.id.clone(),
+                    task_id: None,
+                    task: agent.name.clone(),
+                    summary: format!("{} edits the file", agent.name),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("file", "src/shared.rs"),
+                        Operation::Modify,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap();
+        }
+        let known = service.list_conflicts(Some("OPEN")).unwrap().remove(0);
+        assert_eq!(known.severity, "MEDIUM");
+        let reader = std::slice::from_ref(&first.id);
+        let mut cursor = service.read_updates(reader, None, 50).unwrap().next_cursor;
+        let mut see = |severity: &str| {
+            let mut conn = service.store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let again = Conflict {
+                severity: severity.into(),
+                ..known.clone()
+            };
+            persist_conflict(&tx, &again, Some(&second.id)).unwrap();
+            tx.commit().unwrap();
+            drop(conn);
+            let read = service.read_updates(reader, Some(&cursor), 50).unwrap();
+            cursor = read.next_cursor;
+            read.entries
+        };
+        assert!(see("MEDIUM").is_empty());
+        let risen = see("HIGH");
+        assert_eq!(risen.len(), 1, "{risen:?}");
+        assert_eq!(risen[0].conflict_id.as_deref(), Some(known.id.as_str()));
+        assert_eq!(risen[0].severity.as_deref(), Some("HIGH"));
+        assert!(risen[0].summary.contains("now seen as HIGH"), "{risen:?}");
+        assert!(see("HIGH").is_empty());
+    }
+
     /// The previous owner of adopted work hears that it is no longer its own;
     /// the adopter, who did it, hears nothing.
     #[test]

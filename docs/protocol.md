@@ -646,7 +646,7 @@ did itself.
       "summary": "HIGH destructive_vs_additive conflict cfl_... on symbol:Ledger::append detected against your intent int_alpha with int_beta (agent agt_beta)."
     }
   ],
-  "next_cursor": "u1.2401",
+  "next_cursor": "u1.2401.5b0e8c41d7f2",
   "more": false
 }
 ```
@@ -655,42 +655,62 @@ Entry kinds:
 
 | Kind | From | Concerns your intent when |
 | --- | --- | --- |
-| `conflict` | `conflict.detected`, and `conflict.redetected` that reopens a settled conflict | it is a party |
+| `conflict` | `conflict.detected`, and `conflict.redetected` the first time it sees a settled conflict again or an open one as HIGH | it is a party; `status` is set when the conflict was settled, and that decision still stands |
 | `conflict_settled` | `conflict.resolved`, `conflict.dismissed`, `conflict.overridden` | it is a party; `status` says which |
 | `message` | `coordination.sent` | the message is addressed to you |
 | `assessed` | `intent.assessed` | another owner assessed it; `verdict`, `action` and `text` say what they decided |
-| `related_landed` | `changeset.accepted`, `changeset.committed` | it is a party to a conflict with the landed intent, in any status, or either names the other in `depends_on`; `commit` names the commit |
+| `related_accepted` | `changeset.accepted` | it is related to the accepted intent, as below; `commit` is a candidate that has not landed yet |
+| `related_landed` | `changeset.committed`, and `work.discarded` with a `landed_ref` | related in the same way; `commit` is where the work landed |
 | `related_discarded` | `work.discarded` | related in the same way |
 | `adopted` | `intent.adopted` | it was yours and another agent took it over |
 
 Each entry carries the ids involved and a one-sentence `summary`; `text` holds
 any words someone wrote, such as a message or a rationale. A redetection that
-only repeats an open conflict is not reported, so a conflict whose severity
-rises on redetection is not reported again either; `check_conflicts` shows its
-current severity.
+only repeats what an earlier one said is not reported. Detection never reopens
+a settled conflict.
+
+Your intent is related to another when both are parties to a recorded conflict,
+in any status, when either names the other in `depends_on`, or when their
+declared scopes overlap by the comparison `related_work` uses. The last one
+matters for work that had stopped: below HIGH, an overlap with it is not
+recorded as a conflict, so the landing is the only word its owner gets. An
+intent published after the event is left out, because the event was there to be
+read when it was planned.
+
+An agent is not told what it did itself. What a person does to one of its
+intents is reported for its other intents, since the person may have ended work
+they rest on.
 
 Reading changes nothing. The cursor is the caller's: pass `next_cursor` back
 as `after` to read on, and reading twice from one cursor returns the same
 entries. `more` is true when a read stopped at `limit` (default 50, at most
-500) or after examining 5,000 events. Without a cursor the read starts where
-the agent registered. Cursors are opaque strings; compare them only for
-equality. An unknown agent is `NOT_FOUND` and a cursor this server did not
-issue is `INVALID_INPUT`.
+500) or after examining 5,000 events. One event can concern many intents, so a
+page can end inside one and the next page goes on with the rest. Without a
+cursor the read starts where the agent registered. Cursors are opaque strings;
+compare them only for equality. A cursor is a place in one ledger for the
+agents it was read for. In another repository's ledger, in one that was reset
+or restored to before it, or for other agents it is `INVALID_INPUT`; read again
+without `after`. An unknown agent is `NOT_FOUND`.
 
-Agents need not remember to read. Over MCP, every successful tool call that
-names an `agent_id` (or `from_agent_id`) gets the entries that agent has not
-yet been shown in this session as a second text block, after the result's
+Agents need not remember to read. Over MCP, every successful tool call an agent
+makes as itself, with its `agent_id` (or `from_agent_id`), gets the entries
+that agent has not yet been shown in this session as a second text block, after the result's
 own block, which with `structuredContent` stays exactly as before. At most 10
 entries come this way; the block says when there are more. The first such call
 in a session reads from the agent's registration, so after a restart nothing
-is missed.
+is missed. The `agent_id` of `query_work` is a filter that often names someone
+else, so that call delivers nothing and marks nothing as shown.
 
 `foremerge updates` without `--agent` reads for every live agent registered
 with the worktree holding `PATH`. It opens the ledger read-only, never creates
 or migrates one, and adds `agent_ids`, `worktree` and `notice`: the entries
 worth interrupting an agent for (HIGH conflicts, messages, settled conflicts,
-related work landed or discarded, adoption) as text an edit hook can show, or
-null when there are none.
+related work accepted, landed or discarded, adoption) as text an edit hook can
+show, or null when there are none. Each line names the agent it is for. The
+notice lists at most 8 entries, counts the rest, and cuts quoted words at 200
+characters; `read_updates` has them in full. A worktree's agents change as they
+register, stop and come back, so to page, pass the returned `agent_ids` with
+`--agent`.
 
 `foremerge hook edit` is the Claude Code PreToolUse hook the plugin runs
 before Edit, Write, MultiEdit and NotebookEdit. It reads the hook input on
@@ -700,11 +720,15 @@ register its own agent and publish its own intent, worded for whether the
 worktree already has declared work, since another agent's intent never covers
 yours; and the `updates` notice, read at most once every
 `FOREMERGE_UPDATES_INTERVAL` seconds (default 15) from where the session last
-read. It never blocks the edit, always exits 0, and prints nothing on any
+read for each agent, so moving to another repository, or an agent coming back,
+misses and repeats nothing. It shows what concerns every live agent of the
+worktree, a parent's or a subagent's included, because it cannot tell which one
+is editing. It never blocks the edit, always exits 0, and prints nothing on any
 error. `FOREMERGE_EDIT_REMINDER=off` and `FOREMERGE_UPDATES=off` turn the two
 parts off. Context added before an edit reaches the agent with that edit's
 result, so it changes what the agent does next, not the edit already sent.
-Edits made through a shell command are outside the hook's matcher.
+Edits made through a shell command are outside the hook's matcher, and an agent
+that neither edits nor calls Foremerge is told nothing until it does.
 
 ## Notices
 

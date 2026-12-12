@@ -1419,15 +1419,17 @@ async fn call_tool(
         .cloned()
         .unwrap_or_else(|| json!({}));
     // The agent a call acts for, whose updates ride along with its result.
-    // read_updates is the read itself, so nothing rides along with it.
+    // read_updates is the read itself, so nothing rides along with it, and
+    // the agent query_work names is a filter, often someone else: telling the
+    // caller that agent's updates would also mark them as told.
     let named_agent = arguments["agent_id"]
         .as_str()
         .or_else(|| arguments["from_agent_id"].as_str())
         .map(str::to_string);
-    let (acting_agent, read_updates_agent) = if name == "read_updates" {
-        (None, named_agent)
-    } else {
-        (named_agent, None)
+    let (acting_agent, read_updates_agent) = match name {
+        "read_updates" => (None, named_agent),
+        "query_work" => (None, None),
+        _ => (named_agent, None),
     };
     let outcome: anyhow::Result<Value> = match name {
         "approve_conflict_resolution" => {
@@ -1784,10 +1786,10 @@ fn remember_told(told: &Mutex<HashMap<String, String>>, agent: &str, cursor: &st
     let Ok(mut told) = told.lock() else { return };
     let newer = match told.get(agent) {
         Some(previous) => match (
-            crate::updates::decode_cursor(previous),
-            crate::updates::decode_cursor(cursor),
+            crate::updates::Position::decode(previous),
+            crate::updates::Position::decode(cursor),
         ) {
-            (Ok(previous), Ok(next)) => next > previous,
+            (Ok(previous), Ok(next)) => next.is_past(&previous),
             _ => true,
         },
         None => true,
