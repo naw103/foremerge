@@ -128,6 +128,10 @@ Write a method as `symbol:Class::method`. `symbol:Class.method` is read the same
 
 A durable `cfl_*` conflict can be linked to `coordinate_with_agent` and resolved with `resolve_conflict`. An `eph_*` preflight is intentionally not stored: publish/claim first to obtain a durable finding, or send an unlinked message.
 
+A conflict shared through Foremerge Cloud whose two intents have different owners also needs an approval, and a message never counts as one. One owner calls `approve_conflict_resolution` with the exact resolution and rationale; the other sends the same words to `resolve_conflict` with that `apr_*` id in `approval_ids`. `list_conflict_approvals` finds the id. Without it the call is refused with `APPROVAL_REQUIRED`, and with different words with `APPROVAL_MISMATCH`. A local conflict needs no approval.
+
+`CLOUD_SYNC_PENDING` means Cloud's copy of a shared conflict has not arrived yet: run `foremerge cloud sync`, then retry. Connecting or disconnecting a repository is the user's decision, so never run `foremerge cloud login`, `link`, `logout`, `unlink` or `abandon-origin` yourself.
+
 CLI equivalent:
 
 ```bash
@@ -152,7 +156,7 @@ Commit a clean candidate with ordinary Git, then:
 
 1. Call `publish_changeset` with implementation, dependency, decision, and provenance evidence. Pass `base_ref` when you know the true diff base (for example your branch's fork point); otherwise Foremerge derives it from the candidate commit's first parent.
 2. Call `run_verification` with a configured check name such as `test`.
-3. Resolve any persisted HIGH conflict you are a party to, only after real agreement with the other party; name the agreeing coordination message in the rationale. Acceptance overrides are operator actions, available on the CLI and the HTTP API and rejected over MCP: ask a human operator instead of overriding yourself.
+3. Resolve any persisted HIGH conflict you are a party to, only after real agreement with the other party; name the agreeing coordination message in the rationale. A Cloud-shared conflict may also need the other owner's approval, as described above. Acceptance overrides are operator actions, available on the CLI and the HTTP API and rejected over MCP: ask a human operator instead of overriding yourself.
 4. Call `accept_changeset`; it must match the clean Git commit and passing fingerprint.
 5. Land the accepted commit through ordinary Git or a pull request.
 6. Call `record_commit` with the actual target-branch integration ref.
@@ -185,7 +189,7 @@ Either way it preserves history, releases claims, and dismisses linked blockers;
 
 Work that is finished but not yet in Git, such as a branch waiting for review or work a human will commit, stays open. Publish a ChangeSet for it and name the branch in its summary, then, before your session ends, mark it with `mark_waiting` and a reason saying what it waits for (CLI: `foremerge work wait INTENT_ID --agent AGENT_ID --reason TEXT`). Marked work is never treated as stopped: later agents find it in `related_work` with `waiting_on_human`, findings against it are recorded, and nobody can adopt it. Unmarked, it reads as stopped once its claims lapse and nothing happens on it for two hours, and then records no conflicts below HIGH. Accepted work counts as waiting without a mark. Close it when it lands, with `record_commit` or with `discard_work` and `landed_ref`. Discarding it earlier hides it from every later agent while the code still sits on the branch. If you pick it up again, pass `waiting: false` to `mark_waiting` (CLI: `foremerge work resume`); claiming it resumes it too. If a person rejects accepted work, close it with `discard_work` and a reason: it will never land, and until then it blocks work that conflicts with it.
 
-`publish_intent` marks related work that nobody has touched for two hours with `owner_stopped_since`. Liveness is per intent: claims and renewals, assessments, ChangeSets and validation runs on it count, and calls about other work do not. That work needs no assessment, and findings below HIGH against it are not recorded as conflicts unless there is activity on it again. If you are continuing it, take it over with `adopt_work` (CLI: `foremerge work adopt`) instead of duplicating it, giving a reason. Adoption is refused while the intent holds a live claim, while its agent is still calling Foremerge, and while it is marked as waiting on a human. It is also refused with `PUBLISHED_CHANGESET` when the intent has a published ChangeSet, because that may be finished work waiting on review: find out first, and pass `allow_published_changeset` (CLI: `--allow-published-changeset`) only if its agent really stopped. That flag waives nothing else. Adopted work keeps its status but not its claims, so claim again before editing.
+`publish_intent` marks related work that nobody has touched for two hours with `owner_stopped_since`. Liveness is per intent: claims and renewals, assessments, ChangeSets and validation runs on it count, and calls about other work do not. That work needs no assessment, and findings below HIGH against it are not recorded as conflicts unless there is activity on it again. If you are continuing it, take it over with `adopt_work` (CLI: `foremerge work adopt`) instead of duplicating it, giving a reason. Adoption is refused while the intent holds a live claim, while its agent is still calling Foremerge, and while it is marked as waiting on a human. It is also refused with `PUBLISHED_CHANGESET` when the intent has a published ChangeSet, because that may be finished work waiting on review: find out first, and pass `allow_published_changeset` (CLI: `--allow-published-changeset`) only if its agent really stopped. That flag waives nothing else. Work shared through Foremerge Cloud cannot be adopted yet (`CLOUD_SHARED_INTENT`): publish a new intent for it instead. Adopted work keeps its status but not its claims, so claim again before editing.
 
 If one of your own writes is refused because your intent was adopted, the refusal names the agent that took it, when, and its reason. Do not try to take it back: coordinate with that agent, or publish a new intent for other work.
 
@@ -214,7 +218,8 @@ The corresponding MCP reads are `list_agents`, `get_intent`, `get_changeset`,
 The complete lifecycle surface is:
 
 - `register_agent`, `query_work`, `publish_intent`, `check_conflicts`
-- `claim_work`, `start_work`, `coordinate_with_agent`, `resolve_conflict`
+- `claim_work`, `start_work`, `coordinate_with_agent`
+- `resolve_conflict`, `approve_conflict_resolution`, `list_conflict_approvals`
 - `publish_changeset`, `run_verification`, `accept_changeset`
 - `record_commit`, `discard_work`, `mark_waiting`, `adopt_work`
 - `list_agents`, `get_intent`, `get_changeset`, `read_updates`, `status`
