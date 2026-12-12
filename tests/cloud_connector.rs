@@ -27,8 +27,8 @@ use foremerge::{
     },
     git, mcp,
     model::{
-        Agent, Conflict, Intent, Operation, PublishIntentRequest, RegisterAgentRequest,
-        ResolveConflictRequest, Scope, ScopeClaim,
+        Agent, ClaimWorkRequest, Conflict, Intent, Operation, PublishIntentRequest,
+        RegisterAgentRequest, ResolveConflictRequest, Scope, ScopeClaim,
     },
 };
 use http_body_util::BodyExt;
@@ -4057,6 +4057,203 @@ async fn canonical_replay_reconciles_pending_local_agent_and_intent_without_dupl
     assert_eq!(projection_provenance_count(&repo, "LOCAL_RECONCILED"), 3);
     assert_eq!(projection_provenance_count(&repo, "CLOUD_ONLY"), 0);
     assert_eq!(local_event_count(&repo), 2);
+}
+
+/// Cloud says only that an intent was published, and sync can bring that back
+/// long after the work has moved on here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syncing_a_publication_back_keeps_what_the_intent_became_locally() {
+    let repo = create_repo();
+    let worktree = add_linked_worktree(&repo);
+    let service = Foremerge::new(repo.store.clone());
+    service.bind_repository_cwd(&repo.root).unwrap();
+    let mut agent = service
+        .register_agent(RegisterAgentRequest {
+            agent_id: Some("agt_ahead".to_string()),
+            name: "ahead-agent".to_string(),
+            model: None,
+            capabilities: Vec::new(),
+            worktree: Some(worktree.to_string_lossy().into_owned()),
+        })
+        .unwrap()
+        .agent;
+    agent.registered_at = "2026-08-28T12:00:01.000000Z".to_string();
+    let states = [
+        "INTENT",
+        "CLAIMED",
+        "IN_PROGRESS",
+        "PROVISIONAL",
+        "DISCARDED",
+    ];
+    let mut events = vec![agent_event(1, "GENESIS", agent.clone())];
+    let mut before = Vec::new();
+    for (index, reached) in states.into_iter().enumerate() {
+        let scope = Scope::new("component", format!("area-{index}"));
+        let published = service
+            .publish_intent(PublishIntentRequest {
+                intent_id: Some(format!("int_ahead_{index}")),
+                task_id: Some(format!("tsk_ahead_{index}")),
+                agent_id: agent.id.clone(),
+                task: format!("task {index}"),
+                summary: format!("Change area {index}"),
+                rationale: None,
+                scopes: vec![ScopeClaim::new(scope.clone(), Operation::Modify)],
+                depends_on: Vec::new(),
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent;
+        if matches!(reached, "CLAIMED" | "IN_PROGRESS" | "PROVISIONAL") {
+            service
+                .claim_work(ClaimWorkRequest {
+                    agent_id: agent.id.clone(),
+                    intent_id: published.id.clone(),
+                    scopes: vec![scope],
+                    reason: None,
+                    lease_seconds: 3600,
+                })
+                .unwrap();
+        }
+        if matches!(reached, "IN_PROGRESS" | "PROVISIONAL") {
+            service.start_work(&agent.id, &published.id).unwrap();
+        }
+        if reached == "PROVISIONAL" {
+            service
+                .publish_changeset(
+                    serde_json::from_value(json!({
+                        "agent_id": agent.id,
+                        "intent_id": published.id,
+                        "summary": "Changed it",
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        if reached == "DISCARDED" {
+            service
+                .discard_work(&agent.id, &published.id, "no longer needed")
+                .unwrap();
+        }
+        let local = service.get_intent(&published.id).unwrap();
+        assert_eq!(local.status, reached);
+        before.push(local);
+
+        let mut canonical = published;
+        canonical.created_at = format!("2026-08-28T12:00:{:02}.000000Z", index + 2);
+        canonical.updated_at = canonical.created_at.clone();
+        let previous = events.last().unwrap().event_hash.clone();
+        events.push(intent_event(index as u64 + 2, &previous, canonical));
+    }
+    let head = events.len() as u64;
+    let head_hash = events.last().unwrap().event_hash.clone();
+    let server = spawn_mock(MockCloud::new(
+        status(head, &head_hash, 1),
+        BTreeMap::from([(0, page(events, head, false))]),
+    ))
+    .await;
+    link(&repo, &server);
+
+    let synced = cloud::sync(&repo.store, &repo.root, default_sync_options())
+        .await
+        .expect("sync the publications back");
+    assert_eq!(synced.status.applied_projection_cursor, head);
+    assert_eq!(projection_provenance_count(&repo, "CLOUD_ONLY"), 0);
+    let lifecycle = |intent: &Intent| (intent.status.clone(), intent.updated_at.clone());
+    let after: Vec<_> = before
+        .iter()
+        .map(|local| lifecycle(&service.get_intent(&local.id).unwrap()))
+        .collect();
+    assert_eq!(after, before.iter().map(lifecycle).collect::<Vec<_>>());
+}
+
+/// Well under the request timeout these tests set, and well over the moment it
+/// takes to read past a limit.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Answers every request with a chunked body of `size` bytes and then leaves
+/// the body open, so a reader that waits for the end waits for its timeout.
+async fn spawn_endless_response(size: usize) -> MockServer {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0_u8; 16 * 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                          transfer-encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let chunk = vec![b' '; 64 * 1024];
+                for _ in 0..size.div_ceil(chunk.len()) {
+                    let header = format!("{:x}\r\n", chunk.len());
+                    if socket.write_all(header.as_bytes()).await.is_err()
+                        || socket.write_all(&chunk).await.is_err()
+                        || socket.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    MockServer {
+        base_url: format!("http://{address}"),
+        task,
+    }
+}
+
+/// A response that does not say how long it is must still stop at the limit,
+/// not be held in memory until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_of_unknown_length_is_dropped_once_it_passes_its_limit() {
+    let repo = create_repo();
+    let server = spawn_endless_response(4 * 1024 * 1024).await;
+    link(&repo, &server);
+
+    let sync = cloud::sync(
+        &repo.store,
+        &repo.root,
+        SyncOptions {
+            timeout_seconds: 60,
+            ..SyncOptions::default()
+        },
+    );
+    let error = tokio::time::timeout(PATIENCE, sync)
+        .await
+        .expect("sync stops at the limit instead of waiting for the end")
+        .expect_err("an oversized status is refused");
+    assert!(format!("{error:#}").contains("RESOURCE_LIMIT"), "{error:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receipt_of_unknown_length_is_dropped_once_it_passes_its_limit() {
+    let repo = create_repo();
+    let server = spawn_endless_response(4 * 1024 * 1024).await;
+    link(&repo, &server);
+    let envelope = command_envelope(1);
+    seed_outbox(&repo, &envelope, "PENDING", 0, None);
+    let flush = cloud::flush_outbox(
+        &repo.store,
+        &repo.root,
+        DeliveryOptions {
+            timeout_seconds: 60,
+            ..DeliveryOptions::default()
+        },
+    );
+    let _ = tokio::time::timeout(PATIENCE, flush)
+        .await
+        .expect("flush stops at the limit instead of waiting for the end");
+    // Cloud may have committed the command, so it stays queued for a retry.
+    let (state, attempts, code) = outbox_state(&repo, &envelope.command_id);
+    assert_eq!(state, "PENDING");
+    assert_eq!(attempts, 3);
+    assert_eq!(code.as_deref(), Some("CLOUD_RECEIPT_AMBIGUOUS"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
