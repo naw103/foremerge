@@ -16949,6 +16949,169 @@ fn a_squash_merge_of_a_multi_commit_candidate_is_recorded_by_content() {
     assert_eq!(event["payload"]["integration"]["method"], "content");
 }
 
+fn try_closing_as_landed(root: &Path, agent: &str, intent: &str, landed: &str) -> Output {
+    cli_output(root, None, close_as_landed(intent, agent, landed))
+}
+
+fn assert_refused(output: &Output, code: &str) -> String {
+    let refused = parse_cli_json(output);
+    assert!(!output.status.success(), "{refused}");
+    assert_eq!(refused["error"]["code"], code, "{refused}");
+    refused["error"]["message"].as_str().unwrap().to_string()
+}
+
+/// A linked worktree on a new branch, with one commit that adds `file`.
+fn worktree_with_commit(repo: &RepoFixture, branch: &str, file: &str) -> PathBuf {
+    let path = repo.temp.path().join(branch);
+    let target = path.to_str().unwrap();
+    git(
+        &repo.root,
+        ["worktree", "add", "--quiet", "-b", branch, target],
+    );
+    fs::write(path.join(file), "work\n").expect("write work");
+    git(&path, ["add", file]);
+    git(&path, ["commit", "--quiet", "-m", branch]);
+    path
+}
+
+/// Landing a branch and then removing its worktree is the ordinary order, so
+/// closing the work cannot depend on the worktree still being there. What is
+/// checked does not change: the commit must hold the published work.
+#[test]
+fn landed_work_closes_after_its_worktree_is_gone() {
+    let repo = create_repo();
+    let root = &repo.root;
+    git(root, ["switch", "--quiet", "-c", "trunk"]);
+    let before = git(root, ["rev-parse", "HEAD"]);
+
+    let worktree = worktree_with_commit(&repo, "topic", "topic.txt");
+    let (agent, intent) = create_active_test_work(&worktree, "gone", "published");
+    publish_test_revision(&worktree, &agent, &intent, "The topic");
+    let unpublished = publish_test_intent(
+        &worktree,
+        &agent,
+        "unpublished",
+        "A small edit",
+        "file:README.md=modify",
+    );
+    git(root, ["merge", "--quiet", "--squash", "topic"]);
+    git(root, ["commit", "--quiet", "-m", "Land the topic"]);
+    let landed = git(root, ["rev-parse", "HEAD"]);
+    git(
+        root,
+        ["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+
+    // A commit that does not hold the work is still refused, and so is a name
+    // that means a different commit in every worktree.
+    assert_refused(
+        &try_closing_as_landed(root, &agent, &intent, &before),
+        "TARGET_DIVERGED",
+    );
+    for relative in ["HEAD", "HEAD~1", "@", "@{0}", "ORIG_HEAD"] {
+        let message = assert_refused(
+            &try_closing_as_landed(root, &agent, &unpublished, relative),
+            "INVALID_INPUT",
+        );
+        assert!(message.contains("worktree"), "{relative}: {message}");
+    }
+    for open in [&intent, &unpublished] {
+        let shown = cli_success(root, None, ["intent", "show", open.as_str()]);
+        assert_ne!(shown["data"]["intent"]["status"], "DISCARDED", "{shown}");
+    }
+
+    for closing in [&intent, &unpublished] {
+        let output = try_closing_as_landed(root, &agent, closing, "trunk");
+        let closed = parse_cli_json(&output);
+        assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+    }
+    let events = cli_success(root, None, ["events", "list", "--limit", "500"]);
+    let payloads: Vec<&Value> = events["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event_type"] == "work.discarded")
+        .map(|event| &event["payload"])
+        .collect();
+    assert_eq!(payloads.len(), 2);
+    for payload in payloads {
+        assert_eq!(payload["landed_commit"], landed, "{payload}");
+    }
+}
+
+#[test]
+fn an_agent_registered_without_a_worktree_can_close_landed_work() {
+    let repo = create_repo();
+    let root = &repo.root;
+    cli_success(root, None, ["init"]);
+    let registered = cli_success(
+        root,
+        None,
+        ["agent", "register", "--name", "nowhere", "--no-worktree"],
+    );
+    let agent = data_string(&registered, "id");
+    let intent = publish_test_intent(root, agent, "typo", "Fix a typo", "file:README.md=modify");
+    let commit = git(root, ["rev-parse", "HEAD"]);
+
+    let missing = try_closing_as_landed(root, agent, &intent, "no-such-branch");
+    assert_refused(&missing, "INVALID_INPUT");
+    let closed = parse_cli_json(&try_closing_as_landed(root, agent, &intent, &commit));
+    assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+}
+
+/// `record_commit` has the same reason to outlive the worktree, with the
+/// repository laid out both ways: beside a checkout, and bare.
+#[test]
+fn an_accepted_changeset_is_recorded_after_its_worktree_is_gone() {
+    for bare in [false, true] {
+        let mut repo = create_repo();
+        git(&repo.root, ["branch", "trunk"]);
+        if bare {
+            let hub = repo.temp.path().join("hub.git");
+            git(
+                &repo.root,
+                ["clone", "--quiet", "--bare", ".", hub.to_str().unwrap()],
+            );
+            git(&hub, ["config", "user.name", "Foremerge Test"]);
+            git(&hub, ["config", "user.email", "test@example.invalid"]);
+            repo.root = hub;
+        }
+        let root = &repo.root;
+        let worktree = worktree_with_commit(&repo, "topic", "topic.txt");
+        let keeper = worktree_with_commit(&repo, "keeper", "keeper.txt");
+        let (agent, intent) = create_active_test_work(&worktree, "gone", "accepted");
+        let changeset = publish_test_revision(&worktree, &agent, &intent, "The topic");
+        cli_success(
+            &worktree,
+            None,
+            ["changeset", "validate", changeset.as_str(), "--", "true"],
+        );
+        cli_success(&worktree, None, ["changeset", "accept", changeset.as_str()]);
+        let unrelated = git(&keeper, ["rev-parse", "HEAD"]);
+        git(&keeper, ["merge", "--quiet", "--squash", "topic"]);
+        git(&keeper, ["commit", "--quiet", "-m", "Land the topic"]);
+        let landed = git(&keeper, ["rev-parse", "HEAD"]);
+        git(
+            root,
+            ["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        );
+
+        assert_landing_refused(&keeper, &changeset, &unrelated);
+        let message = assert_refused(
+            &record_landing(&keeper, &changeset, "HEAD"),
+            "INVALID_INPUT",
+        );
+        assert!(message.contains("worktree"), "{message}");
+        let recorded = parse_cli_json(&record_landing(&keeper, &changeset, "keeper"));
+        assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+        assert_eq!(recorded["data"]["integration_commit"], landed);
+        assert_eq!(
+            recorded["data"]["provenance"]["integration"]["method"],
+            "content"
+        );
+    }
+}
+
 #[test]
 fn a_rebase_merge_that_rewrites_every_commit_is_recorded_by_content() {
     let fixture = accepted_two_commit_candidate();

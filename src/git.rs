@@ -510,6 +510,56 @@ pub fn verify_ref(worktree: impl AsRef<Path>, git_ref: &str) -> Result<String> {
     .with_context(|| format!("INVALID_INPUT: Git ref '{git_ref}' does not resolve to a commit"))
 }
 
+/// Whether a name means a different commit in each worktree, such as `HEAD`,
+/// `HEAD~2`, `@{-1}` or `ORIG_HEAD`, rather than one commit in the repository.
+pub fn is_worktree_relative(git_ref: &str) -> bool {
+    const PER_WORKTREE: [&str; 9] = [
+        "HEAD",
+        "FETCH_HEAD",
+        "ORIG_HEAD",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "BISECT_HEAD",
+        "AUTO_MERGE",
+    ];
+    let name = git_ref
+        .split(['~', '^', '@', ':'])
+        .next()
+        .unwrap_or_default();
+    name.is_empty()
+        // Where file names ignore case, Git finds `head` too.
+        || PER_WORKTREE
+            .iter()
+            .any(|relative| relative.eq_ignore_ascii_case(name))
+        || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// A directory to read a repository's commits from when no particular worktree
+/// will do: the main checkout, or the common directory itself when there is
+/// none, as in a bare repository.
+pub fn directory_for_commits(common_dir: &Path) -> PathBuf {
+    let common_dir = path_for_git(common_dir);
+    if let Some(parent) = common_dir.parent() {
+        let shared = discover(parent).is_ok_and(|repo| {
+            match (
+                repo.common_dir.canonicalize(),
+                common_dir.as_path().canonicalize(),
+            ) {
+                (Ok(found), Ok(wanted)) => found == wanted,
+                _ => false,
+            }
+        });
+        if shared {
+            return parent.to_path_buf();
+        }
+    }
+    common_dir
+}
+
 pub fn ensure_clean(worktree: impl AsRef<Path>) -> Result<()> {
     let snapshot = snapshot(worktree)?;
     if snapshot.dirty {
@@ -2104,6 +2154,34 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn names_that_move_with_the_worktree_are_told_from_shared_ones() {
+        for relative in [
+            "HEAD",
+            "head",
+            "HEAD~2",
+            "HEAD^{commit}",
+            "@",
+            "@{-1}",
+            "ORIG_HEAD",
+            "refs/bisect/bad",
+        ] {
+            assert!(is_worktree_relative(relative), "{relative}");
+        }
+        for shared in [
+            "main",
+            "main~1",
+            "main@{1}",
+            "origin/HEAD",
+            "heads-up",
+            "refs/heads/main",
+            "v1.0.0",
+            "8f37bb3",
+        ] {
+            assert!(!is_worktree_relative(shared), "{shared}");
+        }
+    }
 
     fn git(cwd: &Path, args: &[&str]) {
         let status = Command::new("git")

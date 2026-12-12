@@ -643,6 +643,14 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Fixed
 
+- Work can be recorded as landed after its worktree is removed. `record_commit`,
+  and `discard_work` with `landed_ref` (CLI `changeset commit` and
+  `work discard --landed`), refused with `INVALID_INPUT` once the worktree was
+  gone, and closing landed work also refused an agent registered without one, so
+  the intent stayed open and kept raising overlaps with later work. The commit
+  is now checked in the repository instead, by the same rules. Without the
+  worktree, a name like `HEAD` is refused, because it would mean another
+  checkout's commit; name the branch, tag or commit.
 - `doctor` and `setup` also read a `cwd` field in a client's entry, which some
   clients start the server in. An entry that starts in another repository is no
   longer reported as configured, and doctor warns that agents would use that

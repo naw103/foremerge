@@ -2668,16 +2668,13 @@ impl Foremerge {
                     changeset.intent_id
                 );
             }
-            worktree = conn
-                .query_row(
-                    "SELECT worktree FROM changesets WHERE id = ?1",
-                    [changeset_id],
-                    |row| row.get::<_, Option<String>>(0),
-                )?
-                .map(PathBuf::from)
+            let recorded: Option<String> = conn.query_row(
+                "SELECT worktree FROM changesets WHERE id = ?1",
+                [changeset_id],
+                |row| row.get(0),
+            )?;
+            worktree = directory_to_check_landing_in(&conn, &[recorded], git_ref)?
                 .ok_or_else(|| anyhow::anyhow!("ChangeSet has no worktree"))?;
-            let repo = git::discover(&worktree)?;
-            ensure_repository_matches(&conn, &repo.common_dir)?;
         }
         let commit = git::verify_ref(&worktree, git_ref)?;
         let accepted_commit = changeset.accepted_commit.as_deref().ok_or_else(|| {
@@ -2871,26 +2868,19 @@ impl Foremerge {
             }
             let agent = agent_by_id(&conn, agent_id)?;
             candidate = current_candidate(&conn, intent_id)?;
-            let bound: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM meta WHERE key = 'repository_common_dir'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            git_dir = candidate
+            let published_from = candidate
                 .as_ref()
-                .and_then(|candidate| candidate.worktree.clone())
-                .or(agent.worktree)
-                .or(bound)
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "INVALID_INPUT: this coordination store is not bound to a Git repository, so a landed commit cannot be checked; discard with a reason instead"
-                    )
-                })?;
-            let repo = git::discover(&git_dir)?;
-            ensure_repository_matches(&conn, &repo.common_dir)?;
+                .and_then(|candidate| candidate.worktree.clone());
+            git_dir = directory_to_check_landing_in(
+                &conn,
+                &[published_from, agent.worktree],
+                landed_ref,
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "INVALID_INPUT: this coordination store is not bound to a Git repository, so a landed commit cannot be checked; discard with a reason instead"
+                )
+            })?;
         }
         let landed_commit = git::verify_ref(&git_dir, landed_ref)?;
         // The rule `record_commit` applies: ancestry first, then content, so
@@ -6347,6 +6337,56 @@ fn ensure_repository_matches(conn: &Connection, common_dir: &std::path::Path) ->
         }
     }
     Ok(())
+}
+
+/// Where to check that a commit holds landed work: the first of `recorded`
+/// that is still a worktree of this repository, else the repository itself.
+///
+/// Work usually lands from another checkout, and its own worktree is often
+/// removed straight after, so the check cannot need that worktree. It needs
+/// only commits, which every worktree shares. What is lost with the worktree
+/// is what a name like `HEAD` meant there: read anywhere else it would name
+/// some other checkout's commit, so it is refused. `None` when there is no
+/// worktree and the store is bound to no repository.
+fn directory_to_check_landing_in(
+    conn: &Connection,
+    recorded: &[Option<String>],
+    git_ref: &str,
+) -> Result<Option<PathBuf>> {
+    for worktree in recorded.iter().flatten().map(PathBuf::from) {
+        let Ok(repo) = git::discover(&worktree) else {
+            continue;
+        };
+        // A removed worktree's path can be reused, by a plain directory inside
+        // another checkout or by another repository.
+        if canonical_path(&repo.root) == canonical_path(&worktree)
+            && ensure_repository_matches(conn, &repo.common_dir).is_ok()
+        {
+            return Ok(Some(worktree));
+        }
+    }
+    let bound: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'repository_common_dir'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(common_dir) = bound.map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !common_dir.is_dir() {
+        bail!(
+            "INVALID_INPUT: the Git repository this coordination store is bound to is no longer at {}, so a landed commit cannot be checked",
+            common_dir.display()
+        );
+    }
+    if git::is_worktree_relative(git_ref) {
+        bail!(
+            "INVALID_INPUT: '{git_ref}' means a different commit in each worktree, and this work has no worktree to read it in (none was registered, or it was removed). Name the branch, tag or commit the work landed in"
+        );
+    }
+    Ok(Some(git::directory_for_commits(&common_dir)))
 }
 
 fn bind_repository(tx: &Transaction<'_>, common_dir: &std::path::Path) -> Result<()> {

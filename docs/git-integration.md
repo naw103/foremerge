@@ -246,7 +246,9 @@ rebasing, conflict resolution, target-branch updates, or GitHub operations.
 ## Recording the landing commit
 
 `record_commit` (CLI `foremerge changeset commit`) accepts a commit only when it
-contains the accepted candidate. It checks in two steps.
+contains the accepted candidate. The ChangeSet's worktree may already be
+removed: the commit is then checked in the repository, and has to be named by
+branch, tag or commit, not as `HEAD`. It checks in two steps.
 
 1. **Ancestry.** If `accepted_commit` is an ancestor of the recorded commit
    (`git merge-base --is-ancestor`), the commit contains it. A merge commit, a
