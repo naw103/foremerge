@@ -74,25 +74,36 @@ fn the_repository_changelog_and_fragments_are_well_formed() {
 }
 
 #[test]
-fn a_fragment_is_named_after_a_slug_and_a_known_section() {
+fn a_fragment_name_has_a_random_id_and_a_known_section() {
     let fixed = section_index("Fixed");
     assert_eq!(
-        fragments::parse_name("fix-check-conflicts-schema.fixed.md"),
+        fragments::parse_name("fix-check-conflicts-schema-0a1b2c3d.fixed.md"),
         Ok(fixed)
     );
     assert_eq!(
-        fragments::parse_name("idea-changelog-fragments.changed.md"),
+        fragments::parse_name("changelog-fragments-0a1b2c3d.changed.md"),
         Ok(section_index("Changed"))
     );
     assert_eq!(
-        fragments::parse_name("schema-10.migration.md"),
+        fragments::parse_name("schema-10-99999999.migration.md"),
         Ok(section_index("Migration"))
     );
     for (name, expected) in [
         ("notes.md", "<slug>.<section>.md"),
         ("fix.fixed.txt", "<slug>.<section>.md"),
-        ("fix.bugfix.md", "`bugfix` is not a changelog section"),
-        ("fix.Fixed.md", "`Fixed` is not a changelog section"),
+        (
+            "fix-0a1b2c3d.bugfix.md",
+            "`bugfix` is not a changelog section",
+        ),
+        (
+            "fix-0a1b2c3d.Fixed.md",
+            "`Fixed` is not a changelog section",
+        ),
+        // Two branches, `fix/a-b` and `fix-a/b`, would both choose this.
+        ("fix-a-b.fixed.md", "random hexadecimal digits"),
+        ("0a1b2c3d.fixed.md", "random hexadecimal digits"),
+        ("fix-0a1b2c3.fixed.md", "random hexadecimal digits"),
+        ("fix-0a1b2c3g.fixed.md", "random hexadecimal digits"),
         ("Fix-Thing.fixed.md", "lowercase"),
         ("fix_thing.fixed.md", "lowercase"),
         ("fix.thing.fixed.md", "lowercase"),
@@ -160,17 +171,17 @@ fn the_check_reports_every_bad_fragment_and_skips_what_is_not_a_fragment() {
         &[
             ("README.md", "# Not a fragment\n"),
             (".DS_Store", "\0"),
-            ("good.fixed.md", "- Fine.\n"),
-            ("bad.notes.md", "- Unknown section.\n"),
-            ("worse.fixed.md", "Prose.\n"),
+            ("good-0a1b2c3d.fixed.md", "- Fine.\n"),
+            ("bad-0a1b2c3d.notes.md", "- Unknown section.\n"),
+            ("worse-0a1b2c3d.fixed.md", "Prose.\n"),
         ],
     );
     fs::create_dir(repo.path().join(FRAGMENT_DIR).join("nested")).expect("create a directory");
     let problems = fragments::check(repo.path()).expect_err("bad fragments fail the check");
     let joined = problems.join("\n");
     for expected in [
-        "bad.notes.md: `notes` is not a changelog section",
-        "worse.fixed.md: must start with an entry",
+        "bad-0a1b2c3d.notes.md: `notes` is not a changelog section",
+        "worse-0a1b2c3d.fixed.md: must start with an entry",
         "nested: only fragment files belong in changelog.d/",
     ] {
         assert!(
@@ -178,7 +189,7 @@ fn the_check_reports_every_bad_fragment_and_skips_what_is_not_a_fragment() {
             "expected {expected:?} in:\n{joined}"
         );
     }
-    assert!(!joined.contains("good.fixed.md"), "{joined}");
+    assert!(!joined.contains("good-0a1b2c3d.fixed.md"), "{joined}");
     assert!(!joined.contains("README.md"), "{joined}");
 
     let empty = repo_with(BASE, &[]);
@@ -204,7 +215,7 @@ fn an_entry_under_unreleased_fails_the_check_and_names_the_convert_command() {
         "{problem}"
     );
     assert!(
-        problem.contains("cargo run --quiet --example changelog -- convert <slug>"),
+        problem.contains("cargo run --quiet --example changelog -- convert <words>"),
         "{problem}"
     );
 
@@ -234,11 +245,14 @@ fn a_release_folds_fragments_in_section_order_then_name_order_and_deletes_them()
     let repo = repo_with(
         BASE,
         &[
-            ("zeta.fixed.md", "- Zeta fixed, which takes\n  two lines.\n"),
-            ("gamma.security.md", "- Gamma.\r\n"),
-            ("delta.changed.md", "- Delta one.\n- Delta two.\n"),
-            ("alpha.fixed.md", "\n- Alpha fixed.\n\n"),
-            ("beta.added.md", "- Beta added.\n"),
+            (
+                "zeta-0a1b2c3d.fixed.md",
+                "- Zeta fixed, which takes\n  two lines.\n",
+            ),
+            ("gamma-0a1b2c3d.security.md", "- Gamma.\r\n"),
+            ("delta-0a1b2c3d.changed.md", "- Delta one.\n- Delta two.\n"),
+            ("alpha-0a1b2c3d.fixed.md", "\n- Alpha fixed.\n\n"),
+            ("beta-0a1b2c3d.added.md", "- Beta added.\n"),
             ("README.md", "# Changelog fragments\n"),
             (".DS_Store", "\0"),
         ],
@@ -253,11 +267,11 @@ fn a_release_folds_fragments_in_section_order_then_name_order_and_deletes_them()
     assert_eq!(
         folded,
         [
-            "beta.added.md",
-            "delta.changed.md",
-            "alpha.fixed.md",
-            "zeta.fixed.md",
-            "gamma.security.md"
+            "beta-0a1b2c3d.added.md",
+            "delta-0a1b2c3d.changed.md",
+            "alpha-0a1b2c3d.fixed.md",
+            "zeta-0a1b2c3d.fixed.md",
+            "gamma-0a1b2c3d.security.md"
         ]
     );
     assert_eq!(
@@ -326,7 +340,7 @@ Intro.
 
 #[test]
 fn a_release_refuses_and_changes_nothing() {
-    let good = ("good.fixed.md", "- Fine.\n");
+    let good = ("good-0a1b2c3d.fixed.md", "- Fine.\n");
     let old_way = BASE.replace(
         "## [Unreleased]\n",
         "## [Unreleased]\n\n### Fixed\n\n- Old way.\n",
@@ -334,10 +348,10 @@ fn a_release_refuses_and_changes_nothing() {
     let cases = [
         (
             BASE,
-            vec![good, ("bad.fixed.md", "Prose.\n")],
+            vec![good, ("bad-0a1b2c3d.fixed.md", "Prose.\n")],
             "0.2.0",
             "2026-12-05",
-            "bad.fixed.md: must start with an entry",
+            "bad-0a1b2c3d.fixed.md: must start with an entry",
         ),
         (BASE, vec![], "0.2.0", "2026-12-05", "holds no fragments"),
         (
@@ -350,6 +364,24 @@ fn a_release_refuses_and_changes_nothing() {
         (BASE, vec![good], "v0.2", "2026-12-05", "is not a version"),
         (BASE, vec![good], "0.2.0", "2026-13-01", "is not a date"),
         (BASE, vec![good], "0.2.0", "5 Dec 2026", "is not a date"),
+        (BASE, vec![good], "0.2.0", "2026-02-31", "is not a date"),
+        (BASE, vec![good], "0.2.0", "2026-02-29", "is not a date"),
+        (BASE, vec![good], "0.02.0", "2026-12-05", "is not a version"),
+        (BASE, vec![good], "0.2.0-", "2026-12-05", "is not a version"),
+        (
+            BASE,
+            vec![good],
+            "0.2.0-rc..1",
+            "2026-12-05",
+            "is not a version",
+        ),
+        (
+            BASE,
+            vec![good],
+            "0.2.0-01",
+            "2026-12-05",
+            "is not a version",
+        ),
         (
             old_way.as_str(),
             vec![good],
@@ -382,9 +414,222 @@ fn a_release_refuses_and_changes_nothing() {
     );
     let candidate = repo_with(BASE, &[good]);
     assert!(
-        fragments::release(candidate.path(), "0.2.0-rc.1", "2026-12-05").is_ok(),
-        "a pre-release version is a version"
+        fragments::release(candidate.path(), "0.2.0-rc.1", "2028-02-29").is_ok(),
+        "a pre-release version is a version, and a leap day is a date"
     );
+}
+
+/// Retried after a fold that could not delete its fragments, a release
+/// deletes them and leaves the changelog alone. A fragment that release does
+/// not hold is never deleted.
+#[test]
+fn a_release_retried_after_a_partial_cleanup_only_finishes_it() {
+    let files = [
+        ("alpha-0a1b2c3d.added.md", "- Alpha.\n- Alpha two.\n"),
+        ("beta-0a1b2c3d.fixed.md", "- Beta.\n"),
+    ];
+    let repo = repo_with(BASE, &files);
+    fragments::release(repo.path(), "0.2.0", "2026-12-05").expect("the release folds");
+    let released = read(&repo.path().join("CHANGELOG.md"));
+    let dir = repo.path().join(FRAGMENT_DIR);
+
+    for (name, text) in files {
+        fs::write(dir.join(name), text).expect("leave a fragment behind");
+        assert_eq!(
+            fragments::release(repo.path(), "0.2.0", "2026-12-05"),
+            Ok(vec![name.to_string()])
+        );
+        assert_eq!(read(&repo.path().join("CHANGELOG.md")), released);
+        assert!(!dir.join(name).exists());
+    }
+
+    for (name, text) in [
+        // Written since, so not in the release.
+        ("later-0a1b2c3d.fixed.md", "- Later.\n"),
+        // In the release, but under another heading.
+        ("beta-0a1b2c3d.security.md", "- Beta.\n"),
+        // Half of it is in the release.
+        ("alpha-0a1b2c3d.added.md", "- Alpha.\n- Alpha three.\n"),
+    ] {
+        fs::write(dir.join(name), text).expect("write a fragment");
+        let problem =
+            fragments::release(repo.path(), "0.2.0", "2026-12-05").expect_err("must refuse");
+        assert!(problem.contains("already has a"), "{problem}");
+        assert_eq!(read(&repo.path().join("CHANGELOG.md")), released);
+        assert_eq!(read(&dir.join(name)), text);
+        fs::remove_file(dir.join(name)).expect("remove the fragment");
+    }
+}
+
+#[test]
+fn a_new_fragment_is_empty_named_for_its_section_and_never_replaces_another() {
+    let repo = repo_with(BASE, &[]);
+    let name = fragments::create(repo.path(), "fixed", "doctor-names-it-0a1b2c3d").expect("create");
+    assert_eq!(name, "doctor-names-it-0a1b2c3d.fixed.md");
+    let path = repo.path().join(FRAGMENT_DIR).join(&name);
+    assert_eq!(read(&path), "");
+    assert!(
+        fragments::check(repo.path()).expect_err("an empty fragment")[0].contains("is empty"),
+        "the check asks for the entry"
+    );
+    fs::write(&path, "- Written.\n").expect("write the entry");
+    assert_eq!(fragments::check(repo.path()), Ok(1));
+    fragments::create(repo.path(), "fixed", "doctor-names-it-0a1b2c3d")
+        .expect_err("the name is taken");
+    assert_eq!(read(&path), "- Written.\n");
+    for (section, slug) in [
+        ("bugfix", "a-0a1b2c3d"),
+        ("fixed", "a"),
+        ("fixed", "../a-0a1b2c3d"),
+    ] {
+        fragments::create(repo.path(), section, slug).expect_err(slug);
+    }
+}
+
+/// What a full disk, a limit or a permission can do to these files, on Unix,
+/// where a test can arrange it.
+#[cfg(unix)]
+mod failed_writes {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    const CHILD_ROOT: &str = "FOREMERGE_TEST_CHANGELOG_ROOT";
+
+    /// Makes `dir` refuse changes to what it holds. False for a user that
+    /// permissions do not bind, such as root in a container.
+    fn lock(dir: &Path) -> bool {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).expect("lock the directory");
+        fs::write(dir.join(".probe"), "").is_err()
+    }
+
+    fn unlock(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("unlock the directory");
+    }
+
+    /// Names in `dir`, hidden ones included.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("list the directory")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Runs only as the child of the test below, under a file-size limit.
+    #[test]
+    #[ignore = "the child process of a_write_cut_short_leaves_every_file_as_it_was"]
+    fn release_or_convert_in_a_limited_child() {
+        let root = PathBuf::from(std::env::var_os(CHILD_ROOT).expect("the child's repository"));
+        fragments::release(&root, "0.2.0", "2026-12-05").expect_err("the write is cut short");
+        fragments::convert_unreleased(&root, "old-way-0a1b2c3d")
+            .expect_err("the write is cut short");
+    }
+
+    /// The write fails partway, as it does when the disk fills.
+    #[test]
+    fn a_write_cut_short_leaves_every_file_as_it_was() {
+        let history = "- An entry from a release long ago.\n".repeat(400);
+        let long = BASE.replace("- Initial release.\n", &history);
+        let old_way = long.replace(
+            "## [Unreleased]\n",
+            "## [Unreleased]\n\n### Fixed\n\n- Old way.\n",
+        );
+        let good = ("good-0a1b2c3d.fixed.md", "- Fine.\n");
+        for changelog in [long, old_way] {
+            let repo = repo_with(&changelog, &[good]);
+            let child = Command::new("sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 4; exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", "--ignored"])
+                .arg("failed_writes::release_or_convert_in_a_limited_child")
+                .env(CHILD_ROOT, repo.path())
+                .output()
+                .expect("run the limited child");
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert_eq!(read(&repo.path().join("CHANGELOG.md")), changelog);
+            assert_eq!(names(repo.path()), ["CHANGELOG.md", FRAGMENT_DIR]);
+            assert_eq!(names(&repo.path().join(FRAGMENT_DIR)), [good.0]);
+        }
+    }
+
+    #[test]
+    fn a_fragment_that_cannot_be_deleted_is_named_and_a_retry_deletes_it() {
+        let good = ("good-0a1b2c3d.fixed.md", "- Fine.\n");
+        let repo = repo_with(BASE, &[good]);
+        let dir = repo.path().join(FRAGMENT_DIR);
+        if !lock(&dir) {
+            unlock(&dir);
+            return;
+        }
+        let problem = fragments::release(repo.path(), "0.2.0", "2026-12-05");
+        unlock(&dir);
+        let problem = problem.expect_err("the fragment cannot be deleted");
+        assert!(
+            problem.contains(good.0) && problem.contains("Run the same release again"),
+            "{problem}"
+        );
+        let released = read(&repo.path().join("CHANGELOG.md"));
+        assert_eq!(released.matches("- Fine.").count(), 1, "{released}");
+        assert_eq!(
+            fragments::release(repo.path(), "0.2.0", "2026-12-05"),
+            Ok(vec![good.0.to_string()])
+        );
+        assert_eq!(read(&repo.path().join("CHANGELOG.md")), released);
+        assert_eq!(fragments::check(repo.path()), Ok(0));
+    }
+
+    #[test]
+    fn a_conversion_that_cannot_empty_unreleased_takes_its_fragments_back() {
+        let changelog = BASE.replace(
+            "## [Unreleased]\n",
+            "## [Unreleased]\n\n### Added\n\n- New.\n\n### Fixed\n\n- Old way.\n",
+        );
+        let repo = repo_with(&changelog, &[]);
+        if !lock(repo.path()) {
+            unlock(repo.path());
+            return;
+        }
+        let problem = fragments::convert_unreleased(repo.path(), "old-way-0a1b2c3d");
+        unlock(repo.path());
+        assert!(
+            problem
+                .expect_err("CHANGELOG.md cannot be replaced")
+                .contains("nothing was changed")
+        );
+        assert_eq!(read(&repo.path().join("CHANGELOG.md")), changelog);
+        assert_eq!(names(&repo.path().join(FRAGMENT_DIR)), [""; 0]);
+    }
+
+    #[test]
+    fn a_link_to_a_file_outside_the_directory_is_not_a_fragment() {
+        let repo = repo_with(BASE, &[]);
+        let outside = repo.path().join("notes.md");
+        fs::write(&outside, "- From outside.\n").expect("write the outside file");
+        let link = repo
+            .path()
+            .join(FRAGMENT_DIR)
+            .join("linked-0a1b2c3d.fixed.md");
+        symlink(&outside, link).expect("link to it");
+        let problems = fragments::check(repo.path()).expect_err("a link fails the check");
+        assert!(
+            problems[0].contains("only fragment files belong in"),
+            "{problems:?}"
+        );
+        fragments::preview(repo.path()).expect_err("and is never read");
+    }
 }
 
 /// The real 0.7.0 release, written as fragments, folds back into the text
@@ -424,7 +669,10 @@ fn the_0_7_0_release_is_reproduced_from_its_entries() {
                 let key = SECTIONS[section_index(previous)].0;
                 let entries = fragments::split_entries(&body.join("\n")).expect("0.7.0 is entries");
                 for (number, entry) in entries.iter().enumerate() {
-                    files.push((format!("entry-{number:02}.{key}.md"), format!("{entry}\n")));
+                    files.push((
+                        format!("entry-{number:02}-0a1b2c3d.{key}.md"),
+                        format!("{entry}\n"),
+                    ));
                 }
             }
             section = Some(title);
@@ -527,7 +775,7 @@ fn every_released_entry_is_a_valid_fragment_and_folds_back_unchanged() {
         let entries = fragments::split_entries(&body).expect("a bullet section splits");
         let mut folded = Vec::new();
         for (number, entry) in entries.iter().enumerate() {
-            let name = format!("entry-{number:03}.{}.md", SECTIONS[section].0);
+            let name = format!("entry-{number:03}-0a1b2c3d.{}.md", SECTIONS[section].0);
             let text = fragments::check_text(&name, entry).unwrap_or_else(|problems| {
                 panic!("{version} {title}, entry {number}: {problems:?}")
             });
@@ -584,19 +832,19 @@ fn convert_moves_unreleased_entries_into_fragments_that_fold_back_to_the_same_te
     let repo = repo_with(&changelog, &[]);
 
     assert_eq!(
-        fragments::convert_unreleased(repo.path(), "idea-thing"),
+        fragments::convert_unreleased(repo.path(), "idea-thing-0a1b2c3d"),
         Ok(vec![
-            "idea-thing.fixed.md".to_string(),
-            "idea-thing.added.md".to_string()
+            "idea-thing-0a1b2c3d.fixed.md".to_string(),
+            "idea-thing-0a1b2c3d.added.md".to_string()
         ])
     );
     let dir = repo.path().join(FRAGMENT_DIR);
     assert_eq!(
-        read(&dir.join("idea-thing.fixed.md")),
+        read(&dir.join("idea-thing-0a1b2c3d.fixed.md")),
         "- First fix, which\n  takes two lines.\n- Second fix, under a heading a merge duplicated.\n"
     );
     assert_eq!(
-        read(&dir.join("idea-thing.added.md")),
+        read(&dir.join("idea-thing-0a1b2c3d.added.md")),
         "- First addition.\n- Second addition.\n"
     );
     assert_eq!(read(&repo.path().join("CHANGELOG.md")), BASE);
@@ -622,22 +870,22 @@ fn convert_refuses_and_changes_nothing() {
         (with("### Fixed\n\n- A fix.\n"), "Idea/Thing", "lowercase"),
         (
             BASE.to_string(),
-            "idea-thing",
+            "idea-thing-0a1b2c3d",
             "nothing under `## [Unreleased]`",
         ),
         (
             with("### Notes\n\n- A note.\n"),
-            "idea-thing",
+            "idea-thing-0a1b2c3d",
             "`### Notes`",
         ),
         (
             with("A paragraph.\n"),
-            "idea-thing",
+            "idea-thing-0a1b2c3d",
             "outside any `###` section",
         ),
         (
             with("### Fixed\n\n- A fix \u{2014} with an em dash.\n"),
-            "idea-thing",
+            "idea-thing-0a1b2c3d",
             "em dash",
         ),
     ];
@@ -659,13 +907,21 @@ fn convert_refuses_and_changes_nothing() {
     }
 
     let changelog = with("### Fixed\n\n- A fix.\n");
-    let repo = repo_with(&changelog, &[("idea-thing.fixed.md", "- Already here.\n")]);
-    let problem =
-        fragments::convert_unreleased(repo.path(), "idea-thing").expect_err("an existing file");
+    let repo = repo_with(
+        &changelog,
+        &[("idea-thing-0a1b2c3d.fixed.md", "- Already here.\n")],
+    );
+    let problem = fragments::convert_unreleased(repo.path(), "idea-thing-0a1b2c3d")
+        .expect_err("an existing file");
     assert!(problem.contains("already exists"), "{problem}");
     assert_eq!(read(&repo.path().join("CHANGELOG.md")), changelog);
     assert_eq!(
-        read(&repo.path().join(FRAGMENT_DIR).join("idea-thing.fixed.md")),
+        read(
+            &repo
+                .path()
+                .join(FRAGMENT_DIR)
+                .join("idea-thing-0a1b2c3d.fixed.md")
+        ),
         "- Already here.\n"
     );
 }

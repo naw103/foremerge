@@ -140,18 +140,26 @@ A user-visible change adds one small file under [`changelog.d/`](changelog.d/)
 in the same pull request, and leaves `CHANGELOG.md` alone. When every branch
 added its entries under `## [Unreleased]`, any two pull requests in flight
 edited the same lines and conflicted in Git, however independent their changes.
-Separate files do not. The release commit folds the fragments into
+Files of their own do not. The release commit folds the fragments into
 `CHANGELOG.md` and deletes them, so between releases `Unreleased` stays empty.
 
-Name the file `<slug>.<section>.md`:
+Create the file with:
 
-- `<slug>` is your branch name in lowercase, with `/` and any other character
-  outside `a-z`, `0-9` and `-` replaced by `-`: `fix/check-conflicts-schema`
-  writes `fix-check-conflicts-schema.fixed.md`. Branch names are unique, so two
-  open pull requests cannot pick the same file.
+```console
+cargo run --quiet --example changelog -- new <section> <words>
+```
+
 - `<section>` is `added`, `changed`, `deprecated`, `removed`, `fixed`,
   `security` or `migration`. A change with entries in two sections adds two
   files.
+- `<words>` says what the change is, in lowercase letters, digits and hyphens,
+  such as `doctor-names-the-ledger`.
+
+It creates `changelog.d/<words>-<id>.<section>.md`, where `<id>` is eight random
+hexadecimal digits, and prints its path. You can also name the file yourself in
+that form. The id is what keeps two open pull requests from adding the same
+file: a branch name would not, because `fix/a-b` and `fix-a/b` come out alike
+and two forks can use the same one.
 
 The file holds the entries exactly as `CHANGELOG.md` will show them, in the
 style the changelog already uses: each entry starts with `- ` at the start of a
@@ -177,10 +185,12 @@ has anything under `## [Unreleased]`. A branch that wrote its entries there the
 old way moves them into fragments with:
 
 ```console
-cargo run --quiet --example changelog -- convert <slug>
+cargo run --quiet --example changelog -- convert <words>
 ```
 
-It writes one fragment per section and empties `Unreleased` again. The tool is
+It writes one fragment per section and empties `Unreleased` again. It moves
+everything that is there, so rebase first onto a `main` that uses fragments:
+entries your branch only inherited would otherwise be released twice. The tool is
 a Cargo example rather than a script so it needs nothing beyond the Rust
 toolchain, behaves the same on every platform, and shares its parser with the
 test that checks the format.

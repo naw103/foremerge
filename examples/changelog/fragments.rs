@@ -2,7 +2,7 @@
 //! `changelog.d/`, and the release commit folds them into `CHANGELOG.md`.
 //! When every branch added its entries under `## [Unreleased]` instead, any
 //! two pull requests in flight edited the same lines and conflicted in Git,
-//! however independent their changes. Separate files cannot.
+//! however independent their changes. Files of their own do not.
 //!
 //! The format is documented in `CONTRIBUTING.md`. This module is shared by
 //! `examples/changelog/main.rs`, which contributors and the release checklist
@@ -10,7 +10,7 @@
 //! `make verify` and CI, run. It uses the standard library only.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 /// Where fragments live, relative to the repository root.
@@ -64,22 +64,46 @@ pub fn parse_name(name: &str) -> Result<usize, String> {
         })
 }
 
-/// A slug is lowercase ASCII letters, digits and inner hyphens, so that two
-/// branches cannot pick names that differ only in case on a case-insensitive
-/// file system.
-pub fn check_slug(slug: &str) -> Result<(), String> {
-    let valid = !slug.is_empty()
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && slug
+/// The words of a slug are lowercase ASCII letters, digits and inner hyphens,
+/// so that two names cannot differ only in case on a case-insensitive file
+/// system.
+pub fn check_words(words: &str) -> Result<(), String> {
+    let valid = !words.is_empty()
+        && !words.starts_with('-')
+        && !words.ends_with('-')
+        && words
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
     if valid {
         Ok(())
     } else {
         Err(format!(
-            "the slug `{slug}` must be lowercase letters, digits and hyphens: \
-             your branch name with `/` replaced by `-`"
+            "`{words}` must be a few words in lowercase letters, digits and hyphens"
+        ))
+    }
+}
+
+/// How many random hexadecimal digits end a slug.
+pub const ID_DIGITS: usize = 8;
+
+/// A slug is a few words and a random id, `<words>-<id>`. The words alone,
+/// or a branch name, are not enough: two open pull requests can choose the
+/// same ones, and two branches named `fix/a-b` and `fix-a/b` would too.
+pub fn check_slug(slug: &str) -> Result<(), String> {
+    check_words(slug)?;
+    let identified = slug.rsplit_once('-').is_some_and(|(_, id)| {
+        id.len() == ID_DIGITS
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    });
+    if identified {
+        Ok(())
+    } else {
+        Err(format!(
+            "the slug `{slug}` must end in `-` and {ID_DIGITS} random hexadecimal digits, \
+             which keep two pull requests from choosing one name; \
+             `cargo run --quiet --example changelog -- new <section> <words>` makes one"
         ))
     }
 }
@@ -154,7 +178,9 @@ pub fn read_fragments(dir: &Path) -> Result<Vec<Fragment>, Vec<String>> {
             continue;
         }
         let path = entry.path();
-        if !path.is_file() {
+        // Not followed: a link would put a file from outside the directory,
+        // which a reviewer does not see, into the release.
+        if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
             problems.push(format!(
                 "{name}: only fragment files belong in {FRAGMENT_DIR}/"
             ));
@@ -220,9 +246,9 @@ pub fn check_changelog(changelog: &str) -> Result<(), String> {
         return Err(format!(
             "{CHANGELOG}:{}: `{}` is under `{UNRELEASED}`, which stays empty between \
              releases. Unreleased changes are fragments in {FRAGMENT_DIR}/ (see \
-             CONTRIBUTING.md). Move these with \
-             `cargo run --quiet --example changelog -- convert <slug>`, where <slug> \
-             is your branch name with `/` replaced by `-`.",
+             CONTRIBUTING.md). Move your own entries with \
+             `cargo run --quiet --example changelog -- convert <words>`, where <words> \
+             says what your change is, such as `doctor-names-the-ledger`.",
             index + 1,
             lines[index]
         ));
@@ -405,31 +431,116 @@ pub fn preview(root: &Path) -> Result<String, String> {
     ))
 }
 
+/// Writes a fragment's empty file for its author to fill in, and returns its
+/// name. The check fails until it holds an entry.
+pub fn create(root: &Path, section: &str, slug: &str) -> Result<String, String> {
+    let name = format!("{slug}.{section}.md");
+    parse_name(&name)?;
+    let dir = root.join(FRAGMENT_DIR);
+    fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(&name))
+        .map_err(|error| format!("create {FRAGMENT_DIR}/{name}: {error}"))?;
+    Ok(name)
+}
+
+/// Replaces `path` with `contents` in one step. They are written to a file
+/// beside it and renamed over it only once complete, so a write that fails
+/// leaves `path` as it was.
+fn replace(path: &Path, contents: &str) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // A dotfile, which is never read as a fragment.
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        if let Ok(metadata) = fs::metadata(path) {
+            fs::set_permissions(&staged, metadata.permissions())?;
+        }
+        fs::rename(&staged, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    written
+}
+
+/// Whether `changelog`'s section for `version` already holds every entry of
+/// `fragments`, each under its own heading: what a fold that could not delete
+/// its fragments leaves.
+fn already_folded(changelog: &str, fragments: &[Fragment], version: &str) -> bool {
+    let heading = format!("## [{version}] ");
+    let body = changelog
+        .lines()
+        .skip_while(|line| !line.starts_with(&heading))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .collect::<Vec<_>>();
+    !fragments.is_empty()
+        && fragments.iter().all(|fragment| {
+            let title = format!("### {}", SECTIONS[fragment.section].1);
+            let section = body
+                .iter()
+                .skip_while(|line| line.trim_end() != title)
+                .skip(1)
+                .take_while(|line| !line.starts_with("### "))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let released = split_entries(&section).unwrap_or_default();
+            split_entries(&fragment.text)
+                .is_ok_and(|entries| entries.iter().all(|entry| released.contains(entry)))
+        })
+}
+
 /// The release step: folds every fragment into `CHANGELOG.md` under
 /// `## [<version>] - <date>` and then deletes the fragments, keeping
-/// `README.md`. Nothing is written unless every check passes. Returns the
-/// names of the fragments it folded.
+/// `README.md`. Nothing is written unless every check passes, and no fragment
+/// is deleted before the changelog holds it. If some could not be deleted,
+/// running the same release again deletes the rest and leaves the changelog
+/// alone. Returns the names of the fragments it folded, or only deleted.
 pub fn release(root: &Path, version: &str, date: &str) -> Result<Vec<String>, String> {
     let dir = root.join(FRAGMENT_DIR);
     let fragments = read_fragments(&dir).map_err(|problems| problems.join("\n"))?;
     let path = root.join(CHANGELOG);
     let changelog =
         fs::read_to_string(&path).map_err(|error| format!("read {CHANGELOG}: {error}"))?;
-    let folded = fold(&changelog, &fragments, version, date)?;
-    fs::write(&path, folded).map_err(|error| format!("write {CHANGELOG}: {error}"))?;
-    let mut names = Vec::new();
-    for fragment in fragments {
-        fs::remove_file(dir.join(&fragment.name))
-            .map_err(|error| format!("remove {FRAGMENT_DIR}/{}: {error}", fragment.name))?;
-        names.push(fragment.name);
+    check_version(version)?;
+    if !already_folded(&changelog, &fragments, version) {
+        let folded = fold(&changelog, &fragments, version, date)?;
+        replace(&path, &folded)
+            .map_err(|error| format!("write {CHANGELOG}: {error}; nothing was changed"))?;
     }
-    Ok(names)
+    let mut names = Vec::new();
+    let mut kept = Vec::new();
+    for fragment in fragments {
+        match fs::remove_file(dir.join(&fragment.name)) {
+            Ok(()) => names.push(fragment.name),
+            Err(error) => kept.push(format!("{FRAGMENT_DIR}/{}: {error}", fragment.name)),
+        }
+    }
+    if kept.is_empty() {
+        Ok(names)
+    } else {
+        Err(format!(
+            "{CHANGELOG} has the {version} section, but these fragments could not be deleted. \
+             Run the same release again to delete them, before you edit that section:\n{}",
+            kept.join("\n")
+        ))
+    }
 }
 
 /// Moves the entries under `## [Unreleased]` in `CHANGELOG.md` into
 /// fragments named after `slug` and empties that section. Refuses, writing
-/// nothing, if a fragment of that name already exists. Returns the names of
-/// the fragments it wrote.
+/// nothing, if a fragment of that name already exists. If a write fails, the
+/// fragments it wrote are removed again, so the entries are never in both
+/// places. Returns the names of the fragments it wrote.
 pub fn convert_unreleased(root: &Path, slug: &str) -> Result<Vec<String>, String> {
     let path = root.join(CHANGELOG);
     let changelog =
@@ -442,30 +553,55 @@ pub fn convert_unreleased(root: &Path, slug: &str) -> Result<Vec<String>, String
         ));
     }
     fs::create_dir_all(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    for (name, text) in &files {
-        fs::write(dir.join(name), text)
-            .map_err(|error| format!("write {FRAGMENT_DIR}/{name}: {error}"))?;
+    let mut written: Vec<&str> = Vec::new();
+    let result = files
+        .iter()
+        .try_for_each(|(name, text)| {
+            replace(&dir.join(name), text)
+                .map_err(|error| format!("write {FRAGMENT_DIR}/{name}: {error}"))?;
+            written.push(name);
+            Ok(())
+        })
+        .and_then(|()| {
+            replace(&path, &emptied).map_err(|error| format!("write {CHANGELOG}: {error}"))
+        });
+    if let Err(problem) = result {
+        let left: Vec<String> = written
+            .iter()
+            .filter(|name| fs::remove_file(dir.join(name)).is_err())
+            .map(|name| format!("{FRAGMENT_DIR}/{name}"))
+            .collect();
+        return Err(if left.is_empty() {
+            format!("{problem}; nothing was changed")
+        } else {
+            format!(
+                "{problem}; {CHANGELOG} is unchanged, so delete {} before you try again",
+                left.join(", ")
+            )
+        });
     }
-    fs::write(&path, emptied).map_err(|error| format!("write {CHANGELOG}: {error}"))?;
     Ok(files.into_iter().map(|(name, _)| name).collect())
 }
 
-/// `MAJOR.MINOR.PATCH`, with an optional `-<pre-release>`.
+/// `MAJOR.MINOR.PATCH`, with an optional `-<pre-release>`, as Semantic
+/// Versioning writes them: no leading zeros and no empty identifier.
 fn check_version(version: &str) -> Result<(), String> {
     let (core, pre) = match version.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (version, None),
     };
-    let parts: Vec<&str> = core.split('.').collect();
-    let core_ok = parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let number = |part: &str| digits(part) && (part == "0" || !part.starts_with('0'));
+    let core_ok = core.split('.').count() == 3 && core.split('.').all(number);
     let pre_ok = pre.is_none_or(|pre| {
-        !pre.is_empty()
-            && pre
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+        pre.split('.').all(|part| {
+            number(part)
+                || (!digits(part)
+                    && !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        })
     });
     if core_ok && pre_ok {
         Ok(())
@@ -476,20 +612,28 @@ fn check_version(version: &str) -> Result<(), String> {
     }
 }
 
-/// `YYYY-MM-DD`.
+/// `YYYY-MM-DD`, and a day that exists.
 fn check_date(date: &str) -> Result<(), String> {
     let bytes = date.as_bytes();
-    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
     let shaped = bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && digits(0..4)
-        && digits(5..7)
-        && digits(8..10);
-    let in_range = shaped
-        && matches!(date[5..7].parse::<u8>(), Ok(1..=12))
-        && matches!(date[8..10].parse::<u8>(), Ok(1..=31));
-    if in_range {
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    let exists = shaped && {
+        let number = |range: std::ops::Range<usize>| date[range].parse::<u32>().unwrap_or(0);
+        let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => 0,
+        };
+        (1..=days).contains(&day)
+    };
+    if exists {
         Ok(())
     } else {
         Err(format!("`{date}` is not a date; use YYYY-MM-DD"))

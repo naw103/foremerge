@@ -116,10 +116,11 @@ cargo test --lib <module>::
 - **The version string lives in nine files plus the lockfile.** Do not bump
   it outside a release commit.
 - **A changelog entry is a new file, not an edit to `CHANGELOG.md`.** A
-  user-visible change adds `changelog.d/<slug>.<section>.md` in the same pull
-  request, with `<slug>` its branch name, `/` replaced by `-`. `Unreleased`
-  in `CHANGELOG.md` stays empty until the release commit folds the fragments
-  in. `tests/changelog_fragments.rs` fails on a malformed fragment or an entry
+  user-visible change adds its own file under `changelog.d/` in the same pull
+  request. `cargo run --quiet --example changelog -- new <section> <words>`
+  creates one under a name no other change has. `Unreleased` in `CHANGELOG.md`
+  stays empty until the release commit folds the fragments in.
+  `tests/changelog_fragments.rs` fails on a malformed fragment or an entry
   under `Unreleased`. See `CONTRIBUTING.md`.
 - **A ledger schema bump is a breaking change.** An older binary refuses a
   migrated ledger. It needs a minor version and a migration note, and it is
