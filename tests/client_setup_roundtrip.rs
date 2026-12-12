@@ -27,9 +27,11 @@ const CLIENTS: [&str; 7] = [
     "claude", "cursor", "codex", "gemini", "copilot", "opencode", "goose",
 ];
 
-/// What `goose configure` leaves behind: setup adds its entry to Goose's
-/// configuration but never creates the file, which would skip Goose's own
-/// first-run setup.
+/// The clients whose registration setup writes. It prints Goose's for the user
+/// to add: that file holds every provider and extension they have.
+const REGISTERED: [&str; 6] = ["claude", "cursor", "codex", "gemini", "copilot", "opencode"];
+
+/// What `goose configure` leaves behind.
 const GOOSE_CONFIGURED: &str = "\
 GOOSE_PROVIDER: openai
 extensions:
@@ -48,7 +50,7 @@ static STUB_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 type Test = (&'static str, fn());
 
-const TESTS: [Test; 5] = [
+const TESTS: [Test; 7] = [
     (
         "setup_then_doctor_agree_for_every_client_and_binary_name",
         setup_then_doctor_agree_for_every_client_and_binary_name,
@@ -68,6 +70,14 @@ const TESTS: [Test; 5] = [
     (
         "goose_waits_for_its_own_first_run_and_doctor_says_so",
         goose_waits_for_its_own_first_run_and_doctor_says_so,
+    ),
+    (
+        "goose_setup_prints_an_entry_that_doctor_accepts_once_pasted",
+        goose_setup_prints_an_entry_that_doctor_accepts_once_pasted,
+    ),
+    (
+        "force_moves_every_client_to_the_binary_that_ran_it",
+        force_moves_every_client_to_the_binary_that_ran_it,
     ),
 ];
 
@@ -360,7 +370,32 @@ impl Fixture {
         doctor["data"]["clients"][0].clone()
     }
 
-    /// The project or user configuration file setup writes for `client`.
+    /// Registers `binary` with `client`, adding the entry by hand where setup
+    /// only prints it.
+    fn register(&self, binary: &Path, client: &str) {
+        let setup = self.foremerge(binary, &["setup", client]);
+        if client == "goose" {
+            self.paste_goose_entry(&setup["data"]["clients"][0]);
+        }
+    }
+
+    /// Does what setup's Goose step says: puts the lines it printed under
+    /// `extensions:`, exactly as printed, in place of any entry there.
+    fn paste_goose_entry(&self, report: &Value) {
+        let step = report["next_step"]
+            .as_str()
+            .unwrap_or_else(|| panic!("setup prints no Goose entry: {report}"));
+        let (_, entry) = step
+            .split_once('\n')
+            .unwrap_or_else(|| panic!("the step holds no entry: {step}"));
+        fs::write(
+            &self.goose_config,
+            GOOSE_CONFIGURED.replace("extensions:\n", &format!("extensions:\n{entry}\n")),
+        )
+        .expect("add the printed Goose entry");
+    }
+
+    /// The client's project or user configuration file.
     fn config_file(&self, client: &str) -> PathBuf {
         match client {
             "codex" => self.codex_state.clone(),
@@ -378,7 +413,7 @@ impl Fixture {
     fn registered_command(&self, client: &str) -> Option<String> {
         let file = self.config_file(client);
         if client == "goose" {
-            // Setup writes the command as a double-quoted scalar, which is a
+            // Setup prints the command as a double-quoted scalar, which is a
             // JSON string.
             let text = fs::read_to_string(file).ok()?;
             let entry = text.split("\n  foremerge:\n").nth(1)?;
@@ -519,7 +554,7 @@ fn assert_ready(fixture: &Fixture, client: &str, binary: &Path) {
 
 fn setup_then_doctor_agree_for_every_client_and_binary_name() {
     for binary in binaries() {
-        for client in CLIENTS {
+        for client in REGISTERED {
             let fixture = Fixture::new();
             let setup = fixture.foremerge(binary, &["setup", client]);
             let report = &setup["data"]["clients"][0];
@@ -546,7 +581,7 @@ fn setup_then_doctor_agree_for_every_client_and_binary_name() {
 /// which rewrote the same `.exe` path, which doctor rejected again.
 fn doctors_force_step_repairs_a_stale_registration_under_every_name() {
     for binary in binaries() {
-        for client in CLIENTS {
+        for client in REGISTERED {
             let fixture = Fixture::new();
             fixture.foremerge(binary, &["setup", client, "--skip-mcp"]);
             fixture.write_stale_registration(client);
@@ -619,7 +654,7 @@ fn doctor_in_an_unconfigured_worktree_names_the_setup_to_run_there() {
                 .to_string()
         };
 
-        fixture.foremerge(binary, &["setup", client]);
+        fixture.register(binary, client);
         let step = next_step(&worktree);
         assert!(
             step.contains(&format!("from this worktree ({})", canonical(&worktree)))
@@ -657,7 +692,7 @@ fn doctor_in_an_unconfigured_worktree_names_the_setup_to_run_there() {
 fn doctor_never_names_setup_for_a_file_setup_will_not_rewrite() {
     let binary = foremerge_bin();
     let command = binary.to_string_lossy().into_owned();
-    for client in ["gemini", "copilot", "opencode", "goose"] {
+    for client in ["gemini", "copilot", "opencode"] {
         let fixture = Fixture::new();
         fixture.foremerge(binary, &["setup", client, "--skip-mcp"]);
         let root = fixture
@@ -668,30 +703,24 @@ fn doctor_never_names_setup_for_a_file_setup_will_not_rewrite() {
         let (unreadable, by_hand) = match client {
             "gemini" => (
                 "{\n  // mine\n  \"theme\": \"dark\",\n  \"mcpServers\": {},\n}\n".to_string(),
-                Some(format!(
+                format!(
                     "{{\n  // mine\n  \"theme\": \"dark\",\n  \"mcpServers\": {{\"foremerge\": {}}},\n}}\n",
                     json!({ "command": command, "args": ["--cwd", root, "mcp"] })
-                )),
+                ),
             ),
             "copilot" => (
                 "{\n  // mine\n  \"mcpServers\": {\"other\": {\"type\": \"local\", \"command\": \"x\", \"args\": []}},\n}\n".to_string(),
-                Some(format!(
+                format!(
                     "{{\n  // mine\n  \"mcpServers\": {{\"foremerge\": {}}},\n}}\n",
                     json!({ "type": "local", "command": command, "args": ["--cwd", root, "mcp"] })
-                )),
+                ),
             ),
             "opencode" => (
                 "{\n  /* mine */\n  \"mcp\": {\"other\": {\"type\": \"local\", \"command\": [\"x\"]}},\n}\n".to_string(),
-                Some(format!(
+                format!(
                     "{{\n  /* mine */\n  \"mcp\": {{\"foremerge\": {}}},\n}}\n",
                     json!({ "type": "local", "command": [command, "--cwd", root, "mcp"] })
-                )),
-            ),
-            // A flow mapping: valid YAML, but not the layout Goose writes, so
-            // setup does not take it apart.
-            "goose" => (
-                "GOOSE_PROVIDER: openai\nextensions: {developer: {enabled: true, type: builtin, name: developer}}\n".to_string(),
-                None,
+                ),
             ),
             other => panic!("unknown client {other}"),
         };
@@ -724,15 +753,13 @@ fn doctor_never_names_setup_for_a_file_setup_will_not_rewrite() {
 
         // An entry added by hand is configured, and setup leaves the file,
         // comments and all, exactly as it is.
-        if let Some(by_hand) = by_hand {
-            fs::write(&file, &by_hand).expect("write hand-edited configuration");
-            let setup = fixture.foremerge(binary, &["setup", client]);
-            let report = &setup["data"]["clients"][0];
-            assert_eq!(report["mcp"]["status"], "unchanged", "{client}: {report}");
-            assert_eq!(report["mcp_configured"], true, "{client}: {report}");
-            assert_eq!(fs::read_to_string(&file).unwrap(), by_hand, "{client}");
-            assert_ready(&fixture, client, binary);
-        }
+        fs::write(&file, &by_hand).expect("write hand-edited configuration");
+        let setup = fixture.foremerge(binary, &["setup", client]);
+        let report = &setup["data"]["clients"][0];
+        assert_eq!(report["mcp"]["status"], "unchanged", "{client}: {report}");
+        assert_eq!(report["mcp_configured"], true, "{client}: {report}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), by_hand, "{client}");
+        assert_ready(&fixture, client, binary);
     }
 }
 
@@ -775,4 +802,87 @@ fn goose_waits_for_its_own_first_run_and_doctor_says_so() {
             .is_some_and(|step| step.contains("goose configure")),
         "{diagnostic}"
     );
+}
+
+/// Setup never edits Goose's user configuration, with or without `--force`,
+/// whatever is in it. It prints the entry, and the entry it prints is one
+/// doctor accepts.
+fn goose_setup_prints_an_entry_that_doctor_accepts_once_pasted() {
+    for binary in binaries() {
+        let fixture = Fixture::new();
+        // A flow mapping: valid YAML, but not the layout Goose writes, so
+        // doctor says it cannot tell rather than guessing.
+        let flow = "GOOSE_PROVIDER: openai\nextensions: {developer: {enabled: true, type: builtin, name: developer}}\n";
+        fixture.write_stale_registration("goose");
+        let stale = fs::read_to_string(&fixture.goose_config).expect("read Goose configuration");
+        for (before, words) in [
+            (GOOSE_CONFIGURED, "Add this"),
+            (stale.as_str(), "Replace the `foremerge` entry"),
+            (flow, "Add this"),
+        ] {
+            fs::write(&fixture.goose_config, before).expect("write Goose configuration");
+            for args in [&["setup", "goose"][..], &["setup", "goose", "--force"]] {
+                let setup = fixture.foremerge(binary, args);
+                let report = &setup["data"]["clients"][0];
+                assert_eq!(report["error"], Value::Null, "{report}");
+                assert_eq!(report["mcp"], Value::Null, "{report}");
+                assert_eq!(report["mcp_configured"], false, "{report}");
+                assert!(
+                    report["next_step"]
+                        .as_str()
+                        .is_some_and(|step| step.starts_with(words)),
+                    "{args:?}: {report}"
+                );
+                assert_eq!(
+                    fs::read_to_string(&fixture.goose_config).expect("read Goose configuration"),
+                    before,
+                    "{args:?}: setup must leave Goose's configuration alone"
+                );
+            }
+            let diagnostic = fixture.doctor(binary, "goose");
+            assert_eq!(diagnostic["ready"], false, "{diagnostic}");
+            let step = diagnostic["next_step"].as_str().unwrap_or_default();
+            assert!(
+                step.contains("`foremerge setup goose`") && !step.contains("--force"),
+                "doctor must name the command that prints the entry: {diagnostic}"
+            );
+        }
+
+        fs::write(&fixture.goose_config, GOOSE_CONFIGURED).expect("write Goose configuration");
+        fixture.register(binary, "goose");
+        assert_registers(&fixture, "goose", binary);
+        assert_ready(&fixture, "goose", binary);
+        let again = fixture.foremerge(binary, &["setup", "goose"]);
+        let report = &again["data"]["clients"][0];
+        assert_eq!(report["mcp_configured"], true, "{report}");
+        assert_eq!(report["next_step"], Value::Null, "{report}");
+        assert_reports_launch("goose", report, binary);
+    }
+}
+
+/// A working entry for another Foremerge is kept by a plain setup, and moved
+/// by `--force`, which is how a user switches a client to a new install.
+fn force_moves_every_client_to_the_binary_that_ran_it() {
+    let [first, second] = binaries();
+    for client in REGISTERED {
+        let fixture = Fixture::new();
+        fixture.foremerge(first, &["setup", client]);
+        fixture.foremerge(second, &["setup", client]);
+        assert_registers(&fixture, client, first);
+
+        let forced = fixture.foremerge(second, &["setup", client, "--force"]);
+        let report = &forced["data"]["clients"][0];
+        assert_eq!(report["mcp"]["status"], "written", "{client}: {report}");
+        assert_registers(&fixture, client, second);
+        assert_ready(&fixture, client, second);
+
+        // Nothing left to move, so nothing is written. Codex keeps its own
+        // registration, which `--force` always adds again.
+        if client == "codex" {
+            continue;
+        }
+        let again = fixture.foremerge(second, &["setup", client, "--force"]);
+        let report = &again["data"]["clients"][0];
+        assert_eq!(report["mcp"]["status"], "unchanged", "{client}: {report}");
+    }
 }

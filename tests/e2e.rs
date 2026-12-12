@@ -10049,14 +10049,26 @@ fn setup_refuses_a_dangling_symlinked_mcp_config() {
 /// Runs setup with every user-level location a client reads inside the
 /// fixture, so Goose's user configuration is the fixture's and the real home
 /// directory is never touched. Setup runs no client executable, so no stub is
-/// needed; doctor, which does, is covered in `client_setup_roundtrip.rs`.
+/// needed; doctor's readiness, which does, is covered in
+/// `client_setup_roundtrip.rs`.
 fn isolated_setup(repo: &RepoFixture, args: &[&str]) -> (bool, Value) {
+    isolated_foremerge(repo, &repo.root, args)
+}
+
+/// What doctor says about `client` when it is started in `start`.
+fn isolated_diagnosis(repo: &RepoFixture, start: &Path, client: &str) -> Value {
+    let (succeeded, value) = isolated_foremerge(repo, start, &["doctor", "--client", client]);
+    assert!(succeeded, "{client}: {value}");
+    value["data"]["clients"][0].clone()
+}
+
+fn isolated_foremerge(repo: &RepoFixture, start: &Path, args: &[&str]) -> (bool, Value) {
     let home = repo.temp.path().join("home");
     fs::create_dir_all(&home).expect("create fixture home");
     let output = Command::new(foremerge_bin())
         .arg("--json")
         .arg("--cwd")
-        .arg(&repo.root)
+        .arg(start)
         .args(args)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -10066,16 +10078,6 @@ fn isolated_setup(repo: &RepoFixture, args: &[&str]) -> (bool, Value) {
         .output()
         .expect("run foremerge setup");
     (output.status.success(), parse_cli_json(&output))
-}
-
-/// Where Goose keeps its user configuration under `isolated_setup`.
-fn isolated_goose_config(repo: &RepoFixture) -> PathBuf {
-    let home = repo.temp.path().join("home");
-    if cfg!(windows) {
-        home.join("AppData/Block/goose/config/config.yaml")
-    } else {
-        home.join(".config/goose/config.yaml")
-    }
 }
 
 fn write_creating_parents(path: &Path, content: &str) {
@@ -10088,7 +10090,6 @@ fn setup_new_clients_merge_into_existing_configuration_and_rerun_as_no_ops() {
     let repo = create_repo();
     let root = repo.root.canonicalize().expect("canonicalize repository");
     let root = root.to_string_lossy().into_owned();
-    let goose_before = "GOOSE_PROVIDER: openai\nextensions:\n  developer:\n    enabled: true\n    name: developer\n    type: builtin\nGOOSE_MODEL: gpt-4o\n";
     let clients = [
         (
             "gemini",
@@ -10107,12 +10108,6 @@ fn setup_new_clients_merge_into_existing_configuration_and_rerun_as_no_ops() {
             ".opencode",
             repo.root.join("opencode.json"),
             r#"{"$schema": "https://opencode.ai/config.json", "model": "x/y", "mcp": {"other": {"type": "local", "command": ["other"]}}}"#,
-        ),
-        (
-            "goose",
-            ".agents",
-            isolated_goose_config(&repo),
-            goose_before,
         ),
     ];
     for (client, skill_dir, path, before) in &clients {
@@ -10136,68 +10131,51 @@ fn setup_new_clients_merge_into_existing_configuration_and_rerun_as_no_ops() {
             "{client}: the skill goes in the client's own skill directory"
         );
         let written = fs::read_to_string(path).unwrap();
-        if *client == "goose" {
-            assert!(
-                written.starts_with(&goose_before[..goose_before.find("GOOSE_MODEL").unwrap()]),
-                "goose: everything before the new entry is untouched:\n{written}"
-            );
-            assert!(written.ends_with("GOOSE_MODEL: gpt-4o\n"), "{written}");
-            assert!(
-                written.contains("  foremerge:\n    enabled: true\n    type: stdio\n"),
-                "{written}"
-            );
-            assert!(written.contains("    args: [mcp]\n"), "{written}");
-            assert!(
-                !written.contains("--cwd"),
-                "goose's entry is user level, so it must not pin one repository:\n{written}"
-            );
-        } else {
-            let value: Value = serde_json::from_str(&written).unwrap();
-            let (entry, others) = match *client {
-                "opencode" => (&value["mcp"]["foremerge"], &value["mcp"]["other"]),
-                _ => (
-                    &value["mcpServers"]["foremerge"],
-                    &value["mcpServers"]["other"],
-                ),
-            };
-            assert!(
-                others.is_object(),
-                "{client}: other servers survive: {value}"
-            );
-            let (command, args) = match *client {
-                "opencode" => {
-                    assert_eq!(entry["type"], "local", "{value}");
-                    let command = entry["command"].as_array().unwrap();
-                    (command[0].clone(), Value::Array(command[1..].to_vec()))
-                }
-                _ => (entry["command"].clone(), entry["args"].clone()),
-            };
-            assert_eq!(
-                Path::new(command.as_str().unwrap()).file_name(),
-                Some(OsStr::new(&format!(
-                    "foremerge{}",
-                    std::env::consts::EXE_SUFFIX
-                ))),
-                "{client}: {value}"
-            );
-            assert_eq!(args, json!(["--cwd", root, "mcp"]), "{client}: {value}");
-            match *client {
-                "gemini" => {
-                    assert_eq!(value["theme"], "dark");
-                    assert_eq!(value["zeta"], 1);
-                    assert_eq!(value["mcpServers"]["other"]["args"], json!(["--x"]));
-                }
-                "copilot" => {
-                    assert_eq!(entry["type"], "local", "{value}");
-                    assert_eq!(entry["tools"], json!(["*"]), "{value}");
-                }
-                _ => {
-                    assert_eq!(value["model"], "x/y");
-                    assert!(
-                        written.trim_start().starts_with("{\n  \"$schema\""),
-                        "opencode: key order is kept:\n{written}"
-                    );
-                }
+        let value: Value = serde_json::from_str(&written).unwrap();
+        let (entry, others) = match *client {
+            "opencode" => (&value["mcp"]["foremerge"], &value["mcp"]["other"]),
+            _ => (
+                &value["mcpServers"]["foremerge"],
+                &value["mcpServers"]["other"],
+            ),
+        };
+        assert!(
+            others.is_object(),
+            "{client}: other servers survive: {value}"
+        );
+        let (command, args) = match *client {
+            "opencode" => {
+                assert_eq!(entry["type"], "local", "{value}");
+                let command = entry["command"].as_array().unwrap();
+                (command[0].clone(), Value::Array(command[1..].to_vec()))
+            }
+            _ => (entry["command"].clone(), entry["args"].clone()),
+        };
+        assert_eq!(
+            Path::new(command.as_str().unwrap()).file_name(),
+            Some(OsStr::new(&format!(
+                "foremerge{}",
+                std::env::consts::EXE_SUFFIX
+            ))),
+            "{client}: {value}"
+        );
+        assert_eq!(args, json!(["--cwd", root, "mcp"]), "{client}: {value}");
+        match *client {
+            "gemini" => {
+                assert_eq!(value["theme"], "dark");
+                assert_eq!(value["zeta"], 1);
+                assert_eq!(value["mcpServers"]["other"]["args"], json!(["--x"]));
+            }
+            "copilot" => {
+                assert_eq!(entry["type"], "local", "{value}");
+                assert_eq!(entry["tools"], json!(["*"]), "{value}");
+            }
+            _ => {
+                assert_eq!(value["model"], "x/y");
+                assert!(
+                    written.trim_start().starts_with("{\n  \"$schema\""),
+                    "opencode: key order is kept:\n{written}"
+                );
             }
         }
 
@@ -10228,11 +10206,6 @@ fn setup_new_clients_refuse_an_unparseable_file_even_with_force() {
             "opencode",
             repo.root.join("opencode.json"),
             "{ /* never closed\n",
-        ),
-        (
-            "goose",
-            isolated_goose_config(&repo),
-            "GOOSE_PROVIDER: openai\nextensions:\n\tdeveloper:\n",
         ),
     ];
     for (client, path, content) in &clients {
@@ -10307,6 +10280,235 @@ fn setup_copilot_keeps_a_bare_file_bare_and_flags_a_stale_shadowing_entry() {
     );
 }
 
+/// `mcpServers` or `mcp` around one `foremerge` entry that runs `command`.
+fn client_document(client: &str, command: &str, args: &[&str], cwd: Option<&str>) -> Value {
+    let mut entry = match client {
+        "opencode" => {
+            let mut whole = vec![command];
+            whole.extend(args);
+            json!({ "type": "local", "command": whole })
+        }
+        "copilot" => json!({ "type": "local", "command": command, "args": args }),
+        _ => json!({ "command": command, "args": args }),
+    };
+    if let Some(cwd) = cwd {
+        entry["cwd"] = json!(cwd);
+    }
+    match client {
+        "opencode" => json!({ "mcp": { "foremerge": entry } }),
+        _ => json!({ "mcpServers": { "foremerge": entry } }),
+    }
+}
+
+/// Each client reads several files and launches the entry in the one it
+/// prefers. Setup and doctor judge that entry, and name the file it is in.
+#[test]
+fn clients_are_judged_by_the_file_they_prefer() {
+    let gone = "/gone/foremerge";
+    // The client, the file it prefers to the one setup writes, and the
+    // directory it has to be started in for that.
+    for (client, preferred, start) in [
+        ("opencode", ".opencode/opencode.json", ""),
+        ("opencode", ".opencode/opencode.jsonc", ""),
+        ("opencode", "packages/api/opencode.json", "packages/api"),
+        ("copilot", ".mcp.json", ""),
+        ("copilot", "packages/api/.mcp.json", "packages/api"),
+        ("copilot", "packages/api/.github/mcp.json", "packages/api"),
+    ] {
+        let repo = create_repo();
+        let start = repo.root.join(start);
+        fs::create_dir_all(&start).expect("create start directory");
+        let preferred = repo.root.join(preferred);
+        let context = format!("{client}, {}", preferred.display());
+        write_creating_parents(
+            &preferred,
+            &client_document(client, gone, &["mcp"], None).to_string(),
+        );
+
+        let (succeeded, setup) = isolated_foremerge(&repo, &start, &["setup", client]);
+        assert!(succeeded, "{context}: {setup}");
+        let report = &setup["data"]["clients"][0];
+        assert_eq!(report["mcp"]["status"], "written", "{context}: {report}");
+        for judged in [report.clone(), isolated_diagnosis(&repo, &start, client)] {
+            assert_eq!(judged["mcp_configured"], false, "{context}: {judged}");
+            assert_eq!(judged["mcp_command"], gone, "{context}: {judged}");
+        }
+        let step = report["next_step"].as_str().unwrap_or_default();
+        let name = preferred.file_name().unwrap().to_string_lossy();
+        let directory = preferred.parent().unwrap().file_name().unwrap();
+        assert!(
+            step.contains(&*Path::new(directory).join(&*name).to_string_lossy())
+                && step.contains("prefers"),
+            "{context}: the step names the file the client reads: {step}"
+        );
+
+        // With nothing nearer, the entry setup wrote is the one that counts.
+        fs::remove_file(&preferred).expect("remove the preferred file");
+        let diagnosis = isolated_diagnosis(&repo, &start, client);
+        assert_eq!(diagnosis["mcp_configured"], true, "{context}: {diagnosis}");
+    }
+}
+
+/// A nested file belongs to a client started beside it, and to no other.
+#[test]
+fn a_nested_client_file_does_not_affect_the_rest_of_the_repository() {
+    for (client, nested) in [("opencode", "opencode.json"), ("copilot", ".mcp.json")] {
+        let repo = create_repo();
+        let (succeeded, setup) = isolated_setup(&repo, &["setup", client]);
+        assert!(succeeded, "{client}: {setup}");
+        write_creating_parents(
+            &repo.root.join("packages/api").join(nested),
+            &client_document(client, "/gone/foremerge", &["mcp"], None).to_string(),
+        );
+        fs::create_dir_all(repo.root.join("packages/web")).expect("create sibling");
+        for (start, configured) in [
+            ("", true),
+            ("packages", true),
+            ("packages/web", true),
+            ("packages/api", false),
+        ] {
+            let diagnosis = isolated_diagnosis(&repo, &repo.root.join(start), client);
+            assert_eq!(
+                diagnosis["mcp_configured"], configured,
+                "{client} started in {start:?}: {diagnosis}"
+            );
+        }
+    }
+}
+
+/// A file the client reads first and Foremerge cannot read is reported, not
+/// passed over for one lower down.
+#[test]
+fn an_unreadable_preferred_client_file_is_a_problem_doctor_names() {
+    for (client, preferred) in [
+        ("opencode", ".opencode/opencode.json"),
+        ("copilot", ".mcp.json"),
+    ] {
+        let repo = create_repo();
+        let (succeeded, setup) = isolated_setup(&repo, &["setup", client]);
+        assert!(succeeded, "{client}: {setup}");
+        write_creating_parents(&repo.root.join(preferred), "{ never closed");
+        let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+        assert_eq!(diagnosis["mcp_configured"], false, "{client}: {diagnosis}");
+        let (succeeded, setup) = isolated_setup(&repo, &["setup", client]);
+        assert!(succeeded, "{client}: {setup}");
+        let report = &setup["data"]["clients"][0];
+        assert_eq!(report["mcp_configured"], false, "{client}: {report}");
+        assert!(
+            report["next_step"].as_str().is_some_and(|step| {
+                step.contains("Fix the file") && step.contains(preferred.trim_start_matches('.'))
+            }),
+            "{client}: {report}"
+        );
+    }
+}
+
+/// Several clients start a server in the `cwd` its entry names, and a server
+/// with no `--cwd` serves the repository it starts in. An entry that starts
+/// somewhere else serves somebody else's ledger.
+#[test]
+fn a_client_entry_that_starts_in_another_repository_is_not_configured() {
+    let binary = foremerge_bin().to_string_lossy().into_owned();
+    for client in ["gemini", "copilot", "opencode", "claude", "cursor"] {
+        let repo = create_repo();
+        let other = create_repo();
+        let other_root = other.root.canonicalize().expect("canonicalize other");
+        let other_root = other_root.to_string_lossy();
+        let path = repo.root.join(match client {
+            "gemini" => ".gemini/settings.json",
+            "copilot" => ".github/mcp.json",
+            "opencode" => "opencode.json",
+            "claude" => ".mcp.json",
+            _ => ".cursor/mcp.json",
+        });
+        let (succeeded, setup) = isolated_setup(&repo, &["setup", client, "--skip-mcp"]);
+        assert!(succeeded, "{client}: {setup}");
+        fs::create_dir_all(repo.root.join("src")).expect("create directory");
+        for (cwd, configured) in [
+            (None, true),
+            (Some("."), true),
+            (Some("src"), true),
+            (Some(&*other_root), false),
+            (Some("/gone"), false),
+            (Some(""), false),
+        ] {
+            write_creating_parents(
+                &path,
+                &client_document(client, &binary, &["mcp"], cwd).to_string(),
+            );
+            let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+            assert_eq!(
+                diagnosis["mcp_configured"], configured,
+                "{client} with cwd {cwd:?}: {diagnosis}"
+            );
+        }
+
+        write_creating_parents(
+            &path,
+            &client_document(client, &binary, &["mcp"], Some(&other_root)).to_string(),
+        );
+        let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+        assert!(
+            diagnosis["mcp_config_warnings"][0]
+                .as_str()
+                .is_some_and(|warning| {
+                    warning.contains("different repository")
+                        && warning.contains(&*other_root)
+                        && warning.contains("with cwd")
+                }),
+            "{client}: {diagnosis}"
+        );
+        let (succeeded, refusal) = isolated_setup(&repo, &["setup", client]);
+        assert!(!succeeded, "{client}: {refusal}");
+        assert_eq!(refusal["error"]["code"], "ALREADY_EXISTS", "{refusal}");
+        let (succeeded, forced) = isolated_setup(&repo, &["setup", client, "--force"]);
+        assert!(succeeded, "{client}: {forced}");
+        let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+        assert_eq!(diagnosis["mcp_configured"], true, "{client}: {diagnosis}");
+        assert_eq!(
+            diagnosis.get("mcp_config_warnings"),
+            None,
+            "{client}: {diagnosis}"
+        );
+    }
+}
+
+/// The warnings about a tracked entry cover every project file a client reads,
+/// not only Claude Code's and Cursor's.
+#[test]
+fn doctor_warns_when_any_client_file_pinning_this_machine_is_tracked() {
+    for (client, path) in [
+        ("gemini", ".gemini/settings.json"),
+        ("copilot", ".github/mcp.json"),
+        ("opencode", "opencode.json"),
+        ("opencode", "opencode.jsonc"),
+    ] {
+        let repo = create_repo();
+        if path.ends_with(".jsonc") {
+            write_creating_parents(&repo.root.join(path), "{}");
+        }
+        let (succeeded, setup) = isolated_setup(&repo, &["setup", client]);
+        assert!(succeeded, "{path}: {setup}");
+        let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+        assert_eq!(
+            diagnosis.get("mcp_config_warnings"),
+            None,
+            "{path}: untracked: {diagnosis}"
+        );
+        git(&repo.root, ["add", path]);
+        let diagnosis = isolated_diagnosis(&repo, &repo.root, client);
+        let warning = diagnosis["mcp_config_warnings"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{path}: no warning: {diagnosis}"));
+        assert!(
+            warning.contains("is tracked by Git")
+                && warning.contains("--cwd")
+                && warning.contains(&format!("git rm --cached {path}")),
+            "{path}: {warning}"
+        );
+    }
+}
+
 #[test]
 fn setup_replaces_a_differing_new_client_entry_only_with_force_and_in_place() {
     let repo = create_repo();
@@ -10317,46 +10519,32 @@ fn setup_replaces_a_differing_new_client_entry_only_with_force_and_in_place() {
         &opencode,
         r#"{"mcp": {"servers": {"foremerge": {"type": "local", "command": ["/gone/foremerge", "mcp"], "disabled": false}}}}"#,
     );
-    let goose = isolated_goose_config(&repo);
-    let goose_before = "extensions:\n  foremerge:\n    enabled: true\n    type: stdio\n    cmd: /gone/foremerge\n    args:\n    - mcp\n  developer:\n    enabled: true\n    name: developer\n    type: builtin\nGOOSE_MODEL: gpt-4o\n";
-    write_creating_parents(&goose, goose_before);
+    let (client, path, label) = ("opencode", &opencode, "mcp.servers.foremerge");
+    let before = fs::read_to_string(path).unwrap();
+    let (succeeded, refusal) = isolated_setup(&repo, &["setup", client]);
+    assert!(!succeeded, "{client}: {refusal}");
+    assert_eq!(refusal["error"]["code"], "ALREADY_EXISTS", "{refusal}");
+    let message = refusal["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(label)
+            && message.contains("--force")
+            && message.contains("/gone/foremerge"),
+        "{client}: the refusal names the entry and the way past it: {refusal}"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), before, "{client}");
 
-    for (client, path, label) in [
-        ("opencode", &opencode, "mcp.servers.foremerge"),
-        ("goose", &goose, "extensions.foremerge"),
-    ] {
-        let before = fs::read_to_string(path).unwrap();
-        let (succeeded, refusal) = isolated_setup(&repo, &["setup", client]);
-        assert!(!succeeded, "{client}: {refusal}");
-        assert_eq!(refusal["error"]["code"], "ALREADY_EXISTS", "{refusal}");
-        let message = refusal["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains(label)
-                && message.contains("--force")
-                && message.contains("/gone/foremerge"),
-            "{client}: the refusal names the entry and the way past it: {refusal}"
-        );
-        assert_eq!(fs::read_to_string(path).unwrap(), before, "{client}");
-
-        let (succeeded, forced) = isolated_setup(&repo, &["setup", client, "--force"]);
-        assert!(succeeded, "{client}: {forced}");
-        assert_eq!(forced["data"]["clients"][0]["mcp"]["status"], "written");
-        let (succeeded, again) = isolated_setup(&repo, &["setup", client]);
-        assert!(succeeded, "{client}: {again}");
-        assert_eq!(again["data"]["clients"][0]["mcp"]["status"], "unchanged");
-    }
+    let (succeeded, forced) = isolated_setup(&repo, &["setup", client, "--force"]);
+    assert!(succeeded, "{client}: {forced}");
+    assert_eq!(forced["data"]["clients"][0]["mcp"]["status"], "written");
+    let (succeeded, again) = isolated_setup(&repo, &["setup", client]);
+    assert!(succeeded, "{client}: {again}");
+    assert_eq!(again["data"]["clients"][0]["mcp"]["status"], "unchanged");
 
     let value: Value = serde_json::from_slice(&fs::read(&opencode).unwrap()).unwrap();
     assert!(value["mcp"].get("foremerge").is_none(), "{value}");
     assert_ne!(
         value["mcp"]["servers"]["foremerge"]["command"][0], "/gone/foremerge",
         "{value}"
-    );
-    let written = fs::read_to_string(&goose).unwrap();
-    assert!(!written.contains("/gone/foremerge"), "{written}");
-    assert!(
-        written.ends_with("  developer:\n    enabled: true\n    name: developer\n    type: builtin\nGOOSE_MODEL: gpt-4o\n"),
-        "the entry after foremerge is untouched:\n{written}"
     );
 }
 

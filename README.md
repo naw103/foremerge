@@ -190,7 +190,8 @@ Use `setup codex`, `setup claude`, or `setup cursor` for one client, and
 `setup gemini`, `setup copilot`, `setup opencode`, or `setup goose` for Gemini
 CLI, GitHub Copilot CLI, OpenCode, or Goose; `setup all` covers the first
 three. Setup preserves unrelated configuration (including key order in project
-MCP JSON).
+MCP JSON). It does not edit Goose's user configuration: it prints the entry to
+add.
 Upgrading Foremerge refreshes its own unedited skill file in place, but a skill
 file you edited, or a differing Foremerge MCP entry, is never replaced unless
 you explicitly pass `--force`. `setup all` attempts every client and reports each

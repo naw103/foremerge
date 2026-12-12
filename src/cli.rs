@@ -1161,6 +1161,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
             let clients = client.clients();
             let reports = integrations::install(
                 &repo.root,
+                &cwd,
                 &clients,
                 &executable,
                 force,
@@ -1265,6 +1266,7 @@ async fn execute(cli: Cli) -> Result<Completion> {
                 integrations::diagnose(
                     repo.as_ref()
                         .map_or(cwd.as_path(), |value| value.root.as_path()),
+                    &cwd,
                     &value.clients(),
                     &executable,
                     &installations,

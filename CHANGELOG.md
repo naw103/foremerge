@@ -345,13 +345,12 @@ changes when they are called out here with a migration note.
   `foremerge` entry and keeps everything else, leaves a current entry alone,
   replaces a differing one only with `--force`, and never rewrites a file it
   cannot parse. These clients read JSON with comments; setup reads such a file
-  but will not rewrite it, and prints the entry to add by hand instead. The
-  Goose entry is user level and portable, like the Codex registration, and
-  setup never creates Goose's configuration file, so Goose's own first-run
-  setup still runs. Copilot CLI prefers a `foremerge` entry in `.mcp.json` to
-  the one in `.github/mcp.json`, so setup and doctor report one there that is
-  not current. `setup all` still means Codex, Claude Code and Cursor. See
-  [Agent client setup](docs/agent-clients.md).
+  but will not rewrite it, and prints the entry to add by hand instead. It
+  never edits Goose's configuration: it prints the entry, and doctor confirms
+  it once you have added it. Setup and doctor judge the entry the client
+  launches, following each client's order of preference from the directory
+  they are run in, and name the file it is in. `setup all` still means Codex,
+  Claude Code and Cursor. See [Agent client setup](docs/agent-clients.md).
 
 ### Changed
 
@@ -539,6 +538,10 @@ changes when they are called out here with a migration note.
 
 ### Fixed
 
+- `doctor` and `setup` also read a `cwd` field in a client's entry, which some
+  clients start the server in. An entry that starts in another repository is no
+  longer reported as configured, and doctor warns that agents would use that
+  repository's ledger. This covers Claude Code and Cursor entries too.
 - `doctor` and `setup` read a client's `--cwd=PATH` the way the server does,
   the same as `--cwd PATH`. Before, only the separate form counted, so an
   entry written `--cwd=/another/repository` was reported ready with no next

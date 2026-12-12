@@ -32,8 +32,9 @@ Goose one at a time, so setup writes nothing for a client you do not use.
 Setup initializes Foremerge state if needed and reports every file or client
 registration it changed. New MCP entries use an absolute binary and repository
 path; the installer also accepts an existing entry that is verifiably current:
-its command is an absolute path to an existing `foremerge` executable and any
-`--cwd` argument points at this repository. A bare or relative command is not
+its command is an absolute path to an existing `foremerge` executable, and any
+`--cwd` argument, or a `cwd` field that some clients start the server in, points
+at this repository. A bare or relative command is not
 current, because the MCP client would resolve it in its own `PATH` and working
 directory rather than this process's. That includes the portable `.mcp.json`
 and `.cursor/mcp.json` templates tracked in a source clone, so running setup in
@@ -57,11 +58,16 @@ body no longer matches its own stamp was edited, and is never replaced without
 as it is, stamped or not, so a source clone's tracked skill files are not
 rewritten.
 
-Setup never replaces an edited skill file or a differing `mcpServers.foremerge`
-entry by default; a stale entry (moved repository, deleted binary) is refused
+Setup never replaces an edited skill file or a differing `foremerge` entry by
+default; a stale entry (moved repository, deleted binary) is refused
 rather than reported as configured. Inspect the existing content first; use
-`--force` only when replacing it is intentional. Use `--skip-mcp` to install
-the skill without changing MCP configuration.
+`--force` only when replacing it is intentional. It also moves an entry that
+works, but launches another `foremerge`, to the binary that ran setup. Use
+`--skip-mcp` to install the skill without changing MCP configuration.
+
+`--user-skill` installs the skill once for a client that has a user-level skill
+directory Foremerge knows. For Gemini CLI, Copilot CLI, OpenCode and Goose it
+installs the repository copy.
 
 `setup all` attempts every requested client even when one fails: the report
 lists each client's result, failed clients carry an `error` field, and the
@@ -77,7 +83,7 @@ command exits nonzero if any client failed.
 | Gemini CLI | `.gemini/skills/foremerge/SKILL.md` | Project `.gemini/settings.json`, `mcpServers.foremerge` |
 | GitHub Copilot CLI | `.github/skills/foremerge/SKILL.md` | Project `.github/mcp.json`, `mcpServers.foremerge` |
 | OpenCode | `.opencode/skills/foremerge/SKILL.md` | Project `opencode.json`, `mcp.foremerge` |
-| Goose | `.agents/skills/foremerge/SKILL.md` | User-level `config.yaml`, `extensions.foremerge` |
+| Goose | `.agents/skills/foremerge/SKILL.md` | Printed for you to add to user-level `config.yaml`, `extensions.foremerge` |
 
 Codex's CLI stores MCP registrations in user-global configuration, not in the
 repository, so Foremerge uses the supported `codex mcp` command rather than
@@ -119,6 +125,17 @@ the entry to add by hand, even with `--force`, and doctor says the same rather
 than suggesting a setup that would refuse. A file setup cannot parse at all is
 never rewritten either.
 
+These clients read more than one file, and the entry they launch can be in
+another one than setup wrote. Setup and doctor follow each client's order of
+preference from the directory you run them in, judge the entry the client picks,
+and name the file it is in. They read project files only, not user-level or
+managed settings.
+
+The formats and the order of preference follow each client's documentation.
+Foremerge's tests check what setup writes and doctor reads; they do not run
+these clients. Doctor checks configuration and does not start the client, so
+it cannot tell whether a client that asks you to trust a folder has been told to.
+
 ### Gemini CLI
 
 Setup writes `mcpServers.foremerge` with `command` and `args` to
@@ -138,11 +155,12 @@ adds `foremerge` at the top level rather than an `mcpServers` object, which
 would hide the other servers. Copilot CLI loads project servers only after you
 trust the folder.
 
-Copilot CLI also reads the project `.mcp.json` that Claude Code uses, and when
-both files define `foremerge`, the one in `.mcp.json` wins. If that entry is not
-current for this repository, setup and doctor say so and report the client as
-not configured, because Copilot would launch the stale one; `foremerge setup
-claude --force` repairs it. If it is current but has no `type`, they warn:
+Copilot CLI reads these files from the directory it is started in up to the
+repository root. The nearest directory wins, and in one directory the
+`.mcp.json` that Claude Code also uses wins over `.github/mcp.json`. If the entry
+Copilot picks is not current for this repository, setup and doctor say so and
+report the client as not configured, because Copilot would launch the stale one.
+For the `.mcp.json` at the root, `foremerge setup claude --force` repairs it. If it is current but has no `type`, they warn:
 every server in Copilot CLI's documentation has one, and adding
 `"type": "stdio"` to that entry works for both clients.
 
@@ -153,8 +171,12 @@ that is the file the project has) as a `local` server whose `command` array
 holds the binary and its arguments, and installs the skill in
 `.opencode/skills/`. That is OpenCode's V1 layout, which V2 still reads, so
 the entry works with either. A project that already keeps the entry in V2's
-`mcp.servers` keeps it there. A `foremerge` entry in `.opencode/opencode.json`
-overrides the project file, so doctor reports one that is not current.
+`mcp.servers` keeps it there.
+
+OpenCode reads these files from the directory it is started in upwards, and the
+nearest wins. A `foremerge` entry in any `.opencode/opencode.json` or
+`.opencode/opencode.jsonc` on the way wins over every one outside a `.opencode`
+directory. Doctor reports the one OpenCode picks when it is not current.
 
 ### Goose
 
@@ -168,13 +190,16 @@ repository from there. Start Goose inside the repository you want it to
 coordinate. The skill goes in `.agents/skills/`, the project skill directory
 Goose recommends.
 
-Setup never creates `config.yaml`: Goose runs its first-time setup only while
-that file is missing. Run `goose configure` once first; until then setup
-installs the skill and names that step. Setup edits the file in place, adding
-or replacing only the `foremerge` entry under `extensions`, and reads the
-result back before writing it. It reads the layout Goose itself writes and
-refuses anything else with the entry to add by hand, because Goose discards a
-configuration it cannot parse the next time it saves.
+Setup does not edit `config.yaml`. The file is yours, for every project and
+every provider, and Goose discards a configuration it cannot parse the next time
+it saves. Setup installs the skill and prints the entry to add under
+`extensions`, or to replace the one there with; `--force` does not change that.
+Once you have added it, `foremerge doctor --client goose` confirms it. Doctor
+reads the layout Goose itself writes, and says so when it cannot tell from
+another one.
+
+Goose runs its first-time setup only while `config.yaml` is missing, so run
+`goose configure` once before you add the entry.
 
 ## Verify discovery
 
