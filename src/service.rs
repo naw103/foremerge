@@ -11346,7 +11346,7 @@ mod tests {
         );
     }
 
-    /// I-010 follow-up. Sixteen GPTree keys were published as
+    /// Agents on one repository published sixteen keys as
     /// `file:<path>:modify` and the like, which never meet the path itself.
     /// Publish and claim name the key that was meant without refusing or
     /// rewriting it; a symbol method and a plain path stay silent.

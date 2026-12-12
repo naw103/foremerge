@@ -2139,7 +2139,7 @@ pub fn empty_object() -> Value {
 mod scope_tests {
     use super::*;
 
-    /// The keys GPTree agents actually published, and the real names that
+    /// Keys of the form agents really published, and the real names that
     /// end in the same words and must not be mistaken for them.
     #[test]
     fn an_operation_written_onto_a_key_is_recognized_and_real_names_are_not() {
@@ -2155,8 +2155,8 @@ mod scope_tests {
             meant("ChromeExtension/manifest.json", Operation::Modify)
         );
         assert_eq!(
-            found("file", "Plans/COR-664_Branch_Any_Page_MVP.md:create"),
-            meant("Plans/COR-664_Branch_Any_Page_MVP.md", Operation::Add)
+            found("file", "docs/plans/Branch_Any_Page.md:create"),
+            meant("docs/plans/Branch_Any_Page.md", Operation::Add)
         );
         assert_eq!(
             found("file", "ChromeExtension/src/utils/api.js:delete"),
