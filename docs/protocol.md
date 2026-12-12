@@ -97,7 +97,7 @@ foremerge intent publish|show|active
 foremerge work claim|query|start|adopt|wait|resume|watch|discard
 foremerge updates [--agent <id>]... [PATH] [--after <cursor>] [--limit <n>]
 foremerge conflicts check|list|detections|resolve
-foremerge changeset publish|show|attempts|validate|validate-pair|accept|commit
+foremerge changeset publish|show|attempts|validate|validate-pair|pairs|accept|commit
 foremerge coordinate send|inbox
 foremerge events list|audit
 foremerge graph
@@ -740,9 +740,21 @@ foremerge changeset validate-pair <CHANGESET_ID> <OTHER_CHANGESET_ID> --check <n
    are the two candidates, checked out with hooks disabled in a new private
    directory under the system temporary directory, and the check runs at its
    root.
-5. The checkout and its worktree registration are removed whatever happened,
-   including a failed or timed-out check and an error, and then the result is
-   recorded. No agent's worktree is read or written.
+5. The checkout and its worktree registration are removed, after a failed or
+   timed-out check and after an error too, and then the result is recorded. No
+   agent's worktree is read or written.
+
+Only Foremerge being killed outright, or the machine stopping, can leave the
+checkout behind. It is then a directory named `foremerge-pair-` and a random id
+in the system temporary directory, and `git worktree list` shows it. Remove that
+one with `git worktree remove --force --force <path>`; nothing refers to it.
+
+Git's own steps run the repository's merge drivers and checkout filters, so each
+step is stopped after 10 minutes with `RESOURCE_LIMIT`. A separate checkout
+keeps the two pieces of work apart from everyone else's files. It is not a
+sandbox: the check and those programs run with your permissions. When
+Foremerge runs from a Git hook, the variables that name the hook's repository,
+worktree and index are not passed on to Git or to the check.
 
 The check runs under the rules `run_verification` applies. Only a name from
 the trusted registry of the repository the store is bound to is accepted; the
@@ -759,9 +771,20 @@ needs them fails here, and every pair pays for a full, cold run.
 | `outcome` | Meaning |
 | --- | --- |
 | `PASSED` | The merge is clean and the check passed on it: evidence that the two can coexist, for example behind a `compatible` assessment. |
-| `FAILED` | The merge is clean and the check failed on it: the two disagree, even if each passes alone. |
+| `FAILED` | The merge is clean and the check failed on this merged tree. That is all it says: see below. |
 | `MERGE_CONFLICT` | Git could not merge the two candidates. The check did not run. |
 | `STALE` | The check changed the merged tree while it ran, so its result says nothing about the merge. |
+
+`FAILED` does not say why. Work that was already broken on its own fails merged
+too, and so does a check that needs something a new checkout does not have. Call
+it an interaction between the two only when the same check passes on each side
+alone, under the same conditions. Foremerge does not run those two for you, and
+`authoritative` does not stand in for them: it says that the result is about the
+merged tree as Git made it, not what caused it.
+
+`PASSED`, `FAILED` and `MERGE_CONFLICT` are all answers, so the command exits 0
+and a script has to read `outcome`. `STALE` exits nonzero, and so does a pair
+that could not be run.
 
 The result carries its `pvl_` id; both `changesets`, each with its intent,
 agent, status and the `commit` that was merged; the `check` name and
@@ -770,24 +793,29 @@ intents in any status and the `shared_paths` both candidates changed, each
 relative to its own diff base; `merge`, with the merge bases, whether it was
 `clean`, the merged `tree` the check ran on, the throwaway `commit`, and any
 `conflicted_paths`; and `passed`, `exit_code`, the last 16 KiB of `stdout` and
-`stderr`, `duration_ms`, `authoritative`, `stale_reason` and `run_at`.
+`stderr`, `duration_ms`, `authoritative`, `stale_reason` and `run_at`. For
+comparing runs it also carries the check's `timeout_seconds`, the
+`exclusion_ruleset_digest` in force and the `excluded_paths` present at the end.
 
-A pair with no finding and no shared path is still run, and its empty
-`overlap` says so: a check that fails on such a pair is a disagreement that
-conflict detection did not see.
+A pair with no finding and no shared path is still run, and its empty `overlap`
+says so. When each side passes the same check alone, a failure there is
+something conflict detection did not see.
 
 The result is recorded in two places. The event log gets a
 `pair_validation.completed` event whose entity is the `PairValidation` result,
 with no agent id, carrying the result with SHA-256 digests in place of
 `stdout` and `stderr`. The graph gets a `Result` node holding the full result,
 linked from both ChangeSet nodes by `PAIR_VALIDATION` edges.
+`foremerge changeset pairs <CHANGESET_ID>` lists every result a ChangeSet was
+part of, newest first, `STALE` ones included.
 
 Pair validation is evidence and does not gate acceptance. It changes neither
 ChangeSet nor intent. A `PASSED` pair does not satisfy either side's
 acceptance gate, which reads only that ChangeSet's own validations, and a
 `FAILED` pair blocks neither. Act on a failure the way you act on a finding:
 assess it, message the other agent, and rescope or resolve. Pair validation is
-available on the CLI only; it has no MCP tool or HTTP route yet.
+available on the CLI only; it has no MCP tool or HTTP route yet. Its
+end-to-end tests do not cover Windows.
 
 ## Coordination messages
 

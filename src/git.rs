@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{LazyLock, mpsc};
+use std::time::{Duration, Instant};
 
 static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -19,9 +20,10 @@ static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 const MAX_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Repository-locating and configuration variables that an isolated Git
-/// leaves out (`git rev-parse --local-env-vars`, plus the configuration ones).
-const ISOLATED_ENV_REMOVED: &[&str] = &[
+/// The variables that say which repository, worktree and index Git works on
+/// (`git rev-parse --local-env-vars`, without the configuration ones). Git
+/// sets some of them for a hook, so a Foremerge run from one inherits them.
+pub const LOCATION_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -29,9 +31,6 @@ const ISOLATED_ENV_REMOVED: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_IMPLICIT_WORK_TREE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
     "GIT_GRAFT_FILE",
     "GIT_NO_REPLACE_OBJECTS",
     "GIT_REPLACE_REF_BASE",
@@ -39,6 +38,9 @@ const ISOLATED_ENV_REMOVED: &[&str] = &[
     "GIT_SHALLOW_FILE",
     "GIT_NAMESPACE",
 ];
+
+/// The configuration variables an isolated Git leaves out as well.
+const CONFIG_ENV: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
 
 /// Paths an isolated Git reads in place of the user's configuration and
 /// hooks. Neither needs to exist: Git reads a missing configuration file as
@@ -101,11 +103,35 @@ fn command() -> Command {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &isolation.no_config)
             .env("GIT_TERMINAL_PROMPT", "0");
-        for name in ISOLATED_ENV_REMOVED {
+        for name in LOCATION_ENV.iter().chain(CONFIG_ENV) {
+            command.env_remove(name);
+        }
+    }
+    if OWN_LOCATION.get() {
+        for name in LOCATION_ENV {
             command.env_remove(name);
         }
     }
     command
+}
+
+thread_local! {
+    static OWN_LOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` with every Git command it starts on this thread finding its
+/// repository from the directory it is given, whatever [`LOCATION_ENV`] this
+/// process inherited. For reading a checkout that is not the one Foremerge
+/// was started for.
+pub fn ignoring_inherited_location<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN_LOCATION.set(self.0);
+        }
+    }
+    let _restore = Restore(OWN_LOCATION.replace(true));
+    work()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1557,17 +1583,15 @@ pub fn is_object_id(value: &str) -> bool {
 /// checkout, and must not act on any worktree. The variables that could point
 /// Git at another repository, worktree or index are cleared. A Foremerge run
 /// from inside a Git hook inherits them, and a `GIT_INDEX_FILE` naming an
-/// agent's index would have the checkout write into it.
+/// agent's index would have the checkout write into it. Configuration is kept,
+/// because the merge must be the one the repository is configured to make.
 fn repository_git(common_dir: &Path) -> Command {
     let common_dir = path_for_git(common_dir);
-    let mut command = Command::new("git");
+    let mut command = ignoring_inherited_location(command);
     command
         .arg("--git-dir")
         .arg(&common_dir)
         .current_dir(&common_dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null());
     command
 }
@@ -1585,14 +1609,130 @@ fn path_for_git(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn repository_output(common_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
-    repository_git(common_dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("run git {}", args.join(" ")))
+fn repository_output(common_dir: &Path, args: &[&str]) -> Result<Output> {
+    let mut command = repository_git(common_dir);
+    command.args(args);
+    bounded_output(command, args[0], PAIR_GIT_TIMEOUT)
 }
 
-fn failure_text(output: &std::process::Output) -> String {
+/// How long one Git step of a pair validation may take. Git can run the
+/// repository's merge drivers and checkout filters, which are programs like
+/// any other, before the check and its own timeout start.
+const PAIR_GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How much of one stream of a Git step is kept. A path list longer than this
+/// is refused rather than cut short.
+const PAIR_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Run a prepared Git command for at most `limit`, killing it and anything it
+/// started when the time is up.
+fn bounded_output(mut command: Command, step: &str, limit: Duration) -> Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let deadline = Instant::now() + limit;
+    let mut child = command.spawn().with_context(|| format!("run git {step}"))?;
+    // A filter that outlives Git can hold a pipe open, so the readers are
+    // waited for against the same deadline rather than joined.
+    let (sender, receiver) = mpsc::channel();
+    let streams: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|stream| Box::new(stream) as _),
+        child.stderr.take().map(|stream| Box::new(stream) as _),
+    ];
+    for (index, stream) in streams.into_iter().enumerate() {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let captured = stream.map_or_else(|| Ok((Vec::new(), false)), read_capped);
+            let _ = sender.send((index, captured));
+        });
+    }
+    let mut captured = [Vec::new(), Vec::new()];
+    let mut exceeded = false;
+    let finished = (|| -> Result<Option<ExitStatus>> {
+        for _ in 0..captured.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok((index, read)) = receiver.recv_timeout(left) else {
+                return Ok(None);
+            };
+            let (bytes, over) = read.with_context(|| format!("read git {step} output"))?;
+            captured[index] = bytes;
+            exceeded |= over;
+        }
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .with_context(|| format!("wait for git {step}"))?
+            {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    let status = match finished {
+        Ok(Some(status)) => status,
+        unfinished => {
+            kill_process_tree(&mut child);
+            unfinished?;
+            bail!(
+                "RESOURCE_LIMIT: git {step} did not finish within {} seconds; a merge driver or checkout filter it runs may be stuck",
+                limit.as_secs()
+            );
+        }
+    };
+    if exceeded {
+        bail!("RESOURCE_LIMIT: git {step} printed more than {PAIR_GIT_OUTPUT_BYTES} bytes");
+    }
+    let [stdout, stderr] = captured;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Everything in `stream` up to [`PAIR_GIT_OUTPUT_BYTES`], and whether there
+/// was more. The rest is read and dropped, so the writer never blocks.
+fn read_capped(mut stream: Box<dyn Read + Send>) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut exceeded = false;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((captured, exceeded));
+        }
+        let room = PAIR_GIT_OUTPUT_BYTES - captured.len();
+        captured.extend_from_slice(&buffer[..read.min(room)]);
+        exceeded |= read > room;
+    }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    let killer = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    let killer = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(any(unix, windows))]
+    let _ = killer;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn failure_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_string()
 }
 
@@ -1779,7 +1919,7 @@ pub fn commit_merged_tree(
             command.arg("-p").arg(parent);
         }
     }
-    let output = command
+    command
         .arg("-m")
         .arg(message)
         .arg(tree)
@@ -1788,9 +1928,8 @@ pub fn commit_merged_tree(
         .env("GIT_AUTHOR_DATE", "1000000000 +0000")
         .env("GIT_COMMITTER_NAME", "Foremerge")
         .env("GIT_COMMITTER_EMAIL", "foremerge@localhost")
-        .env("GIT_COMMITTER_DATE", "1000000000 +0000")
-        .output()
-        .context("run git commit-tree")?;
+        .env("GIT_COMMITTER_DATE", "1000000000 +0000");
+    let output = bounded_output(command, "commit-tree", PAIR_GIT_TIMEOUT)?;
     if !output.status.success() {
         bail!("git commit-tree failed: {}", failure_text(&output));
     }
@@ -1855,15 +1994,18 @@ impl TemporaryWorktree {
             .with_context(|| format!("create empty hooks directory {}", hooks.display()))?;
         let mut hooks_path = std::ffi::OsString::from("core.hooksPath=");
         hooks_path.push(&hooks);
-        let output = repository_git(&worktree.common_dir)
-            .arg("-c")
+        let mut add = repository_git(&worktree.common_dir);
+        add.arg("-c")
             .arg(hooks_path)
             .args(["worktree", "add", "--detach", "--quiet"])
             .arg(&worktree.path)
-            .arg(commit)
-            .output()
-            .context("run git worktree add")?;
+            .arg(commit);
+        let output = bounded_output(add, "worktree add", PAIR_GIT_TIMEOUT);
+        // Read before looking at the result: an add that was killed part way
+        // may have registered the checkout, and dropping `worktree` then has
+        // to remove that too.
         worktree.admin_dir = worktree.read_admin_dir();
+        let output = output?;
         if !output.status.success() {
             bail!(
                 "git worktree add failed for the temporary checkout: {}",
@@ -1915,11 +2057,11 @@ impl TemporaryWorktree {
         self.removed = true;
         let mut git_error = None;
         if self.path.exists() {
-            match repository_git(&self.common_dir)
+            let mut remove = repository_git(&self.common_dir);
+            remove
                 .args(["worktree", "remove", "--force", "--force"])
-                .arg(&self.path)
-                .output()
-            {
+                .arg(&self.path);
+            match bounded_output(remove, "worktree remove", PAIR_GIT_TIMEOUT) {
                 Ok(output) if output.status.success() => {}
                 Ok(output) => git_error = Some(failure_text(&output)),
                 Err(error) => git_error = Some(error.to_string()),
@@ -2815,6 +2957,30 @@ mod pair_merge_tests {
             ),
             format!("{}\n{}", commits[0], commits[1])
         );
+    }
+
+    /// A checkout filter or merge driver is a program of the repository's, and
+    /// runs before the check's own timeout starts. One that hangs is killed,
+    /// with the checkout it was part of.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_step_that_hangs_is_killed_with_everything_it_started() {
+        let (temp, common, _commits) = pair_repo(&[]);
+        let marker = temp.path().join("survived");
+        let mut command = repository_git(&common);
+        command.args([
+            "-c",
+            &format!("alias.hang=!sleep 4; touch '{}'", marker.display()),
+            "hang",
+        ]);
+        let started = Instant::now();
+        let error = bounded_output(command, "hang", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("RESOURCE_LIMIT:"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{error}");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "what Git started was left running");
     }
 
     #[test]

@@ -881,6 +881,8 @@ enum ChangeSetCommand {
         #[arg(long)]
         check: String,
     },
+    /// List the pair validations a ChangeSet was part of, newest first.
+    Pairs { changeset_id: String },
     /// Pin a validated, clean candidate as `refs/foremerge/accepted/<id>`.
     Accept {
         changeset_id: String,
@@ -3067,6 +3069,9 @@ async fn execute_service(
         }
         Commands::Changeset(ChangeSetCommand::Show { changeset_id }) => {
             serde_json::to_value(service.get_changeset(&changeset_id)?)?
+        }
+        Commands::Changeset(ChangeSetCommand::Pairs { changeset_id }) => {
+            serde_json::to_value(service.pair_validations(&changeset_id)?)?
         }
         Commands::Changeset(ChangeSetCommand::Attempts { changeset_id }) => {
             serde_json::to_value(service.validation_attempts(&changeset_id)?)?

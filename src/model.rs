@@ -42,8 +42,9 @@ pub struct PairFinding {
 }
 
 /// How the two ChangeSets of a pair overlap. Both lists can be empty: the
-/// pair is still validated, and a failing check on such a pair is a
-/// disagreement conflict detection did not see.
+/// pair is still validated. A failing check on such a pair is something
+/// conflict detection did not see only if the same check passes on each side
+/// alone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairOverlap {
     /// Every finding recorded between the two intents, in any status.
@@ -74,12 +75,16 @@ pub struct PairValidation {
     pub changesets: Vec<PairMember>,
     pub check: String,
     pub command: Vec<String>,
+    /// The check's registered timeout.
+    pub timeout_seconds: u64,
     pub overlap: PairOverlap,
     pub merge: PairMerge,
     /// `PASSED` or `FAILED` when the check ran on a clean merge,
     /// `MERGE_CONFLICT` when the merge conflicted and the check did not run,
     /// or `STALE` when the check changed the merged tree while it ran, so its
-    /// result says nothing about the merge.
+    /// result says nothing about the merge. `FAILED` means this check failed
+    /// on this merged tree and no more: it does not say that the two pieces of
+    /// work caused it between them.
     pub outcome: String,
     /// Whether the command passed. `None` when it did not run.
     pub passed: Option<bool>,
@@ -87,9 +92,14 @@ pub struct PairValidation {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
-    /// False only for `STALE`.
+    /// Whether the result is about the merged tree as Git made it. False only
+    /// for `STALE`. It says nothing about why a check failed.
     pub authoritative: bool,
     pub stale_reason: Option<String>,
+    /// The validation exclusion rules in force, and the generated files they
+    /// covered when the check ended. Absent when the check did not run.
+    pub exclusion_ruleset_digest: Option<String>,
+    pub excluded_paths: Vec<String>,
     pub run_at: String,
 }
 

@@ -2075,8 +2075,13 @@ impl Foremerge {
         })
         .await?;
 
-        let run =
-            run_check_command(&request.command, &current.root, request.timeout_seconds).await?;
+        let run = run_check_command(
+            &request.command,
+            &current.root,
+            request.timeout_seconds,
+            &[],
+        )
+        .await?;
         let validation = Validation {
             id: id("val"),
             changeset_id: changeset.id.clone(),
@@ -4539,6 +4544,7 @@ impl Foremerge {
             changesets: members,
             check: check_name,
             command: check.command.clone(),
+            timeout_seconds: check.timeout_seconds,
             overlap: PairOverlap {
                 findings,
                 shared_paths,
@@ -4558,6 +4564,8 @@ impl Foremerge {
             duration_ms: 0,
             authoritative: true,
             stale_reason: None,
+            exclusion_ruleset_digest: None,
+            excluded_paths: Vec::new(),
             run_at: String::new(),
         };
 
@@ -4578,7 +4586,7 @@ impl Foremerge {
                 let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
                 let commit = git::commit_merged_tree(&checkout_dir, &tree, &parents, &message)?;
                 let worktree = git::TemporaryWorktree::create(&checkout_dir, &commit)?;
-                let start = git::snapshot(worktree.path())?;
+                let start = git::ignoring_inherited_location(|| git::snapshot(worktree.path()))?;
                 ensure_validation_root(worktree.path(), &start.root)?;
                 if canonical_path(&start.common_dir) != canonical_path(&checkout_dir) {
                     bail!(
@@ -4599,9 +4607,16 @@ impl Foremerge {
             result.merge.commit = Some(commit);
             // If the run itself errors, dropping `worktree` removes the
             // checkout and its registration.
-            let run = run_check_command(&check.command, &start.root, check.timeout_seconds).await?;
+            let run = run_check_command(
+                &check.command,
+                &start.root,
+                check.timeout_seconds,
+                git::LOCATION_ENV,
+            )
+            .await?;
             let (final_snapshot, removed) = blocking(move || {
-                let final_snapshot = git::snapshot(worktree.path());
+                let final_snapshot =
+                    git::ignoring_inherited_location(|| git::snapshot(worktree.path()));
                 Ok((final_snapshot, worktree.remove()))
             })
             .await?;
@@ -4612,6 +4627,10 @@ impl Foremerge {
             result.stdout = run.stdout;
             result.stderr = run.stderr;
             result.duration_ms = run.duration_ms;
+            result.exclusion_ruleset_digest = Some(start.exclusion_ruleset_digest.clone());
+            if let Ok(snapshot) = &final_snapshot {
+                result.excluded_paths = snapshot.excluded_paths.clone();
+            }
             let stale_reason = match final_snapshot {
                 Err(error) => Some(format!(
                     "the final snapshot of the merged tree failed: {error:#}"
@@ -4715,6 +4734,24 @@ impl Foremerge {
         })
     }
 
+    /// Every pair validation a ChangeSet was part of, newest first, including
+    /// the non-authoritative ones.
+    pub fn pair_validations(&self, changeset_id: &str) -> Result<Vec<PairValidation>> {
+        let conn = self.store.lock()?;
+        changeset_by_id(&conn, changeset_id)?;
+        let mut statement = conn.prepare_cached(
+            "SELECT result.data_json
+             FROM graph_nodes changeset
+             JOIN graph_edges edge ON edge.from_node_id = changeset.id AND edge.kind = 'PAIR_VALIDATION'
+             JOIN graph_nodes result ON result.id = edge.to_node_id
+             WHERE changeset.kind = 'ChangeSet' AND changeset.node_key = ?1
+             ORDER BY result.created_at DESC, result.node_key DESC",
+        )?;
+        Ok(statement
+            .query_map([changeset_id], |row| from_json(row.get::<_, String>(0)?))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Write a pair result to the event log and the graph projection, and
     /// nothing else. No ChangeSet, intent or validation row is read or
     /// written, so a pair result cannot move either side's lifecycle and never
@@ -4756,6 +4793,7 @@ impl Foremerge {
                 "changesets": result.changesets,
                 "check": result.check,
                 "command": result.command,
+                "timeout_seconds": result.timeout_seconds,
                 "overlap": result.overlap,
                 "merge": result.merge,
                 "outcome": result.outcome,
@@ -4764,6 +4802,8 @@ impl Foremerge {
                 "duration_ms": result.duration_ms,
                 "authoritative": result.authoritative,
                 "stale_reason": result.stale_reason,
+                "exclusion_ruleset_digest": result.exclusion_ruleset_digest,
+                "excluded_paths": result.excluded_paths,
                 "stdout_sha256": digest(&result.stdout),
                 "stderr_sha256": digest(&result.stderr),
                 "run_at": result.run_at,
@@ -7574,9 +7614,16 @@ struct CheckRun {
 /// Run a verification command the way every Foremerge-executed check runs:
 /// at `root`, in its own process group, keeping the last [`MAX_OUTPUT_BYTES`]
 /// of each output stream, and killed together with its descendants when the
-/// timeout, clamped to between 1 second and [`VALIDATION_TIMEOUT_MAX_SECONDS`], expires or the caller is
-/// cancelled. A command that cannot be started is a failed run, not an error.
-async fn run_check_command(argv: &[String], root: &Path, timeout_seconds: u64) -> Result<CheckRun> {
+/// caller is cancelled or the timeout expires, which is clamped to between 1
+/// second and [`VALIDATION_TIMEOUT_MAX_SECONDS`]. `without_env` names inherited
+/// variables the command must not see. A command that cannot be started is a
+/// failed run, not an error.
+async fn run_check_command(
+    argv: &[String],
+    root: &Path,
+    timeout_seconds: u64,
+    without_env: &[&str],
+) -> Result<CheckRun> {
     if argv.is_empty() || argv[0].trim().is_empty() {
         bail!("INVALID_INPUT: validation command must be a non-empty argv array");
     }
@@ -7588,6 +7635,9 @@ async fn run_check_command(argv: &[String], root: &Path, timeout_seconds: u64) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for name in without_env {
+        command.env_remove(name);
+    }
     #[cfg(unix)]
     command.process_group(0);
     let timeout = Duration::from_secs(timeout_seconds.clamp(1, VALIDATION_TIMEOUT_MAX_SECONDS));

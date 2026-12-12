@@ -5205,8 +5205,19 @@ impl PairFixture {
     }
 
     fn validate_pair(&self, first: &str, second: &str, check: &str) -> Output {
+        self.validate_pair_with(first, second, check, &[])
+    }
+
+    fn validate_pair_with(
+        &self,
+        first: &str,
+        second: &str,
+        check: &str,
+        env: &[(&str, &Path)],
+    ) -> Output {
         cli_command(&self.repo.root, None)
             .env("TMPDIR", &self.tmp)
+            .envs(env.iter().copied())
             .args([
                 "changeset",
                 "validate-pair",
@@ -5302,6 +5313,125 @@ fn pair_changeset_ids(result: &Value) -> Vec<String> {
         .iter()
         .map(|member| member["changeset_id"].as_str().expect("id").to_string())
         .collect()
+}
+
+/// Run from a Git hook, Foremerge inherits the variables that say which index,
+/// worktree and repository that hook's Git was using. Nothing about the
+/// throwaway checkout may follow them: not the snapshots of it, not the check
+/// that runs in it, and the agent's own index must not be touched.
+#[cfg(unix)]
+#[test]
+fn a_pair_run_from_a_git_hook_uses_only_its_own_checkout() {
+    let fixture = pair_fixture();
+    let left = fixture.publish(0, "Add a note", &[("note.txt", Some("left\n"))]);
+    let right = fixture.publish(1, "Add a memo", &[("memo.txt", Some("right\n"))]);
+    // Passes only where the index, the checkout and HEAD are all the merge's.
+    let script = "git diff --cached --quiet && git diff --quiet \
+                  && git cat-file -e HEAD:note.txt && git cat-file -e HEAD:memo.txt \
+                  && test \"$(git rev-parse --show-toplevel)\" = \"$(pwd -P)\"";
+    cli_success(
+        &fixture.repo.root,
+        None,
+        ["checks", "set", "own-index", "--", "sh", "-c", script],
+    );
+    let worktree = &fixture.worktrees[0];
+    // Something staged, so that reading this index is visible in the result.
+    fs::write(worktree.join("staged.txt"), "staged\n").expect("write staged file");
+    git(worktree, ["add", "staged.txt"]);
+    let git_dir = PathBuf::from(git(worktree, ["rev-parse", "--absolute-git-dir"]));
+    let index = git_dir.join("index");
+    let before = fs::read(&index).expect("read the agent's index");
+
+    for env in [
+        vec![("GIT_INDEX_FILE", index.as_path())],
+        vec![
+            ("GIT_DIR", git_dir.as_path()),
+            ("GIT_WORK_TREE", worktree.as_path()),
+            ("GIT_INDEX_FILE", index.as_path()),
+        ],
+    ] {
+        let output = fixture.validate_pair_with(&left, &right, "own-index", &env);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{env:?}: {text}");
+        let result: Value = serde_json::from_str(&text).expect("pair result JSON");
+        assert_eq!(result["data"]["outcome"], "PASSED", "{env:?}: {result}");
+        assert_eq!(
+            fs::read(&index).expect("read the agent's index"),
+            before,
+            "{env:?}: the agent's index was rewritten"
+        );
+        fixture.assert_cleaned_up();
+    }
+}
+
+/// `FAILED` says only that the check failed on the merged tree. Work that was
+/// already broken alone fails there too, with nothing wrong between the two,
+/// so the result must not be read as an interaction on its own.
+#[cfg(unix)]
+#[test]
+fn a_pair_with_one_broken_member_fails_exactly_like_a_real_interaction() {
+    let fixture = pair_fixture();
+    let broken = fixture.publish(
+        0,
+        "Call something undefined",
+        &[("calls/broken.txt", Some("missing\n"))],
+    );
+    let sound = fixture.publish(1, "Add a note", &[("note.txt", Some("fine\n"))]);
+    let alone = |changeset_id: &str| {
+        cli_success(
+            &fixture.repo.root,
+            None,
+            [
+                "changeset",
+                "validate",
+                changeset_id,
+                "--",
+                "sh",
+                "check.sh",
+            ],
+        )["data"]["passed"]
+            .clone()
+    };
+    let output = fixture.validate_pair(&broken, &sound, "calls");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("pair result JSON");
+    assert!(output.status.success(), "{result}");
+    assert_eq!(result["data"]["outcome"], "FAILED", "{result}");
+    assert_eq!(
+        result["data"]["overlap"]["shared_paths"],
+        json!([]),
+        "{result}"
+    );
+    // Only the same check on each side alone tells the two cases apart.
+    assert_eq!(alone(&broken), false);
+    assert_eq!(alone(&sound), true);
+
+    // The result can be read back from either side, with the conditions it was
+    // made under, and a ChangeSet's own attempts do not mix with it.
+    assert_eq!(result["data"]["timeout_seconds"], 60, "{result}");
+    assert!(
+        result["data"]["exclusion_ruleset_digest"].is_string(),
+        "{result}"
+    );
+    let pairs = |changeset_id: &str| {
+        cli_success(
+            &fixture.repo.root,
+            None,
+            ["changeset", "pairs", changeset_id],
+        )["data"]
+            .clone()
+    };
+    for side in [&broken, &sound] {
+        assert_eq!(pairs(side), json!([result["data"]]));
+    }
+    let second = fixture.validate_pair(&sound, &broken, "calls");
+    let second: Value = serde_json::from_slice(&second.stdout).expect("pair result JSON");
+    assert_eq!(pairs(&broken), json!([second["data"], result["data"]]));
+    let unknown = cli_failure(
+        &fixture.repo.root,
+        None,
+        ["changeset", "pairs", "chg_unknown"],
+    );
+    assert_eq!(unknown["error"]["code"], "NOT_FOUND", "{unknown}");
 }
 
 /// Two pieces of work that each pass on their own and merge without a textual
