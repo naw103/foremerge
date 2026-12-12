@@ -23,7 +23,7 @@ const _: () = assert!(
 // Event hashing is versioned independently from the mutable SQLite projection
 // schema. A database migration must not silently change the hash material for
 // otherwise identical events.
-const EVENT_SCHEMA_VERSION: i64 = 1;
+pub(crate) const EVENT_SCHEMA_VERSION: i64 = 1;
 /// The `meta` key naming the Foremerge build that last moved the schema stamp.
 /// An older build that meets a newer ledger reads it to say which version the
 /// operator needs, instead of only that it is too old.
@@ -3099,6 +3099,8 @@ impl Store {
         agent_id: Option<&str>,
         payload: &Value,
     ) -> Result<Event> {
+        #[cfg(test)]
+        crate::schemas::check_event(event_type, entity_type, payload);
         let prev_hash: String = tx
             .query_row(
                 "SELECT event_hash FROM events ORDER BY seq DESC LIMIT 1",
@@ -3136,6 +3138,7 @@ impl Store {
         Ok(Event {
             seq,
             event_id,
+            schema_version: EVENT_SCHEMA_VERSION,
             event_type: event_type.to_string(),
             entity_type: entity_type.to_string(),
             entity_id: entity_id.to_string(),
@@ -3224,7 +3227,7 @@ impl Store {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT seq, event_id, event_type, entity_type, entity_id, agent_id, payload_json,
-             created_at, prev_hash, event_hash
+             created_at, prev_hash, event_hash, schema_version
              FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
         )?;
         let rows = statement.query_map(params![after_seq, limit.min(1000) as i64], |row| {
@@ -3240,6 +3243,7 @@ impl Store {
                 created_at: row.get(7)?,
                 prev_hash: row.get(8)?,
                 event_hash: row.get(9)?,
+                schema_version: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -6747,7 +6751,7 @@ mod schema_repair_tests {
         let tx = conn.unchecked_transaction().expect("transaction");
         Store::append_event(
             &tx,
-            "agent.registered",
+            "audit.fixture",
             "Agent",
             "agt_x",
             None,

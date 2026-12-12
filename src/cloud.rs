@@ -250,6 +250,7 @@ pub(crate) enum RoutedMutationAttempt<T> {
 /// Evidence returned by the delivery barrier after the coordinator has
 /// durably accepted the exact immutable command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CloudMutationDelivery {
     pub delivery_state: String,
     pub canonical: bool,
@@ -267,6 +268,7 @@ pub struct CloudMutationDelivery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CloudAuthoritativeMutationOutcome {
     pub local_projection_state: String,
     pub cloud: CloudMutationDelivery,

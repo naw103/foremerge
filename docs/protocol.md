@@ -1095,6 +1095,7 @@ Semantic mutations append an envelope of this form:
 {
   "seq": 12,
   "event_id": "evt_...",
+  "schema_version": 1,
   "event_type": "intent.published",
   "entity_type": "Intent",
   "entity_id": "int_...",
@@ -1106,9 +1107,37 @@ Semantic mutations append an envelope of this form:
 }
 ```
 
-Consumers page by `seq`. The schema version is stored internally but is not yet
-included in the public `Event` JSON model, so consumers version against the
-Foremerge release and ignore unknown additive fields.
+Consumers page by `seq`. `schema_version` is the version of the payload formats,
+1 for every event so far. It changes only when a payload changes in a way that
+is not an addition, so ignore fields you do not know rather than comparing
+releases. `payload` depends on `event_type`;
+[`events.schema.json`](schemas/v1/events.schema.json) defines each one.
+
+## Published schemas
+
+Three [JSON Schema](https://json-schema.org/draft/2020-12) files describe what
+Foremerge writes. They are generated from the code that writes it, and the test
+suite holds every event and every MCP result it produces to them:
+
+| File | What it defines |
+| --- | --- |
+| [`events.schema.json`](schemas/v1/events.schema.json) | the event envelope, and the payload of each event type |
+| [`entities.schema.json`](schemas/v1/entities.schema.json) | the stored records: agents, intents, claims, conflicts, assessments, messages, ChangeSets, validations |
+| [`mcp-tools.schema.json`](schemas/v1/mcp-tools.schema.json) | for each MCP tool, `<tool>.input` and `<tool>.result` |
+
+The entities are also what the CLI returns under `data` with `--json` and what
+the JSON API returns; [`openapi.yaml`](openapi.yaml) describes the API's routes
+and requests.
+
+They are open on purpose. A field or an event type that a schema does not name
+is not an error, and a field with a fixed vocabulary lists its values under
+`x-known-values` instead of `enum`, because a 1.x release may add one. Validate
+against the files, but do not refuse what they do not mention. Tool inputs are
+the exception: Foremerge refuses an argument it does not know. An event written
+before 1.0 can lack a field that was added since.
+
+`v1` is the version of these files' contract. A change that is not an addition
+would go to a `v2` beside it.
 
 ## Guarantees
 
@@ -1142,13 +1171,14 @@ not remove, rename or change the meaning of:
 - an error code, a lifecycle state, a scope kind or an operation;
 - an event type or the fields of its payload.
 
-A minor release may add to any of these. It may also migrate the ledger: that
-happens only when the operator runs `foremerge ledger migrate`, an older build
-refuses the migrated ledger, and the changelog carries a migration note. Not
-covered: the text of messages, explanations and suggestions, the human-readable
-CLI output, the tables inside the ledger, which pairs of plans a corrected rule
-flags (see [Conflict detection](conflict-detection.md)), and the Rust library
-API, which exists for the binaries and may change in any release.
+[Published schemas](#published-schemas) define the shapes this covers. A minor
+release may add to any of these. It may also migrate the ledger: that happens
+only when the operator runs `foremerge ledger migrate`, an older build refuses
+the migrated ledger, and the changelog carries a migration note. Not covered: the
+text of messages, explanations and suggestions, the human-readable CLI output,
+the tables inside the ledger, which pairs of plans a corrected rule flags (see
+[Conflict detection](conflict-detection.md)), and the Rust library API, which
+exists for the binaries and may change in any release.
 
 Clients should:
 

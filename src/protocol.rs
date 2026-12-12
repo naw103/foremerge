@@ -78,6 +78,7 @@ pub fn scope_kind_names() -> Vec<&'static str> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Scope {
     pub kind: String,
     pub key: String,
@@ -321,6 +322,7 @@ fn normalize_symbol_key(key: &str) -> String {
 /// "replace with Stripe" are one operation written three ways, and a fixed
 /// vocabulary will always be one phrasing behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
     /// Introduce something that did not exist.
@@ -398,6 +400,7 @@ impl Operation {
 /// An intent commonly treats its scopes differently, replacing one while
 /// adding another, so the operation belongs here rather than on the intent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ScopeClaim {
     #[serde(flatten)]
@@ -439,6 +442,7 @@ impl ScopeClaim {
 
 /// How two declared operations on the same scope relate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Interaction {
     /// One intent removes or relocates what the other is building on.
@@ -482,6 +486,7 @@ impl Interaction {
 
 /// One overlapping scope between two intents, stated as fact.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ScopeOverlapView {
     /// Your declared scope, or for a containment match the scope inside the
     /// container (the member, the file), whichever side declared it.
@@ -504,6 +509,7 @@ pub struct ScopeOverlapView {
 /// Foremerge retrieves candidates and states what overlaps; the calling agent
 /// decides what it means and records that decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RelatedWork {
     pub intent_id: String,
     pub agent_id: String,
@@ -538,6 +544,7 @@ pub struct RelatedWork {
 
 /// Why a piece of finished work counts as waiting on a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WaitingSource {
     /// Its owner said so, with `mark_waiting` (CLI: `work wait`).
@@ -553,6 +560,7 @@ pub enum WaitingSource {
 /// doing, and adoption refuses it. It ends when the intent is committed or
 /// discarded, or when its owner resumes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WaitingOnHuman {
     pub source: WaitingSource,
     /// When the wait began: when the owner marked the intent, or when its
@@ -569,6 +577,7 @@ pub struct WaitingOnHuman {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RecordAssessmentRequest {
     pub agent_id: String,
     pub intent_id: String,
@@ -579,6 +588,7 @@ pub struct RecordAssessmentRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AssessmentVerdict {
     Conflicts,
@@ -599,6 +609,7 @@ impl AssessmentVerdict {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AssessmentAction {
     Proceeding,
@@ -619,6 +630,7 @@ impl AssessmentAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Assessment {
     pub id: String,
     pub agent_id: String,
@@ -637,6 +649,7 @@ pub struct Assessment {
 /// own fields with `wait_cycle` beside them only when there is one, so a
 /// caller that reads the assessment sees no difference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AssessmentOutcome {
     #[serde(flatten)]
     pub assessment: Assessment,
@@ -664,6 +677,7 @@ impl std::ops::Deref for AssessmentOutcome {
 /// expires a `waiting` assessment, so this is how a negotiation that stalled
 /// shows up. It is advisory: it changes no status and blocks nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WaitCycle {
     /// The intents in the cycle, sorted by id.
     pub intent_ids: Vec<String>,
@@ -675,6 +689,7 @@ pub struct WaitCycle {
 
 /// One `waiting` assessment inside a [`WaitCycle`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WaitEdge {
     /// The intent that is waiting.
     pub intent_id: String,
@@ -688,6 +703,7 @@ pub struct WaitEdge {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RegisterAgentRequest {
     /// Stable client-chosen identity used by linked clients so the local and
@@ -705,6 +721,7 @@ pub struct RegisterAgentRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Agent {
     pub id: String,
     pub name: String,
@@ -722,6 +739,7 @@ pub struct Agent {
 /// The agent is flattened, so the response keeps the shape callers already
 /// depend on and gains `warnings` only when there is something to say.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RegisterAgentOutcome {
     #[serde(flatten)]
     pub agent: Agent,
@@ -731,6 +749,7 @@ pub struct RegisterAgentOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PublishIntentRequest {
     /// Stable client-chosen intent identity. Linked clients supply their local
@@ -755,6 +774,7 @@ pub struct PublishIntentRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Intent {
     pub id: String,
     pub agent_id: String,
@@ -790,6 +810,7 @@ pub struct Intent {
 /// recorded no assessment of. `start_work` and `accept_changeset` name these
 /// in an `intent.proceeded_past_findings` event when they go ahead anyway.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct UnassessedFinding {
     pub conflict_id: String,
     /// The other party to the conflict: the intent an assessment would name.
@@ -801,6 +822,7 @@ pub struct UnassessedFinding {
 
 /// Full read view of one intent for the CLI `intent show` convenience.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct IntentDetail {
     pub intent: Intent,
     pub agent: Agent,
@@ -835,6 +857,7 @@ pub struct IntentDetail {
 /// apart; what it answers is whether the tree the plan was made against has
 /// changed under the scopes the plan declared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BaseDrift {
     /// The commit the intent was planned against: its `metadata.base_commit`.
     pub base_commit: String,
@@ -851,6 +874,7 @@ pub struct BaseDrift {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PublishIntentOutcome {
     pub intent: Intent,
     pub conflicts: Vec<Conflict>,
@@ -872,6 +896,7 @@ pub struct PublishIntentOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ClaimWorkRequest {
     pub agent_id: String,
@@ -888,6 +913,7 @@ fn default_lease_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Claim {
     pub id: String,
     pub agent_id: String,
@@ -900,6 +926,7 @@ pub struct Claim {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ClaimOutcome {
     pub claims: Vec<Claim>,
     pub warnings: Vec<Conflict>,
@@ -913,6 +940,7 @@ pub struct ClaimOutcome {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WorkQuery {
     #[serde(default)]
     pub agent_id: Option<String>,
@@ -934,6 +962,7 @@ fn default_limit() -> usize {
 
 /// What changed for an agent's open work since a cursor: `read_updates`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Updates {
     /// Oldest first.
     pub entries: Vec<UpdateEntry>,
@@ -947,6 +976,7 @@ pub struct Updates {
 
 /// One change that touches an agent's open work, made by someone else.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct UpdateEntry {
     /// `conflict`, `conflict_settled`, `conflict_approved`, `message`,
     /// `assessed`,
@@ -1003,6 +1033,7 @@ pub struct UpdateEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct WorkItem {
     pub intent: Intent,
     pub agent: Agent,
@@ -1014,6 +1045,7 @@ pub struct WorkItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictCheckRequest {
     #[serde(default)]
     pub agent_id: Option<String>,
@@ -1031,6 +1063,7 @@ pub struct ConflictCheckRequest {
 /// metadata. A coordinator materializes a [`Conflict`] by
 /// adding its own id, status, detection time, and settlement state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictFinding {
     pub kind: String,
     pub severity: String,
@@ -1061,6 +1094,7 @@ pub const STATUS_LIST_LIMIT: usize = 25;
 /// remains one lifecycle. Persistence adapters own ids and timestamps; this
 /// key is the storage-agnostic fact they agree on before writing either.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictLifecycleIdentity {
     pub source_intent_id: Option<String>,
     pub target_intent_id: String,
@@ -1070,6 +1104,7 @@ pub struct ConflictLifecycleIdentity {
 
 /// A detector finding normalized to its stable lifecycle orientation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PlannedConflict {
     pub identity: ConflictLifecycleIdentity,
     pub finding: ConflictFinding,
@@ -1079,6 +1114,7 @@ pub struct PlannedConflict {
 ///
 /// Adapters enrich this with agent names, tasks, and current stored status.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PublishIntentRelatedCandidate {
     pub intent_id: String,
     pub overlap: Vec<ScopeOverlapView>,
@@ -1089,6 +1125,7 @@ pub struct PublishIntentRelatedCandidate {
 
 /// Pure semantic plan produced before a publish-intent adapter writes state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PublishIntentPlan {
     /// Eligible candidate ids in the deterministic order used for planning.
     pub active_candidate_ids: Vec<String>,
@@ -1101,6 +1138,7 @@ pub struct PublishIntentPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Conflict {
     pub id: String,
     pub kind: String,
@@ -1123,6 +1161,7 @@ pub struct Conflict {
 
 /// One immutable observation of a stable conflict identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictDetection {
     pub id: String,
     pub conflict_id: String,
@@ -1137,6 +1176,7 @@ pub struct ConflictDetection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictReport {
     pub conflicts: Vec<Conflict>,
     pub checked_intents: usize,
@@ -1161,6 +1201,7 @@ pub struct ConflictReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct TestEvidence {
     pub command: String,
     pub status: String,
@@ -1169,6 +1210,7 @@ pub struct TestEvidence {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DecisionInput {
     pub title: String,
     pub rationale: String,
@@ -1177,6 +1219,7 @@ pub struct DecisionInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PublishChangeSetRequest {
     pub agent_id: String,
     pub intent_id: String,
@@ -1207,6 +1250,7 @@ pub struct PublishChangeSetRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ChangeSet {
     pub id: String,
     pub agent_id: String,
@@ -1270,6 +1314,7 @@ pub struct ChangeSet {
 /// A `null` field means that part was not computed, and `not_checked` says
 /// why. An empty list means it was computed and found nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ScopeCheck {
     /// Always `true`: these are findings, never refusals.
     pub advisory: bool,
@@ -1293,6 +1338,7 @@ pub struct ScopeCheck {
 
 /// One part of a [`ScopeCheck`] that was not computed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ScopeNotChecked {
     /// A check name (`changed_files`, `scope_drift`) or a declared scope as
     /// `kind:key`.
@@ -1444,6 +1490,7 @@ pub fn file_scope_covers(key: &str, path: &str) -> bool {
 /// `provenance.integration`, so every later read returns it, and in the
 /// `changeset.committed` event, which is the immutable copy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct IntegrationEvidence {
     /// `ancestor` when the accepted commit is in the integration commit's
     /// history. `content` when it is not, because a squash or rebase merge
@@ -1492,6 +1539,7 @@ pub struct IntegrationEvidence {
 /// not counted at all. Lines are matched within the same path, so a file
 /// renamed after acceptance reads as dropped.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AddedLinesCheck {
     /// The commit, or for a root commit the empty tree, that the added lines
     /// were measured from: the ChangeSet's recorded diff base.
@@ -1516,6 +1564,7 @@ pub struct AddedLinesCheck {
 
 /// One file in which the integration commit lacks lines the ChangeSet added.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DroppedLines {
     pub path: String,
     /// Lines the ChangeSet added to this file, blank lines not counted.
@@ -1530,6 +1579,7 @@ pub struct DroppedLines {
 
 /// A snapshot of the OPEN or COORDINATING conflicts touching one intent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct OpenConflicts {
     pub count: usize,
     pub ids: Vec<String>,
@@ -1541,6 +1591,7 @@ pub struct OpenConflicts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ValidationRequest {
     pub command: Vec<String>,
     #[serde(default)]
@@ -1556,6 +1607,7 @@ pub struct ValidationRequest {
 /// changing what a registered command does, for example running a root test
 /// command inside a nested package whose tests pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CheckValidationRequest {
     pub check: String,
@@ -1566,6 +1618,7 @@ fn default_timeout_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Validation {
     pub id: String,
     pub changeset_id: String,
@@ -1583,6 +1636,7 @@ pub struct Validation {
 /// could not authoritatively update lifecycle state because the candidate or
 /// worktree changed while the command ran.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ValidationAttempt {
     pub id: String,
     pub changeset_id: String,
@@ -1603,6 +1657,7 @@ pub struct ValidationAttempt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct EventChainAudit {
     pub valid: bool,
     pub events_verified: usize,
@@ -1611,6 +1666,7 @@ pub struct EventChainAudit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AcceptRequest {
     #[serde(default)]
     pub git_ref: Option<String>,
@@ -1626,6 +1682,7 @@ pub struct AcceptRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CoordinateRequest {
     pub from_agent_id: String,
     pub to_agent_id: String,
@@ -1637,6 +1694,7 @@ pub struct CoordinateRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CoordinationMessage {
     pub id: String,
     pub from_agent_id: String,
@@ -1649,6 +1707,7 @@ pub struct CoordinationMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ResolveConflictRequest {
     pub agent_id: String,
     pub resolution: String,
@@ -1661,6 +1720,7 @@ pub struct ResolveConflictRequest {
 /// retain their string statuses so adding the coordination lifecycle does not break
 /// downstream Rust construction of those records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ConflictLifecycleStatus {
     Open,
@@ -1684,6 +1744,7 @@ impl ConflictLifecycleStatus {
 /// without a database lookup inside the shared kernel. Remote adapters may
 /// impose the stricter invariant that a source endpoint is always present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictLifecycleFacts {
     pub conflict_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1703,6 +1764,7 @@ pub struct ConflictLifecycleFacts {
 /// transcript, prompt, source, patch, environment, or execution output belongs
 /// in this command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CoordinateConflictRequest {
     pub message_id: String,
@@ -1719,6 +1781,7 @@ pub struct CoordinateConflictRequest {
 /// binds the approval to a domain-separated digest of the conflict id,
 /// normalized resolution, and normalized rationale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ApproveConflictResolutionRequest {
     pub approval_id: String,
@@ -1733,6 +1796,7 @@ pub struct ApproveConflictResolutionRequest {
 /// The coordinator, not the client, supplies the decision id and timestamp
 /// after this request has passed the shared planner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ResolveConflictSyncRequest {
     pub conflict_id: String,
@@ -1749,6 +1813,7 @@ pub struct ResolveConflictSyncRequest {
 
 /// Storage-projected facts for one cited proposal approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictResolutionApprovalFact {
     pub approval_id: String,
     pub conflict_id: String,
@@ -1760,6 +1825,7 @@ pub struct ConflictResolutionApprovalFact {
 ///
 /// These facts never establish assent; only a proposal-bound approval does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct LinkedCoordinationMessageFact {
     pub message_id: String,
     pub conflict_id: String,
@@ -1770,6 +1836,7 @@ pub struct LinkedCoordinationMessageFact {
 /// A lifecycle transition draft. Persistence adapters add no identity or time
 /// to it, so independent implementations can compare it directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictStatusTransition {
     pub from: ConflictLifecycleStatus,
     pub to: ConflictLifecycleStatus,
@@ -1777,6 +1844,7 @@ pub struct ConflictStatusTransition {
 
 /// Normalized, storage-free draft for a canonical coordination message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictCoordinationPlan {
     pub message_id: String,
     pub conflict_id: String,
@@ -1792,6 +1860,7 @@ pub struct ConflictCoordinationPlan {
 /// The adapter must reserve `approval_id` idempotently before materializing
 /// this plan. It supplies the approval timestamp after the shared decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictResolutionApprovalPlan {
     pub approval_id: String,
     pub conflict_id: String,
@@ -1805,6 +1874,7 @@ pub struct ConflictResolutionApprovalPlan {
 
 /// Normalized, storage-free draft for a conflict resolution decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictResolutionPlan {
     pub conflict_id: String,
     pub linked_intent_id: String,
@@ -1822,6 +1892,7 @@ pub struct ConflictResolutionPlan {
 /// Adapters acknowledge this result without appending an event, which prevents
 /// a harmless lifecycle race from permanently blocking an origin FIFO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictSettledNoOp {
     pub conflict_id: String,
     pub status: ConflictLifecycleStatus,
@@ -1829,6 +1900,7 @@ pub struct ConflictSettledNoOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictLifecycleNoOpReason {
     ConflictSettled,
@@ -1836,6 +1908,7 @@ pub enum ConflictLifecycleNoOpReason {
 
 /// Shared result of conflict lifecycle planning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ConflictLifecyclePlan<T> {
     Apply { plan: T },
@@ -1848,6 +1921,7 @@ pub type ConflictResolutionDecision = ConflictLifecyclePlan<ConflictResolutionPl
 
 /// Canonical outcome returned by a conflict-coordination adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct CoordinateConflictOutcome {
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1860,6 +1934,7 @@ pub struct CoordinateConflictOutcome {
 
 /// A materialized canonical approval bound to one exact proposal digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictResolutionApproval {
     pub approval_id: String,
     pub conflict_id: String,
@@ -1872,6 +1947,7 @@ pub struct ConflictResolutionApproval {
 
 /// Canonical outcome returned by a conflict-approval adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ApproveConflictResolutionOutcome {
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1884,6 +1960,7 @@ pub struct ApproveConflictResolutionOutcome {
 
 /// A materialized canonical conflict-resolution record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConflictResolution {
     pub decision_id: String,
     pub conflict_id: String,
@@ -1901,6 +1978,7 @@ pub struct ConflictResolution {
 
 /// Canonical outcome returned by a resolution adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ResolveConflictOutcome {
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1911,14 +1989,19 @@ pub struct ResolveConflictOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct RecordCommitRequest {
     pub git_ref: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Event {
     pub seq: i64,
     pub event_id: String,
+    /// The version of the payload formats in `docs/schemas/`. It changes only
+    /// when a payload changes in a way that is not an addition.
+    pub schema_version: i64,
     pub event_type: String,
     pub entity_type: String,
     pub entity_id: String,
@@ -1935,6 +2018,7 @@ pub struct Event {
 /// capped at [`STATUS_LIST_LIMIT`]; `query_work`, `list_agents` and the
 /// conflict list give the rest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusReport {
     /// Registered agents whose status is ACTIVE: those still calling
     /// Foremerge first, oldest first, then silent ones, most recently seen
@@ -2004,6 +2088,7 @@ pub struct StatusReport {
 /// One `intent.proceeded_past_findings` event whose findings are still
 /// unassessed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusProceededPastFindings {
     pub intent_id: String,
     pub agent_id: String,
@@ -2022,6 +2107,7 @@ pub struct StatusProceededPastFindings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusAgent {
     pub id: String,
     pub name: String,
@@ -2046,6 +2132,7 @@ pub struct StatusAgent {
 pub const AGENT_STALE_AFTER_SECONDS: i64 = 2 * 60 * 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusIntentGroup {
     pub status: String,
     /// Every intent in this status, listed or not.
@@ -2069,6 +2156,7 @@ pub struct StatusIntentGroup {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusIntent {
     pub id: String,
     pub agent_id: String,
@@ -2088,6 +2176,7 @@ pub struct StatusIntent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusClaim {
     pub id: String,
     pub agent_id: String,
@@ -2105,6 +2194,7 @@ pub struct StatusClaim {
 /// 5.5 MB status answer was made. `scope` is the overlap; `get_intent` has the
 /// rest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusConflict {
     pub id: String,
     pub kind: String,
@@ -2120,6 +2210,7 @@ pub struct StatusConflict {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusChangeSetGroup {
     pub status: String,
     pub count: usize,

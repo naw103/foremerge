@@ -70,7 +70,9 @@ harness = false
 [dev-dependencies]
 assert_cmd = "2.0"
 http-body-util = "0.1"
+jsonschema = { version = "0.65", default-features = false }
 predicates = "3.1"
+schemars = "1.2"
 tempfile = "3.21"
 tower = { version = "0.5", features = ["util"] }
 

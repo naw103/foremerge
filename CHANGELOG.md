@@ -37,6 +37,15 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Added
 
+- JSON Schemas for the event log, the stored records, and the input and result
+  of every MCP tool, under [`docs/schemas/v1`](docs/schemas/v1). They are
+  generated from the code, and the tests hold every event and result to them.
+  They name known values without closing the list, because a 1.x release may add
+  one. [Published schemas](docs/protocol.md#published-schemas) says how to use
+  them.
+- An event now carries `schema_version`, the version of its payload format, in
+  `foremerge events list` and `GET /v1/events`. It was stored and hashed but
+  never shown.
 - The Claude Code plugin's edit hook says when the plugin cannot coordinate a
   session because `foremerge` is not on `PATH`. It used to stay silent there,
   although the plugin's MCP server cannot start then either, so an agent could
