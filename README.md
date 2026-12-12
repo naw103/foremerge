@@ -68,8 +68,8 @@ is declared rather than read out of the summary.
 
 ![Terminal rendering of an actual Foremerge release demo detecting the PaymentService conflict before either worktree changed](https://raw.githubusercontent.com/naw103/foremerge/main/docs/assets/foremerge-terminal-demo.png)
 
-_Rendered from the actual conflict fields captured by the `0.1.0`
-release-binary run in
+_Rendered from the actual conflict fields captured from a release
+build of `1.0.0` in
 [`examples/terminal-session.txt`](examples/terminal-session.txt). The displayed
 command uses the shown `jq` filter; output is abridged for readability._
 
@@ -269,7 +269,7 @@ claim is a leased advisory, never exclusive ownership.
 
 ![Real terminal recording: two agents declare intents on symbol:PaymentService and Foremerge raises the HIGH destructive_vs_additive finding before either writes code](docs/assets/foremerge-demo.gif)
 
-_Recorded against the released 0.4.0 binary; every command and its output is real._
+_Recorded against a release build of 1.0.0; every command and its output is real._
 
 ## What does "above Git" mean, concretely?
 
