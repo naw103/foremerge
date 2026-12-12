@@ -2,7 +2,7 @@
 name = "foremerge-core"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Reusable semantic conflict engine shared by Foremerge coordinators"
 license = "Apache-2.0"
 repository = "https://github.com/naw103/foremerge"
@@ -12,3 +12,6 @@ foremerge-protocol = { version = "0.4.0", path = "../foremerge-protocol" }
 regex = "1.11"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
+
+[lints]
+workspace = true

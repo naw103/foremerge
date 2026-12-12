@@ -2,7 +2,7 @@
 
 CARGO ?= cargo
 
-MSRV ?= 1.85.0
+MSRV ?= 1.89.0
 
 .PHONY: help fmt fmt-check check clippy test benchmarks query-benchmark doc build release verify msrv npm-test clean
 

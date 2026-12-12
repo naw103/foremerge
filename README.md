@@ -142,7 +142,7 @@ install time:
 npm install -g foremerge
 ```
 
-Or build from source with Rust 1.85+: `cargo install --locked --git
+Or build from source with Rust 1.89+: `cargo install --locked --git
 https://github.com/naw103/foremerge foremerge`, or `cargo install --locked
 --path .` from a checkout. Windows binaries are on the
 [releases page](https://github.com/naw103/foremerge/releases). To update,
