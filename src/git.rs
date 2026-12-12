@@ -687,6 +687,10 @@ struct RawChange {
 const ZERO_MODE: &str = "000000";
 const MAX_RAW_DIFF_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMPARED_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// How much [`added_line_survival`] reads, and how long it goes on starting
+/// new files, before it leaves the rest uncompared.
+const MAX_SURVIVAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SURVIVAL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether `landed` holds every change `candidate` made since their common
 /// history, judged by content rather than ancestry.
@@ -1047,8 +1051,8 @@ pub struct AddedLineSurvival {
     /// Paths the candidate changed and left as regular files.
     pub files_checked: usize,
     pub dropped: Vec<DroppedFile>,
-    /// Paths that could not be compared: binary, over budget, or not a
-    /// regular file at `landed`.
+    /// Paths that were not compared: binary, over a budget, or not a regular
+    /// file at `landed`.
     pub not_compared: Vec<String>,
 }
 
@@ -1082,6 +1086,7 @@ pub fn added_line_survival(
             .collect();
     let mut survival = AddedLineSurvival::default();
     let mut reader: Option<BlobReader> = None;
+    let started = std::time::Instant::now();
     for change in &changes {
         let Some((candidate_mode, candidate_blob)) = &change.new else {
             continue;
@@ -1095,6 +1100,16 @@ pub fn added_line_survival(
             continue;
         };
         let path = display_path(&change.path);
+        // The check is advice given while the caller waits, so it stops at a
+        // budget and names what it did not get to.
+        if started.elapsed() > MAX_SURVIVAL_TIME
+            || reader
+                .as_ref()
+                .is_some_and(|reader| reader.read > MAX_SURVIVAL_BYTES)
+        {
+            survival.not_compared.push(path);
+            continue;
+        }
         if reader.is_none() {
             reader = Some(BlobReader::start(worktree)?);
         }
@@ -1188,6 +1203,8 @@ fn added_lines(base: &[u8], candidate: &[u8]) -> std::collections::HashMap<Strin
 /// Reads blobs through one `git cat-file --batch` process, so comparing many
 /// files costs one process rather than one per blob.
 struct BlobReader {
+    /// Bytes read from Git so far, skipped blobs included.
+    read: u64,
     child: std::process::Child,
     input: std::process::ChildStdin,
     output: std::io::BufReader<std::process::ChildStdout>,
@@ -1195,7 +1212,7 @@ struct BlobReader {
 
 impl BlobReader {
     fn start(worktree: &Path) -> Result<Self> {
-        let mut child = Command::new("git")
+        let mut child = command()
             .arg("-C")
             .arg(worktree)
             .args(["cat-file", "--batch"])
@@ -1213,6 +1230,7 @@ impl BlobReader {
             .take()
             .ok_or_else(|| anyhow::anyhow!("capture git cat-file output"))?;
         Ok(Self {
+            read: 0,
             child,
             input,
             output: std::io::BufReader::new(output),
@@ -1240,6 +1258,7 @@ impl BlobReader {
         let size: u64 = size
             .parse()
             .with_context(|| format!("git cat-file --batch: bad size in {}", header.trim()))?;
+        self.read += size;
         // The content is followed by one newline.
         if size > MAX_COMPARED_BLOB_BYTES as u64 {
             std::io::copy(&mut (&mut self.output).take(size + 1), &mut std::io::sink())

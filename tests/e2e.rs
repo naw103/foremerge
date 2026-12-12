@@ -16251,6 +16251,8 @@ fn hooked_commit(repo: &RepoFixture, cwd: &Path, args: &[&str]) {
     );
 }
 
+const HOOK_FILE: &str = "prepare-commit-msg";
+
 /// The `Foremerge-Intent` trailers on `HEAD`, as Git parses them.
 fn head_intent_trailers(cwd: &Path) -> Vec<String> {
     git(
@@ -16453,6 +16455,141 @@ fn the_commit_hook_names_each_active_intent_and_never_stands_in_the_way() {
     assert!(!hook.exists());
     let gone = hooks_success(&repo, &["uninstall"]);
     assert_eq!(gone["data"]["state"], "absent", "{gone}");
+}
+
+/// Codex review of I-054: the hook writes trailers Git itself reads back, in
+/// every form of message Git accepts without an editor. Controls: a message
+/// Git would refuse is still refused, and one that names an intent under the
+/// configured separator is left as written.
+#[test]
+fn the_commit_hook_writes_trailers_git_reads_back() {
+    let repo = create_repo();
+    let root = repo.root.clone();
+    hooks_success(&repo, &["install"]);
+    let (_, intent) = create_active_test_work(&root, "hooked", "hook-forms");
+    let commit = |args: &[&str]| {
+        let mut all = vec!["commit", "--quiet", "--allow-empty"];
+        all.extend(args);
+        hooked_git(&repo, &root, &all, &[])
+    };
+    let names_intent = |message: &str, kept: &str| {
+        let output = commit(&["-m", message]);
+        assert!(output.status.success(), "{message}: {output:?}");
+        assert_eq!(
+            head_intent_trailers(&root),
+            vec![intent.clone()],
+            "{message:?} became {:?}",
+            head_message(&root)
+        );
+        assert!(
+            head_message(&root).starts_with(kept),
+            "{:?}",
+            head_message(&root)
+        );
+    };
+    names_intent(
+        "Divider\n\nbefore\n---\nafter",
+        "Divider\n\nbefore\n---\nafter",
+    );
+    names_intent("#123 Fix fixture issue", "#123 Fix fixture issue\n");
+    names_intent("Close them\n\n#1\n#2", "Close them\n\n#1\n#2\n");
+
+    // Nothing Git refuses gets through for having gained a trailer.
+    let head = git(&root, ["rev-parse", "HEAD"]);
+    assert!(!commit(&["-m", ""]).status.success());
+    git(&root, ["config", "commit.cleanup", "strip"]);
+    assert!(!commit(&["-m", "#123 only a comment here"]).status.success());
+    git(&root, ["config", "--unset", "commit.cleanup"]);
+    assert_eq!(git(&root, ["rev-parse", "HEAD"]), head);
+
+    git(&root, ["config", "trailer.separators", "="]);
+    names_intent(
+        "Other separator\n\nReviewed-by= someone",
+        "Other separator\n\nReviewed-by= someone\nForemerge-Intent= ",
+    );
+    let output = commit(&["-m", "By hand\n\nForemerge-Intent= int_by_hand"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(head_intent_trailers(&root), vec!["int_by_hand".to_string()]);
+}
+
+/// Codex review of I-054: one script serves every worktree and reads each
+/// repository's own ledger, so an install for another ledger is refused
+/// instead of reporting one ledger and reading another. Control: naming the
+/// repository's own ledger is not a custom choice.
+#[test]
+fn hooks_install_refuses_a_ledger_the_hook_would_not_read() {
+    let repo = create_repo();
+    let own = database_from_doctor(&repo.root);
+    let custom = repo.temp.path().join("custom.sqlite3");
+    let hook = repo.root.join(".git").join("hooks").join(HOOK_FILE);
+    let run = |database: &Path, command: &str| {
+        let mut cli = cli_command(&repo.root, Some(database));
+        without_user_git_config(&mut cli, repo.temp.path())
+            .args(["hooks", command])
+            .output()
+            .expect("run foremerge hooks")
+    };
+    let refused = run(&custom, "install");
+    assert!(!refused.status.success());
+    let refused = parse_cli_json(&refused);
+    assert_eq!(refused["error"]["code"], "INVALID_INPUT", "{refused}");
+    assert!(!hook.exists(), "nothing is installed");
+
+    let installed = run(&own, "install");
+    assert!(installed.status.success(), "{installed:?}");
+    let status = parse_cli_json(&run(&custom, "status"));
+    assert_eq!(status["data"]["state"], "installed", "{status}");
+    assert_eq!(
+        Path::new(status["data"]["ledger"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        own.canonicalize().unwrap(),
+        "the ledger reported is the one the hook reads"
+    );
+    assert!(
+        status["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("custom.sqlite3")),
+        "{status}"
+    );
+}
+
+/// Codex review of I-054: Git silently ignores a hook without execute
+/// permission, so status says so and install repairs it, though the script's
+/// text is already right.
+#[cfg(unix)]
+#[test]
+fn a_hook_git_would_ignore_is_reported_and_repaired() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = create_repo();
+    let hook = repo.root.join(".git").join("hooks").join(HOOK_FILE);
+    hooks_success(&repo, &["install"]);
+    let (_, intent) = create_active_test_work(&repo.root, "hooked", "hook-mode");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let status = hooks_success(&repo, &["status"]);
+    assert_eq!(status["data"]["state"], "not_executable", "{status}");
+    assert!(
+        status["data"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("Git ignores it"),
+        "{status}"
+    );
+    let repaired = hooks_success(&repo, &["install"]);
+    assert_eq!(repaired["data"]["state"], "updated", "{repaired}");
+    assert_eq!(
+        hooks_success(&repo, &["status"])["data"]["state"],
+        "installed"
+    );
+    hooked_commit(
+        &repo,
+        &repo.root,
+        &["commit", "--quiet", "--allow-empty", "-m", "Repaired"],
+    );
+    assert_eq!(head_intent_trailers(&repo.root), vec![intent]);
 }
 
 #[test]
