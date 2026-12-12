@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "Reusable semantic conflict engine shared by Foremerge coordinators"
 license = "Apache-2.0"
 repository = "https://github.com/naw103/foremerge"
-publish = false
 
 [dependencies]
 foremerge-protocol = { version = "0.4.0", path = "../foremerge-protocol" }
