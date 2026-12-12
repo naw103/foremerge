@@ -3000,8 +3000,11 @@ mod pair_merge_tests {
         let worktree = TemporaryWorktree::create(&common, &commits[0]).unwrap();
         let path = worktree.path().to_path_buf();
         let root = path.parent().unwrap().to_path_buf();
+        // Git for Windows checks text out with CRLF unless told otherwise.
         assert_eq!(
-            fs::read_to_string(path.join("shared.txt")).unwrap(),
+            fs::read_to_string(path.join("shared.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "ONE\ntwo\nthree\n"
         );
         assert!(registered_worktrees(&common).len() == before.len() + 1);

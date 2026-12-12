@@ -1538,7 +1538,13 @@ GOOSE_MODE: smart_approve
     #[test]
     fn the_goose_entry_setup_prints_reads_back_as_current_for_any_path() {
         let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("dir with: odd # chars \"and\" 'quotes'");
+        // Windows allows neither a colon nor a double quote in a name.
+        let name = if cfg!(windows) {
+            "dir with odd # chars and 'quotes'"
+        } else {
+            "dir with: odd # chars \"and\" 'quotes'"
+        };
+        let directory = temp.path().join(name);
         fs::create_dir(&directory).unwrap();
         let exe = executable(&directory);
         let entry = goose_entry_lines(2, &exe).join("\n");
