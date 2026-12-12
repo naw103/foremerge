@@ -86,6 +86,10 @@ already has a section. Otherwise it:
 
 - deletes every fragment it folded, keeping `changelog.d/README.md`.
 
+`CHANGELOG.md` is replaced whole or not at all, and no fragment is deleted before
+it. If a fragment cannot be deleted, the command names it and fails: run the same
+command again before you edit the section, and it deletes what is left.
+
 Then finish the section by hand. Write the summary paragraph under the version
 heading, as earlier releases have: what kind of release it is, whether it needs
 a migration, and its headline changes. Reorder entries within a section where

@@ -1,10 +1,11 @@
 # Changelog fragments
 
 Each user-visible change adds one file here instead of editing
-`CHANGELOG.md`: `<slug>.<section>.md`, where `<slug>` is the branch name with
-`/` replaced by `-` and `<section>` is `added`, `changed`, `deprecated`,
-`removed`, `fixed`, `security` or `migration`. The file holds the entries
-exactly as `CHANGELOG.md` will show them, each starting with `- `.
+`CHANGELOG.md`: `<words>-<id>.<section>.md`, where `<id>` is eight random
+hexadecimal digits and `<section>` is `added`, `changed`, `deprecated`,
+`removed`, `fixed`, `security` or `migration`. Create one with
+`cargo run --quiet --example changelog -- new <section> <words>`. The file holds
+the entries exactly as `CHANGELOG.md` will show them, each starting with `- `.
 
 The release commit folds every fragment into `CHANGELOG.md` and deletes it.
 `make changelog` prints what the next release's section would say.
