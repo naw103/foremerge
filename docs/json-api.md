@@ -665,8 +665,8 @@ next. The committed ChangeSet records how containment was shown in
 `method` is `ancestor` or `content`; `merge_bases`, `paths_checked` and
 `paths_with_other_changes` appear only for `content`. `added_lines` and
 `intent_trailers` come from two advisory checks that run for both and never
-refuse the record: whether every line the ChangeSet added is still in the
-commit, and which `Foremerge-Intent` trailers it carries. When either finds
+refuse the record: a line count that hints whether what the ChangeSet added is
+still in the commit, and which `Foremerge-Intent` trailers it carries. When either finds
 something, the response carries a `warnings` array (`dropped_lines`,
 `intent_trailer_mismatch`); see
 [Git integration](git-integration.md#after-the-record-dropped-lines-and-intent-trailers).

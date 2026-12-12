@@ -1468,10 +1468,15 @@ pub struct IntegrationEvidence {
     /// can write one, the opt-in `prepare-commit-msg` hook included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intent_trailers: Vec<String>,
+    /// Why the trailers could not be read, when they could not. Without it an
+    /// empty `intent_trailers` means the commit carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_trailers_skipped: Option<String>,
 }
 
-/// The post-condition `record_commit` checks on an integration commit: every
-/// line the accepted ChangeSet added must still be there.
+/// A hint `record_commit` gives about an integration commit: whether the lines
+/// the accepted ChangeSet added seem to be there. It counts lines, so a clean
+/// result does not prove that all of the work survived.
 ///
 /// A line counts as added when the accepted commit holds more copies of it
 /// than the ChangeSet's recorded base did, and as present when the
@@ -1494,8 +1499,8 @@ pub struct AddedLinesCheck {
     /// Files whose added lines are not all in the integration commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<DroppedLines>,
-    /// Files that could not be compared line by line: binary, over the
-    /// comparison budget, or no longer a regular file.
+    /// Files that were not compared line by line: binary, over a comparison
+    /// budget, or no longer a regular file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_compared: Vec<String>,
     /// Set when the check could not run at all, with the reason. The

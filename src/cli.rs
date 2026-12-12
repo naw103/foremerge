@@ -187,7 +187,9 @@ enum HooksCommand {
     /// that already name an intent alone. It is installed where Git runs
     /// hooks from, `core.hooksPath` included, and never replaces a hook
     /// Foremerge did not write: that is refused, with the line to add to it
-    /// instead. `setup` never installs it.
+    /// instead. `setup` never installs it. The hook reads each repository's
+    /// own ledger, so this refuses another one named by --database or
+    /// FOREMERGE_DB.
     Install,
     /// Remove the hook if Foremerge installed it; any other hook is left alone.
     Uninstall,
@@ -1735,10 +1737,6 @@ fn open_mcp_service(
     })
 }
 
-/// Intent statuses that end the work, as `TERMINAL_INTENT_STATES` in
-/// `service.rs` lists them. Every other status is work still under way.
-const ENDED_INTENT_STATUSES: [&str; 3] = ["ACCEPTED", "COMMITTED", "DISCARDED"];
-
 /// The answer to `intent active`.
 #[derive(Debug, Default, serde::Serialize)]
 struct ActiveIntentReport {
@@ -1827,38 +1825,7 @@ fn find_active_intents(
     store.ensure_current_schema()?;
     crate::service::ensure_ledger_repository(&database, &common_dir)?;
     let conn = store.lock()?;
-
-    // Registration stores the canonical worktree root, so the comparison is
-    // canonical too: a symlinked spelling of the same worktree still matches.
-    let mut agents = conn.prepare(
-        "SELECT id, worktree FROM agents WHERE worktree IS NOT NULL
-         ORDER BY registered_at, id",
-    )?;
-    let registered = agents.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for agent in registered {
-        let (id, worktree) = agent?;
-        let worktree = PathBuf::from(worktree);
-        if worktree.canonicalize().unwrap_or(worktree) == root {
-            report.agent_ids.push(id);
-        }
-    }
-    if !report.agent_ids.is_empty() {
-        let mut intents = conn.prepare(
-            "SELECT id, agent_id FROM intents WHERE status NOT IN (?1, ?2, ?3)
-             ORDER BY created_at, id",
-        )?;
-        let open = intents.query_map(ENDED_INTENT_STATUSES, |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for intent in open {
-            let (id, agent_id) = intent?;
-            if report.agent_ids.contains(&agent_id) {
-                report.intent_ids.push(id);
-            }
-        }
-    }
+    (report.agent_ids, report.intent_ids) = crate::hooks::active_intents(&conn, &root)?;
     report.active = Some(!report.intent_ids.is_empty());
     Ok(())
 }

@@ -481,8 +481,8 @@ candidate made. The result's `provenance.integration.method` says which
 (`ancestor` or `content`).
 
 Two advisory checks follow, and neither can refuse the record or change what
-it does. One looks for every line the ChangeSet added in the recorded commit
-(`provenance.integration.added_lines`); the other reads the commit's
+it does. One counts the lines the ChangeSet added in the recorded commit, as a
+hint (`provenance.integration.added_lines`); the other reads the commit's
 `Foremerge-Intent` trailers (`provenance.integration.intent_trailers`). A
 finding comes back in the result's `warnings`, as `dropped_lines` or
 `intent_trailer_mismatch`. See

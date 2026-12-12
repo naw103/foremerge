@@ -306,8 +306,8 @@ changes when they are called out here with a migration note.
   finding was weighed.
 - If that record cannot be written, the transition still goes ahead and
   the response's `warnings` says what was not recorded.
-- `record_commit` now checks that every line the accepted ChangeSet added is
-  still in the recorded commit. A merge whose conflict resolution quietly
+- `record_commit` now gives a hint when lines the accepted ChangeSet added seem
+  to be missing from the recorded commit. A merge whose conflict resolution quietly
   dropped one of them still contains the accepted commit, so the record used
   to succeed with nothing said. It still succeeds, and nothing about what it
   stores or which state it moves to changes, but the response now carries a
@@ -316,18 +316,22 @@ changes when they are called out here with a migration note.
   are compared per file as a multiset from the ChangeSet's recorded base;
   whitespace-only differences and blank lines do not count. Lines can change
   for good reasons between acceptance and integration, so this is a warning
-  and not a refusal.
+  and not a refusal, and because it only counts lines, no warning does not
+  prove that all of the work survived.
 - `foremerge hooks install` installs an opt-in `prepare-commit-msg` hook that
   adds a `Foremerge-Intent: <intent id>` trailer for each intent under way in
   the committing worktree, so `git log` shows which intent a commit belongs
   to without Foremerge. The trailer is provenance, not attestation: anyone can
   write one. The hook never blocks a commit, reads the ledger read-only, does
   nothing in a repository without one, and leaves merge commits, templates,
-  empty messages and messages that already name an intent alone. It goes where
+  empty messages and messages that already name an intent alone. It writes the
+  trailer by Git's own rules, so a `---` line, a configured separator and a
+  subject that starts with `#` are all handled as Git handles them. It reads
+  the repository's own ledger: `install` refuses a custom one. It goes where
   Git runs hooks from, `core.hooksPath` included, and never replaces a hook it
   did not write: `install` refuses and prints the line to add to that hook
-  instead. `foremerge hooks status` and `foremerge hooks uninstall` complete
-  it; `setup` never installs it. `record_commit` keeps the recorded commit's
+  instead. `foremerge hooks status`, which also finds a hook Git would ignore
+  because it is not executable, and `foremerge hooks uninstall` complete it; `setup` never installs it. `record_commit` keeps the recorded commit's
   trailers in `provenance.integration.intent_trailers` and warns with
   `intent_trailer_mismatch` when they name only other intents.
 

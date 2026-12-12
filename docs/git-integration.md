@@ -326,11 +326,14 @@ Neither can refuse the record, change its state, or change what it stores
 beyond the evidence below; a check that cannot run says why in the evidence
 instead of failing the call.
 
-**Added lines.** Every line the accepted ChangeSet added must still be in the
-recorded commit. The lines are measured from the ChangeSet's recorded diff
+**Added lines.** The check looks for each line the accepted ChangeSet added in
+the recorded commit. It counts lines and does not read code, so it is a hint:
+a clean result does not prove that all of the work survived, and a finding
+does not prove that any was lost. The lines are measured from the ChangeSet's recorded diff
 base, the same `base_ref..accepted_commit` range its `diff_hash` covers, so a
 ChangeSet published with its first parent as base is checked for its last
-commit only. Comparison is per file and counts lines as a multiset:
+commit only; publish a ChangeSet of several commits with the fork point as
+`base_ref` (`--base-ref`) to have all of them checked. Comparison is per file and counts lines as a multiset:
 
 - a line is *added* when the accepted commit's version of the file holds more
   copies of it than the base's version did, so a line moved within the file
@@ -341,12 +344,14 @@ commit only. Comparison is per file and counts lines as a multiset:
   never blames the candidate for other edits to lines it did not add;
 - whitespace-only differences do not count: lines are compared with leading
   and trailing whitespace removed and every inner run of whitespace read as
-  one space, so re-indenting or re-spacing a line is not a drop. Blank lines
-  are not counted at all;
+  one space, so re-indenting or re-spacing a line is not a drop, and neither
+  is a change to the spaces inside a string. Blank lines are not counted at
+  all;
 - paths are compared without rename detection, so a file renamed after
   acceptance reads as dropped, with `absent: true`. Binary files, files over
-  the 64 MiB comparison budget, and paths that are no longer regular files
-  are listed under `not_compared`.
+  64 MiB, and paths that are no longer regular files are listed under
+  `not_compared`. So is what is left once the check has read 256 MiB or run
+  for 10 seconds.
 
 The result is `provenance.integration.added_lines`: the `base`, how many
 `files_checked`, and any `dropped` files, each with `lines_added` and
@@ -365,7 +370,8 @@ some and none names the intent being recorded, the response carries an
 later commit that merely contains the work, such as the branch tip after
 other work landed, rather than the commit it landed in. A trailer is
 provenance, not attestation: anyone writing a commit message can add one, so
-the warning asks for a look and proves nothing either way.
+the warning asks for a look and proves nothing either way. If the trailers
+cannot be read, `intent_trailers_skipped` says why.
 
 Both findings are stored in `provenance.integration` and in the
 `changeset.committed` event, so later reads show them. `warnings` itself
@@ -381,7 +387,7 @@ then lives in Git: it shows in `git log`, survives without Foremerge, and gives
 
 ```bash
 foremerge hooks install     # install, or update one Foremerge installed
-foremerge hooks status      # installed, outdated, absent, foreign or chained
+foremerge hooks status      # installed, outdated, not_executable, absent, foreign or chained
 foremerge hooks uninstall   # remove it if Foremerge installed it
 ```
 
@@ -399,9 +405,19 @@ does:
   two would otherwise change what Git does: Git aborts a commit whose message
   is empty or an untouched template, and a trailer alone would make it commit
   instead. So a commit written in the editor gets no trailer; add one with
-  `git commit --trailer "Foremerge-Intent: <id>"`.
-- It reads the ledger read-only and never creates, initializes or migrates
-  one. In a repository without a ledger it does nothing.
+  `git commit --trailer "Foremerge-Intent: <id>"`. Use the same option to name
+  one intent when a worktree has several under way.
+- It writes the trailer as Git does: after any `---` line, which is text in a
+  commit message, and with the separator `trailer.separators` configures. A
+  subject such as `#123 Fix it` given with `-m` or `-F` is text too, as Git
+  keeps it. `git commit --cleanup` is not passed to hooks, so with
+  `--cleanup=strip` on the command line such a message is read as text here
+  and then stripped by Git; set `commit.cleanup` instead.
+- It reads the repository's own ledger, read-only, and never creates,
+  initializes or migrates one. In a repository without a ledger it does
+  nothing. `install` refuses when `--database` or `FOREMERGE_DB` names another
+  ledger, because one script serves every worktree and cannot carry that
+  choice.
 - It never blocks a commit. The script exits 0 whatever happens: a missing
   Foremerge binary, an unreadable ledger, a ledger at another schema. It runs
   the binary that installed it, or the `foremerge` on `PATH` when that one is
@@ -412,7 +428,9 @@ is set; the report says so, because every repository using that directory then
 runs it. A `prepare-commit-msg` that Foremerge did not write is never replaced:
 `install` refuses with `HOOK_EXISTS` and prints the line to add to that hook
 instead, which runs Foremerge's and ignores its result. `status` reports such
-a hook as `chained`, and `uninstall` leaves it, and that line, alone.
+a hook as `chained`, and `uninstall` leaves it, and that line, alone. Git
+ignores a hook without execute permission, which `status` reports as
+`not_executable` and `install` repairs.
 
 The trailer is provenance, not attestation. An agent can write it itself, and
 a rebase or squash can drop or merge it; nothing in Foremerge treats it as

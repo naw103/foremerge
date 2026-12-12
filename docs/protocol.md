@@ -598,10 +598,11 @@ and the `changeset.committed` event say which in `method` (`ancestor` or
 `content`). See [Git integration](git-integration.md#recording-the-landing-commit).
 
 Two advisory checks follow a recorded landing and never refuse it or change
-its state. `provenance.integration.added_lines` says whether every line the
-ChangeSet added since its recorded base is still in the landing commit,
+its state. `provenance.integration.added_lines` counts whether the lines the
+ChangeSet added since its recorded base are still in the landing commit,
 compared per file as a multiset, ignoring whitespace-only differences and
-blank lines. `provenance.integration.intent_trailers` lists the landing
+blank lines. It is a hint: a clean count does not prove the work survived.
+`provenance.integration.intent_trailers` lists the landing
 commit's `Foremerge-Intent` trailers. The `record_commit` response carries a
 `warnings` array when either finds something: `dropped_lines`, naming each
 file and how many of its added lines are missing, and

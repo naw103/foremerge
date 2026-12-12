@@ -45,19 +45,22 @@ const ENDED_INTENT_STATUSES: [&str; 3] = ["ACCEPTED", "COMMITTED", "DISCARDED"];
 #[derive(Debug, Clone, Serialize)]
 pub struct HookReport {
     pub hook: &'static str,
-    /// `install`: `installed`, `updated` or `unchanged`. `uninstall`:
-    /// `removed` or `absent`, or `foreign` or `chained` when the file there
-    /// is not Foremerge's and was left alone. `status`: `installed`,
-    /// `outdated` (Foremerge's, but not what this build would write),
-    /// `absent`, `foreign`, or `chained` (not Foremerge's, but it runs the
-    /// Foremerge hook).
+    /// `install`: `installed`, `updated` (its text or its missing executable
+    /// permission was repaired) or `unchanged`. `uninstall`: `removed` or
+    /// `absent`, or `foreign` or `chained` when the file there is not
+    /// Foremerge's and was left alone. `status`: `installed`, `outdated`
+    /// (Foremerge's, but not what this build would write), `not_executable`
+    /// (Foremerge's, but Git ignores it), `absent`, `foreign`, or `chained`
+    /// (not Foremerge's, but it runs the Foremerge hook).
     pub state: &'static str,
     pub path: PathBuf,
     pub hooks_dir: PathBuf,
     /// The configured `core.hooksPath`, when it is what chose `hooks_dir`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_hooks_path: Option<String>,
-    /// The ledger the hook would read in this worktree.
+    /// The ledger the hook reads in this worktree: the repository's own. A
+    /// custom one is never recorded in the hook, which every worktree, and
+    /// with `core.hooksPath` other repositories, share.
     pub ledger: PathBuf,
     pub ledger_exists: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -69,6 +72,9 @@ struct HookLocation {
     hooks_dir: PathBuf,
     core_hooks_path: Option<String>,
     ledger: PathBuf,
+    /// The ledger `--database` or `FOREMERGE_DB` named, when it is not the
+    /// repository's own.
+    custom_ledger: Option<PathBuf>,
 }
 
 impl HookLocation {
@@ -99,10 +105,15 @@ impl HookLocation {
             .ok()
             .and_then(|lines| lines.into_iter().next())
             .filter(|value| !value.is_empty());
+        let ledger = ledger_path(cwd, Path::new(common_dir), None);
+        let custom_ledger = database
+            .map(|database| ledger_path(cwd, Path::new(common_dir), Some(database)))
+            .filter(|custom| !same_path(custom, &ledger));
         Ok(Self {
             hooks_dir: PathBuf::from(hooks_dir),
             core_hooks_path,
-            ledger: ledger_path(cwd, Path::new(common_dir), database),
+            ledger,
+            custom_ledger,
         })
     }
 
@@ -120,11 +131,37 @@ impl HookLocation {
     }
 }
 
+/// Whether two paths name one file, through links and relative parts when both
+/// can be resolved. A ledger that does not exist yet is compared by its
+/// directory.
+fn same_path(left: &Path, right: &Path) -> bool {
+    let resolve = |path: &Path| {
+        path.canonicalize().ok().or_else(|| {
+            let parent = path.parent()?.canonicalize().ok()?;
+            Some(parent.join(path.file_name()?))
+        })
+    };
+    left == right || matches!((resolve(left), resolve(right)), (Some(a), Some(b)) if a == b)
+}
+
 /// What is at the hook's path.
 enum Existing {
     Absent,
-    Ours(String),
+    Ours { text: String, executable: bool },
     Foreign { chained: bool },
+}
+
+/// Whether Git will run this file. Git ignores a hook without execute
+/// permission. Windows has no such permission, and Git there runs any hook.
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn existing_hook(path: &Path) -> Result<Existing> {
@@ -143,7 +180,10 @@ fn existing_hook(path: &Path) -> Result<Existing> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.lines().any(|line| line.trim() == MARKER) {
-        Ok(Existing::Ours(text))
+        Ok(Existing::Ours {
+            text,
+            executable: is_executable(&metadata),
+        })
     } else {
         Ok(Existing::Foreign {
             chained: text.contains(RUNNER_ARGUMENTS),
@@ -154,9 +194,18 @@ fn existing_hook(path: &Path) -> Result<Existing> {
 /// Install the `prepare-commit-msg` hook where Git will run it from `cwd`.
 ///
 /// Refuses, changing nothing, when a hook Foremerge did not write is already
-/// there, and says how to call ours from it instead.
+/// there, and says how to call ours from it instead. Refuses a custom ledger
+/// too: one script serves every worktree, so it can only read each
+/// repository's own.
 pub fn install(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result<HookReport> {
     let location = HookLocation::find(cwd, database)?;
+    if let Some(custom) = &location.custom_ledger {
+        bail!(
+            "INVALID_INPUT: the commit hook reads the repository's own ledger, {}, and cannot be installed for {}. Nothing was changed. Run `foremerge hooks install` without --database and with FOREMERGE_DB unset to install it for the repository's own ledger",
+            location.ledger.display(),
+            custom.display()
+        );
+    }
     let path = location.hooks_dir.join(HOOK_NAME);
     let script = hook_script(executable);
     let state = match existing_hook(&path)? {
@@ -172,8 +221,8 @@ pub fn install(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result
                 chain_line(executable)
             );
         }
-        Existing::Ours(current) if current == script => "unchanged",
-        Existing::Ours(_) => "updated",
+        Existing::Ours { text, executable } if text == script && executable => "unchanged",
+        Existing::Ours { .. } => "updated",
         Existing::Absent => "installed",
     };
     if state != "unchanged" {
@@ -191,7 +240,7 @@ pub fn uninstall(cwd: &Path, database: Option<&Path>) -> Result<HookReport> {
     let path = location.hooks_dir.join(HOOK_NAME);
     let mut report = match existing_hook(&path)? {
         Existing::Absent => location.report("absent"),
-        Existing::Ours(_) => {
+        Existing::Ours { .. } => {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             location.report("removed")
         }
@@ -221,12 +270,27 @@ pub fn status(cwd: &Path, database: Option<&Path>, executable: &Path) -> Result<
     let path = location.hooks_dir.join(HOOK_NAME);
     let state = match existing_hook(&path)? {
         Existing::Absent => "absent",
-        Existing::Ours(current) if current == hook_script(executable) => "installed",
-        Existing::Ours(_) => "outdated",
+        Existing::Ours {
+            executable: false, ..
+        } => "not_executable",
+        Existing::Ours { text, .. } if text == hook_script(executable) => "installed",
+        Existing::Ours { .. } => "outdated",
         Existing::Foreign { chained: true } => "chained",
         Existing::Foreign { chained: false } => "foreign",
     };
     let mut report = location.report(state);
+    if state == "not_executable" {
+        report.warnings.push(
+            "the installed hook is not executable, so Git ignores it and commits get no trailer; run `foremerge hooks install` to repair it".to_string(),
+        );
+    }
+    if let Some(custom) = &location.custom_ledger {
+        report.warnings.push(format!(
+            "the hook reads {}, not {}, which --database or FOREMERGE_DB names here",
+            location.ledger.display(),
+            custom.display()
+        ));
+    }
     if state == "outdated" {
         report.warnings.push(
             "the installed hook is Foremerge's but not what this build writes, for example because it names another Foremerge binary; run `foremerge hooks install` to update it".to_string(),
@@ -356,7 +420,11 @@ fn add_intent_trailers(
     let message = String::from_utf8_lossy(&message);
     // An agent may have written the trailer itself, or the commit is being
     // amended or rewritten: what is there stays as it is.
-    if carries_intent_trailer(&message) {
+    let separators = git_lines(cwd, &["config", "--get", "trailer.separators"])
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .unwrap_or_default();
+    if carries_intent_trailer(&message, &separators) {
         return Ok(Vec::new());
     }
     let Some(active) = worktree_active_intents(cwd, database)? else {
@@ -367,13 +435,23 @@ fn add_intent_trailers(
     }
     // `git commit -m ""` and the like: Git aborts on an empty message, and a
     // trailer alone would make it commit instead.
-    if message_is_empty(cwd, &message)? {
+    let comments = comment_handling(cwd);
+    if message_is_empty(cwd, &message, comments)? {
         return Ok(Vec::new());
     }
     let mut command = Command::new("git");
-    command.arg("-C").arg(cwd).args([
+    command.arg("-C").arg(cwd);
+    if comments == Comments::Kept {
+        // Every line is text here, so none may be taken for a trailing
+        // comment that the trailer has to go above.
+        command.args(["-c", "core.commentChar=\u{1}"]);
+    }
+    command.args([
         "interpret-trailers",
         "--in-place",
+        // A commit message has no divider: a `---` line in it is text, to
+        // Git's own reader too.
+        "--no-divider",
         "--where",
         "end",
         "--if-exists",
@@ -382,9 +460,11 @@ fn add_intent_trailers(
         "add",
     ]);
     for intent_id in &active.intent_ids {
+        // `=` is read here whatever `trailer.separators` says, and Git writes
+        // the separator that setting names, which is the one it reads back.
         command
             .arg("--trailer")
-            .arg(format!("{TRAILER_KEY}: {intent_id}"));
+            .arg(format!("{TRAILER_KEY}={intent_id}"));
     }
     let status = command
         .arg(&message_file)
@@ -402,18 +482,49 @@ fn add_intent_trailers(
 /// Whether a commit message already has a `Foremerge-Intent` line, written by
 /// anyone. Deliberately broader than Git's trailer parser: any such line
 /// means someone has said which intent this is, and the hook stays out of it.
-pub fn carries_intent_trailer(message: &str) -> bool {
+/// `separators` is the configured `trailer.separators`; `:` and `=` count
+/// whatever it holds.
+pub fn carries_intent_trailer(message: &str, separators: &str) -> bool {
     message.lines().any(|line| {
-        line.split_once(':')
-            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(TRAILER_KEY))
+        line.split_once(|character| {
+            matches!(character, ':' | '=') || separators.contains(character)
+        })
+        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(TRAILER_KEY))
     })
 }
 
-/// Whether the message has no text once Git's comment lines, and everything
-/// below a verbose commit's scissors line, are removed, by Git's own rule and
-/// comment character.
-fn message_is_empty(cwd: &Path, message: &str) -> Result<bool> {
+/// What Git will do with the message's comment lines when it commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comments {
+    /// They are text: a subject may begin with `#`.
+    Kept,
+    /// They are removed, and everything below a scissors line with them.
+    Stripped,
+}
+
+/// By Git's rule, comment lines are stripped only from a message that was
+/// edited, unless `commit.cleanup` says otherwise. Git sets `GIT_EDITOR=:` for
+/// this hook when no editor will open. A `--cleanup` given on the command line
+/// is not passed to hooks, so it cannot be seen here.
+fn comment_handling(cwd: &Path) -> Comments {
+    let configured = git_lines(cwd, &["config", "--get", "commit.cleanup"])
+        .ok()
+        .and_then(|lines| lines.into_iter().next());
+    let edited = std::env::var_os("GIT_EDITOR").is_none_or(|editor| editor != ":");
+    match configured.as_deref() {
+        Some("strip") => Comments::Stripped,
+        Some("whitespace" | "verbatim") => Comments::Kept,
+        _ if edited => Comments::Stripped,
+        _ => Comments::Kept,
+    }
+}
+
+/// Whether the message has no text once Git has cleaned it up.
+fn message_is_empty(cwd: &Path, message: &str, comments: Comments) -> Result<bool> {
     use std::io::Write;
+    if comments == Comments::Kept {
+        return Ok(message.trim().is_empty());
+    }
     let kept: String = message
         .lines()
         .take_while(|line| !is_scissors_line(line))
@@ -495,11 +606,23 @@ pub fn worktree_active_intents(
     store.ensure_current_schema()?;
     crate::service::ensure_ledger_repository(&database, &common_dir)?;
     let conn = store.lock()?;
-    let mut active = ActiveIntents {
-        worktree: root.clone(),
-        database: database.clone(),
-        ..ActiveIntents::default()
-    };
+    let (agent_ids, intent_ids) = active_intents(&conn, &root)?;
+    Ok(Some(ActiveIntents {
+        worktree: root,
+        database,
+        agent_ids,
+        intent_ids,
+    }))
+}
+
+/// The agents registered with the worktree at `root`, in registration order,
+/// and their intents that have not ended, oldest first.
+pub(crate) fn active_intents(
+    conn: &rusqlite::Connection,
+    root: &Path,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut agent_ids = Vec::new();
+    let mut intent_ids = Vec::new();
     // Registration stores the canonical worktree root, so the comparison is
     // canonical too: a symlinked spelling of the same worktree still matches.
     let mut agents = conn.prepare(
@@ -513,11 +636,10 @@ pub fn worktree_active_intents(
         let (id, worktree) = agent?;
         let worktree = PathBuf::from(worktree);
         if worktree.canonicalize().unwrap_or(worktree) == root {
-            active.agent_ids.push(id);
+            agent_ids.push(id);
         }
     }
-    drop(agents);
-    if !active.agent_ids.is_empty() {
+    if !agent_ids.is_empty() {
         let mut intents = conn.prepare(
             "SELECT id, agent_id FROM intents WHERE status NOT IN (?1, ?2, ?3)
              ORDER BY created_at, id",
@@ -527,12 +649,12 @@ pub fn worktree_active_intents(
         })?;
         for intent in open {
             let (id, agent_id) = intent?;
-            if active.agent_ids.contains(&agent_id) {
-                active.intent_ids.push(id);
+            if agent_ids.contains(&agent_id) {
+                intent_ids.push(id);
             }
         }
     }
-    Ok(Some(active))
+    Ok((agent_ids, intent_ids))
 }
 
 /// The ledger for a repository: `--database` (or `FOREMERGE_DB`) when given,
@@ -575,21 +697,39 @@ mod tests {
     #[test]
     fn a_message_already_naming_an_intent_is_recognised_in_any_case() {
         assert!(carries_intent_trailer(
-            "Subject\n\nBody\n\nForemerge-Intent: int_1\n"
+            "Subject\n\nBody\n\nForemerge-Intent: int_1\n",
+            ""
         ));
-        assert!(carries_intent_trailer("Subject\n\nforemerge-intent: int_1"));
         assert!(carries_intent_trailer(
-            "Subject\n\nForemerge-Intent : int_1"
+            "Subject\n\nforemerge-intent: int_1",
+            ""
+        ));
+        assert!(carries_intent_trailer(
+            "Subject\n\nForemerge-Intent : int_1",
+            ""
         ));
         assert!(!carries_intent_trailer(
-            "Subject\n\nSigned-off-by: a <a@b>\n"
+            "Subject\n\nSigned-off-by: a <a@b>\n",
+            ""
         ));
         assert!(!carries_intent_trailer(
-            "Subject mentions Foremerge-Intent without a colon\n"
+            "Subject mentions Foremerge-Intent without a colon\n",
+            ""
+        ));
+        // Whatever separator wrote it: `=` is always Git's to read, and others
+        // are when the repository configures them.
+        assert!(carries_intent_trailer("S\n\nForemerge-Intent= int_1\n", ""));
+        assert!(carries_intent_trailer(
+            "S\n\nForemerge-Intent% int_1\n",
+            "%:"
+        ));
+        assert!(!carries_intent_trailer(
+            "S\n\nForemerge-Intent% int_1\n",
+            ":"
         ));
         // A comment line is not a trailer, so the editor's help text, which
         // might quote one, does not stop the hook.
-        assert!(!carries_intent_trailer("# Foremerge-Intent: int_1\n"));
+        assert!(!carries_intent_trailer("# Foremerge-Intent: int_1\n", ""));
     }
 
     #[test]
@@ -605,9 +745,14 @@ mod tests {
         ));
         let cwd = std::env::temp_dir();
         let verbose = "\n# Please enter the commit message\n# ------------------------ >8 ------------------------\n# Do not modify or remove the line above.\ndiff --git a/x b/x\n+added\n";
-        assert!(message_is_empty(&cwd, verbose).unwrap());
-        assert!(!message_is_empty(&cwd, &format!("Subject\n{verbose}")).unwrap());
-        assert!(message_is_empty(&cwd, "\n\n# only comments\n").unwrap());
+        assert!(message_is_empty(&cwd, verbose, Comments::Stripped).unwrap());
+        assert!(
+            !message_is_empty(&cwd, &format!("Subject\n{verbose}"), Comments::Stripped).unwrap()
+        );
+        assert!(message_is_empty(&cwd, "\n\n# only comments\n", Comments::Stripped).unwrap());
+        // Not edited, so `#123 Fix it` is a subject and only blank is empty.
+        assert!(!message_is_empty(&cwd, "#123 Fix it\n", Comments::Kept).unwrap());
+        assert!(message_is_empty(&cwd, "\n \n", Comments::Kept).unwrap());
     }
 
     #[test]

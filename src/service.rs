@@ -2815,8 +2815,10 @@ impl Foremerge {
         // refuse the record or change what it does, and a check that cannot
         // run says so in the evidence instead of failing the call.
         let added_lines = added_lines_check(&worktree, &changeset, accepted_commit, &commit);
-        integration.intent_trailers =
-            git::commit_trailers(&worktree, &commit, hooks::TRAILER_KEY).unwrap_or_default();
+        match git::commit_trailers(&worktree, &commit, hooks::TRAILER_KEY) {
+            Ok(trailers) => integration.intent_trailers = trailers,
+            Err(error) => integration.intent_trailers_skipped = Some(format!("{error:#}")),
+        }
         let mut warnings = Vec::new();
         warnings.extend(dropped_lines_warning(&added_lines, &commit));
         warnings.extend(intent_trailer_warning(
@@ -5990,7 +5992,7 @@ fn dropped_lines_warning(check: &AddedLinesCheck, commit: &str) -> Option<String
         files.push_str(&format!(", and {} more", check.dropped.len() - SHOWN));
     }
     Some(format!(
-        "dropped_lines: integration commit {commit} lacks {missing} of the {added} line(s) this ChangeSet added to {count} file(s): {files}. The integration is recorded and nothing else changed: this is advisory. Lines can change for good reasons between acceptance and integration, such as a later edit, a rename or a reformat, so read those files before treating it as lost work. Whitespace-only differences and blank lines do not count. provenance.integration.added_lines has the detail.",
+        "dropped_lines: integration commit {commit} seems to lack {missing} of the {added} line(s) this ChangeSet added to {count} file(s): {files}. The integration is recorded and nothing else changed: this is advisory, a hint from counting lines. Lines can change for good reasons between acceptance and integration, such as a later edit, a rename or a reformat, so read those files before treating it as lost work. Whitespace-only differences and blank lines do not count. provenance.integration.added_lines has the detail.",
         count = check.dropped.len(),
     ))
 }
