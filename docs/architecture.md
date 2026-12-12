@@ -6,7 +6,7 @@ context that Git does not: which agent intends to do what, which conceptual
 scopes it has claimed, how work depends on other work, which conflicts were
 found, what was validated, and why a change was accepted.
 
-The MVP is deliberately a single Rust binary backed by SQLite. It does not
+Foremerge is deliberately a single Rust binary backed by SQLite. It does not
 replace Git, synchronize file contents, stream edits, or attempt distributed
 text convergence.
 
@@ -74,7 +74,7 @@ The database uses:
 This is intended for low-volume local semantic events, not high-rate telemetry.
 A committed query microbenchmark makes scaling measurements reproducible, but
 no deployment-scale performance claim is implied. There is no broker,
-background queue, or separate graph database in the MVP.
+background queue, or separate graph database.
 
 ## Persistence model
 
@@ -195,7 +195,7 @@ example a wedged `git` call, is not killed and may outlive the daemon.
 - All Git and child-process arguments are passed as argument vectors, not
   interpolated into a shell command.
 
-## MVP boundaries
+## Boundaries
 
 The current architecture does **not** provide:
 
@@ -210,7 +210,7 @@ The current architecture does **not** provide:
 Most of these are extension points rather than prerequisites for proving the
 thesis. The first is not: a hosted or cross-machine coordination service is
 outside this repository's scope, which is agents sharing one machine and one Git
-repository. The MVP proves earlier semantic conflict detection and richer
+repository, plus the optional connector to Foremerge Cloud. Foremerge provides earlier semantic conflict detection and richer
 provenance while keeping Git fully usable on its own.
 
 ## Decisions and trade-offs

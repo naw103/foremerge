@@ -505,7 +505,7 @@ the observation history with `foremerge conflicts detections <cfl_id>` or the
 matching authenticated HTTP read.
 
 Claims never fail because of a finding. Acceptance evaluates high-severity
-conflicts separately. The MVP permits an explicit `allow_high_conflicts`
+conflicts separately. Foremerge permits an explicit `allow_high_conflicts`
 override only with a non-empty reason. Foremerge records that reason as a
 decision, appends `conflict.overridden`, and changes affected high findings to
 `OVERRIDDEN`. Explicitly discarded work changes linked open findings to

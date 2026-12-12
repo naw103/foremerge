@@ -3,7 +3,7 @@
 Foremerge coordinates work above Git. It does not implement a new object store,
 index, merge algorithm, or working-copy format.
 
-The MVP uses the installed `git` executable for repository discovery and
+Foremerge uses the installed `git` executable for repository discovery and
 snapshots. Commands are constructed as argument arrays and executed with
 `git -C <worktree> ...`; user input is not interpolated into a shell string.
 
@@ -229,7 +229,7 @@ git diff main...refs/foremerge/accepted/<changeset-id>
 
 ## Integration workflow
 
-The honest MVP workflow is:
+The honest workflow is:
 
 1. Work and commit on an isolated agent branch.
 2. Publish a ChangeSet tied to that worktree/ref.

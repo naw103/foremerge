@@ -101,7 +101,7 @@ two are edited together and the parity test ties them.
 
 ## What a good change includes
 
-1. A focused problem statement and the reason the change belongs in the MVP.
+1. A focused problem statement and the reason the change belongs in Foremerge.
 2. Tests at the narrowest useful level, plus an integration test when behavior
    crosses SQLite, MCP, HTTP, process, or Git boundaries.
 3. Documentation for any public command, protocol field, state transition, or
@@ -131,8 +131,9 @@ accepted or committed state.
 - Do not rewrite unrelated work or commit generated `.foremerge` state.
 
 Maintainers may ask for an architecture decision to be documented before merging
-a protocol or storage change. Public interfaces are still pre-1.0, but avoid
-breaking them without a migration path and a clear changelog entry.
+a protocol or storage change. Within 1.x, a change may add to the public
+interfaces but not break them; [Compatibility](docs/protocol.md#compatibility)
+lists what that covers.
 
 ## Changelog entries
 

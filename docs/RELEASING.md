@@ -10,11 +10,11 @@ pushing a tag as the release itself rather than as preparation for one.
 
 ## Version policy
 
-Foremerge is pre-1.0. Per `CHANGELOG.md`, a minor version may contain breaking
-changes when the entry calls them out with a migration note. Use a patch version
-for fixes and additions that keep the CLI, the JSON API, the MCP tool surface and
-the ledger schema compatible. Use a minor version for a breaking change to any of
-those, including a ledger migration that an older build will refuse.
+Foremerge follows Semantic Versioning from 1.0.0 for the interfaces listed under
+[Compatibility](protocol.md#compatibility): the CLI, the JSON API and the MCP
+tool surface. Use a patch version for fixes, a minor version for additions, and a
+major version for a breaking change to any of those. A ledger migration that an
+older build will refuse needs at least a minor version and a migration note.
 
 A ledger schema bump deserves extra care. An older binary refuses a ledger a
 newer build has migrated, so shipping a schema change locks anyone still running
