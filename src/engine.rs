@@ -1,4 +1,6 @@
-#![forbid(unsafe_code)]
+//! The conflict rules: pure functions over the [`protocol`](crate::protocol)
+//! types, with no ledger, clock or network, so a Cloud coordinator that runs
+//! them reaches the same findings as the local product.
 
 pub mod conflict;
 pub mod conflict_lifecycle;

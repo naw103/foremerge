@@ -1,5 +1,5 @@
-pub use foremerge_protocol::ConflictFinding;
-use foremerge_protocol::{Interaction, Operation, Scope, ScopeClaim, ScopeOverlapView};
+pub use crate::protocol::ConflictFinding;
+use crate::protocol::{Interaction, Operation, Scope, ScopeClaim, ScopeOverlapView};
 use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};

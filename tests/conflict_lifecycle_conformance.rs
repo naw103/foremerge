@@ -1,7 +1,7 @@
-use foremerge_core::{
+use foremerge::engine::{
     plan_conflict_coordination, plan_conflict_resolution, plan_conflict_resolution_approval,
 };
-use foremerge_protocol::{
+use foremerge::protocol::{
     ApproveConflictResolutionRequest, ConflictLifecycleFacts, ConflictLifecyclePlan,
     ConflictLifecycleStatus, ConflictResolutionApprovalFact, CoordinateConflictRequest,
     LinkedCoordinationMessageFact, ResolveConflictSyncRequest,

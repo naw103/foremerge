@@ -1,12 +1,11 @@
 //! Versioned wire envelopes shared by a client and the coordinator it links to.
 
-use crate::{
+use crate::protocol::{
     Agent, Claim, ClaimWorkRequest, Conflict, ConflictResolution, ConflictResolutionApproval,
     ConflictStatusTransition, CoordinationMessage, Intent, PublishIntentRequest,
     RegisterAgentRequest,
 };
-#[cfg(feature = "conflict-coordination")]
-use crate::{
+use crate::protocol::{
     ApproveConflictResolutionRequest, CoordinateConflictRequest, ResolveConflictSyncRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -45,11 +44,8 @@ pub enum Command {
     ClaimWork(ClaimWorkRequest),
     StartWork(StartWorkCommand),
     Heartbeat(HeartbeatCommand),
-    #[cfg(feature = "conflict-coordination")]
     CoordinateConflict(CoordinateConflictRequest),
-    #[cfg(feature = "conflict-coordination")]
     ApproveConflictResolution(ApproveConflictResolutionRequest),
-    #[cfg(feature = "conflict-coordination")]
     ResolveConflict(ResolveConflictSyncRequest),
 }
 
@@ -152,13 +148,10 @@ pub struct SnapshotProjections {
     pub conflicts: Vec<Conflict>,
     #[serde(default)]
     pub provider_observations: Vec<ProviderObservation>,
-    #[cfg(feature = "conflict-coordination")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coordination_messages: Vec<CoordinationMessage>,
-    #[cfg(feature = "conflict-coordination")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_resolution_approvals: Vec<ConflictResolutionApproval>,
-    #[cfg(feature = "conflict-coordination")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_resolutions: Vec<ConflictResolution>,
 }
@@ -231,7 +224,7 @@ pub struct SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Operation, Scope, ScopeClaim};
+    use crate::protocol::{Operation, Scope, ScopeClaim};
 
     #[test]
     fn command_envelope_has_a_stable_tagged_shape() {
@@ -379,7 +372,6 @@ mod tests {
         assert!(serde_json::from_value::<CommandEnvelope>(envelope).is_err());
     }
 
-    #[cfg(feature = "conflict-coordination")]
     #[test]
     fn conflict_lifecycle_commands_have_closed_stable_wire_tags() {
         let commands = [
@@ -422,7 +414,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "conflict-coordination")]
     #[test]
     fn legacy_snapshot_projections_default_new_lifecycle_arrays() {
         let projections: SnapshotProjections = serde_json::from_value(serde_json::json!({

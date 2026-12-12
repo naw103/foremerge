@@ -1,9 +1,13 @@
-#![forbid(unsafe_code)]
+//! The domain and wire types of the Foremerge protocol.
+//!
+//! A Cloud coordinator reads and writes the same types, so nothing here
+//! depends on the ledger, Git or a client.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub mod sync;
+
 /// Every scope kind Foremerge accepts, with what it names.
 ///
 /// This table is the 1.0 vocabulary. Input is checked against it, the MCP
