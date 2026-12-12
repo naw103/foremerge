@@ -182,12 +182,14 @@ schema or bound to another repository the way other commands do, and append no
 event. Like `doctor`, a read-only reader of the WAL-mode ledger can leave
 SQLite's empty `-wal` file and its `-shm` index beside it; they hold no ledger
 data, and the next command that writes removes them. Neither has an MCP or
-HTTP equivalent.
+HTTP equivalent. Both show the ledger on this machine: neither asks Foremerge
+Cloud for anything, so work recorded elsewhere appears only once this ledger
+holds it.
 
 `watch` is the `status` screen redrawn every few seconds (`--interval`, 2 by
 default) until Ctrl-C, which exits with success. Each frame opens the ledger,
 reads one snapshot and closes it again, so the view holds nothing open between
-frames and never delays a writer. It redraws with plain ANSI sequences only
+frames. It redraws with plain ANSI sequences only
 when standard output is a terminal; piped output gets one frame after another.
 `--once` prints a single frame, and `--json` prints each frame as the `status`
 envelope on its own line. It is not `work watch`, which polls the event log.
@@ -197,17 +199,36 @@ reviewer can read without Foremerge, for example in a pull request: the
 intents with their scopes and rationale, every finding with its severity, how
 each was assessed and settled, the coordination messages about those findings
 and ChangeSets, each ChangeSet with the checks Foremerge ran and the tests its
-agent reported, and the commits recorded. It covers the current worktree's
-branch by default: the intents whose agent registered on that branch, and those
-with a ChangeSet published from it. `--branch`, `--task` (a task name or id)
-and `--intent` select something else. It prints to standard output, or writes
-`--output <file>`, refused inside the ledger's directory; `--json` returns the
-Markdown with counts of what it holds. The other party to a finding is named by
-intent id and agent name only, and a message linked to neither a finding nor a
-ChangeSet in the record is left out. An absolute path on this machine in
-ledger text is shown relative to the repository when it lies inside one of its
-worktrees, and replaced with `[path outside the repository]` otherwise; a
-route such as `POST /orders` is left alone.
+agent reported, and the commits recorded. An intent also shows that it is waiting
+on a person, with the reason, and each time it went ahead past findings it had
+not assessed.
+
+It covers the current worktree's branch by default: the intents published by an
+agent that registered on that branch, and those with a ChangeSet published from
+it. An intent another agent adopts stays with the branch it was published on.
+`--branch`, `--task` (a task name or id) and `--intent` select something else. The
+other party to a finding is named by intent id and agent name only, and a message
+linked to neither a finding nor a ChangeSet in the record is left out.
+
+It prints to standard output, or writes `--output <file>`; `--json` returns the
+Markdown with counts of what it holds. A file that is already there is replaced
+in one step and never written into. The ledger and the files beside it are
+refused, also through a symbolic link or, on macOS and Linux, a hard link.
+
+An absolute path in ledger text is shown relative to the repository when it lies
+inside one of its worktrees, and replaced with `[path outside the repository]`
+otherwise: Unix paths, `~/` paths, Windows drive and network paths, and `file:`
+URLs. This is decided from the text alone, so a record reads the same wherever it
+is exported, and what could be a path or something else is withheld. A route is
+kept where the text shows it is one: after a method, as in `POST /orders`, with a
+parameter, as in `/orders/:id`, or as an `api` scope. A path with spaces is
+recognized whole only inside quotes or as a file scope; unquoted, the words after
+the first space stay.
+
+**Withholding paths is not secret scrubbing.** Summaries, rationales, messages,
+reasons and check commands are shown as agents wrote them. Read the record
+before you publish it.
+
 Sections and lists have a fixed order and the Markdown carries no clock time or
 event number, so an unchanged record exports byte for byte.
 
