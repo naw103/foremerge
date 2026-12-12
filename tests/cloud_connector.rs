@@ -2255,6 +2255,101 @@ async fn resolved_conflict_lifecycle_replays_from_events_and_signed_snapshot() {
     assert_eq!(approvals[0].approval_id, "apr_cloud_resolution");
     assert_eq!(local_event_count(&replay_repo), 0);
     assert_eq!(local_event_count(&snapshot_repo), 0);
+
+    // Codex review of I-071: what other machines did reaches the reader's
+    // updates although the local log has no event for it, the same whether it
+    // came event by event or in one snapshot, and whatever the page size.
+    for repo in [&replay_repo, &snapshot_repo] {
+        let service = Foremerge::new(repo.store.clone());
+        let read = |agent: &str, after: Option<&str>, limit: usize| {
+            service
+                .read_updates(&[agent.to_string()], after, limit)
+                .expect("read updates")
+        };
+        let mut seen = BTreeMap::new();
+        for agent in ["agt_1", "agt_2"] {
+            let all = read(agent, None, 50);
+            assert!(!all.more);
+            for entry in &all.entries {
+                assert_eq!(entry.agent_id, agent);
+                assert_ne!(
+                    (entry.kind.as_str(), entry.other_agent_id.as_deref()),
+                    ("message", Some(agent)),
+                    "nobody is told what it did itself"
+                );
+                assert_eq!(entry.conflict_id.as_deref(), Some("cfl_cloud_conflict"));
+            }
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let page = read(agent, after.as_deref(), 1);
+                assert!(page.entries.len() <= 1);
+                paged.extend(page.entries);
+                after = Some(page.next_cursor);
+                if !page.more {
+                    break;
+                }
+            }
+            let ids = |entries: &[foremerge::model::UpdateEntry]| {
+                let mut ids = entries
+                    .iter()
+                    .map(|entry| (entry.kind.clone(), entry.event_id.clone()))
+                    .collect::<Vec<_>>();
+                ids.sort();
+                ids
+            };
+            assert_eq!(ids(&paged), ids(&all.entries), "{agent}: one at a time");
+            assert!(
+                read(agent, after.as_deref(), 50).entries.is_empty(),
+                "{agent}: told once"
+            );
+            // A place in another project's sequence is no place in this one:
+            // everything here is still to be read.
+            let cursor = after.unwrap();
+            let (local, cloud) = cursor.split_once('@').expect("a place in the project");
+            let (_, place) = cloud.split_once('.').unwrap();
+            let elsewhere = format!("{local}@00000000.{place}");
+            assert_eq!(
+                ids(&read(agent, Some(&elsewhere), 50).entries),
+                ids(&all.entries),
+                "{agent}: after linking another project"
+            );
+            seen.insert(
+                agent,
+                all.entries
+                    .iter()
+                    .map(|entry| entry.kind.clone())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
+        }
+        assert!(seen["agt_1"].contains("conflict") && seen["agt_2"].contains("conflict"));
+        assert!(seen["agt_2"].contains("message"), "{seen:?}");
+        let all_kinds = seen
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        for kind in [
+            "conflict",
+            "message",
+            "conflict_approved",
+            "conflict_settled",
+        ] {
+            assert!(all_kinds.contains(kind), "{kind}: {seen:?}");
+        }
+        // A first sync brings the whole history. An agent that registered
+        // after all of it is not handed it as news.
+        {
+            let conn = rusqlite::Connection::open(&repo.database).expect("open the ledger");
+            conn.execute(
+                "UPDATE agents SET registered_at = '2099-01-01T00:00:00+00:00' WHERE id = 'agt_2'",
+                [],
+            )
+            .expect("register agt_2 later");
+        }
+        assert!(read("agt_2", None, 50).entries.is_empty());
+    }
+    assert_eq!(local_event_count(&replay_repo), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

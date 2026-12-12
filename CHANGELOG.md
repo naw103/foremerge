@@ -258,7 +258,9 @@ changes when they are called out here with a migration note.
   covers a recorded conflict, a `depends_on` either way, and overlapping
   declared scopes, which below HIGH are not recorded against stopped work.
   "Accepted" and "landed" are separate entries, because accepted work has not
-  reached the trunk. It leaves out the agent's own actions but not what a
+  reached the trunk. In a repository linked to Foremerge Cloud it also covers
+  conflicts, messages, approvals and resolutions from other machines, as of
+  the last sync. It leaves out the agent's own actions but not what a
   person did to one of its intents, and it writes nothing. A page never holds
   more than its limit, and its opaque `next_cursor` is refused in another
   ledger, in one that was reset or restored, and for another agent, instead

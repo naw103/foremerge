@@ -678,6 +678,7 @@ Entry kinds:
 | --- | --- | --- |
 | `conflict` | `conflict.detected`, and `conflict.redetected` the first time it sees a settled conflict again or an open one as HIGH | it is a party; `status` is set when the conflict was settled, and that decision still stands |
 | `conflict_settled` | `conflict.resolved`, `conflict.dismissed`, `conflict.overridden` | it is a party; `status` says which |
+| `conflict_approved` | `conflict.resolution_approved` | it is a party and the other owner approved a way to settle a Cloud-shared conflict, which lets you resolve it; `text` is the rationale |
 | `message` | `coordination.sent` | the message is addressed to you |
 | `assessed` | `intent.assessed` | another owner assessed it; `verdict`, `action` and `text` say what they decided |
 | `related_accepted` | `changeset.accepted` | it is related to the accepted intent, as below; `commit` is a candidate that has not landed yet |
@@ -702,10 +703,22 @@ An agent is not told what it did itself. What a person does to one of its
 intents is reported for its other intents, since the person may have ended work
 they rest on.
 
+In a repository linked to Foremerge Cloud, the feed also covers what other
+machines did: conflicts with your intents, messages to you, and approvals and
+resolutions of your conflicts. These come from the last sync, not from the
+local event log, so `at` is when the change arrived here and `event_id` is the
+id of the conflict, message or decision. A change made here that comes back
+through Cloud is reported once, and what is older than your registration is
+left out. Landings, discards, assessments and adoptions on another machine are
+not sent to this ledger, so the feed does not have them.
+
 Reading changes nothing. The cursor is the caller's: pass `next_cursor` back
-as `after` to read on, and reading twice from one cursor returns the same
-entries. `more` is true when a read stopped at `limit` (default 50, at most
-500) or after examining 5,000 events. One event can concern many intents, so a
+as `after` to read on. Each read answers for the agent's open intents and the
+log as they are at that moment, so reading twice from one cursor is not a
+replay: closing an intent takes its entries out, and new events are added at
+the end. `more` is true when a read stopped at `limit` (default 50, at most
+500) or before it reached the end of a long log. A page with no entries and
+`more` true means nothing was found yet, so read on. One event can concern many intents, so a
 page can end inside one and the next page goes on with the rest. Without a
 cursor the read starts where the agent registered. Cursors are opaque strings;
 compare them only for equality. A cursor is a place in one ledger for the
@@ -717,7 +730,8 @@ Agents need not remember to read. Over MCP, every successful tool call an agent
 makes as itself, with its `agent_id` (or `from_agent_id`), gets the entries
 that agent has not yet been shown in this session as a second text block, after the result's
 own block, which with `structuredContent` stays exactly as before. At most 10
-entries come this way; the block says when there are more. The first such call
+entries come this way; the block says when there are more, also when none of
+what was read so far was for you. The first such call
 in a session reads from the agent's registration, so after a restart nothing
 is missed. The `agent_id` of `query_work` is a filter that often names someone
 else, so that call delivers nothing and marks nothing as shown.
@@ -727,7 +741,7 @@ with the worktree holding `PATH`. It opens the ledger read-only, never creates
 or migrates one, and adds `agent_ids`, `worktree` and `notice`: the entries
 worth interrupting an agent for (HIGH conflicts, messages, settled conflicts,
 related work accepted, landed or discarded, adoption) as text an edit hook can
-show, or null when there are none. Each line names the agent it is for. The
+show, or null when there are none and nothing is left to read. Each line names the agent it is for. The
 notice lists at most 8 entries, counts the rest, and cuts quoted words at 200
 characters; `read_updates` has them in full. A worktree's agents change as they
 register, stop and come back, so to page, pass the returned `agent_ids` with

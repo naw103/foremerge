@@ -24,7 +24,7 @@ pub const MAX_LIMIT: usize = 500;
 const SCAN_BATCH: i64 = 500;
 /// The most events one read examines before it returns what it has, with
 /// `more` set, so a long quiet stretch of log cannot make one read slow.
-const SCAN_CAP: usize = 5_000;
+const SCAN_CAP: usize = if cfg!(test) { 50 } else { 5_000 };
 const CURSOR_PREFIX: &str = "u1.";
 
 /// The event types an entry can come from. Everything else only moves the
@@ -35,6 +35,7 @@ const RELEVANT_EVENTS: &[&str] = &[
     "conflict.resolved",
     "conflict.dismissed",
     "conflict.overridden",
+    "conflict.resolution_approved",
     "coordination.sent",
     "intent.assessed",
     "changeset.accepted",
@@ -42,6 +43,10 @@ const RELEVANT_EVENTS: &[&str] = &[
     "work.discarded",
     "intent.adopted",
 ];
+
+/// How many pages one read goes through while they hold nothing for its
+/// reader, before it hands back a cursor to go on from.
+const EMPTY_PAGES: usize = 10;
 
 /// How far one set of agents has been read for in one ledger's event log.
 ///
@@ -61,6 +66,67 @@ pub(crate) struct Position {
     /// Set when the read stopped inside event `seq`: its entries up to this
     /// key have been returned, and the rest have not.
     within: Option<String>,
+    /// How far it has read in what arrived through Foremerge Cloud, when the
+    /// repository is linked to a project.
+    cloud: Option<CloudPosition>,
+}
+
+/// A place in what one linked Cloud project has sent to this ledger.
+///
+/// That is kept beside the local event log, never in it, and has an order of
+/// its own: the project's sequence number at which each row was first applied.
+/// A snapshot gives every row it brings the same number, so the row's type and
+/// id, and the intent an entry is about, break ties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CloudPosition {
+    /// Which project: its numbers mean nothing in another one.
+    project: String,
+    seq: i64,
+    entity_type: String,
+    entity_id: String,
+    /// The intent of the last entry returned from that row, or
+    /// [`WHOLE_ROW`] when nothing of it is left.
+    intent: String,
+}
+
+/// Sorts after every id, so it stands for the end of a row.
+const WHOLE_ROW: &str = "~";
+
+impl CloudPosition {
+    fn start(project: String) -> Self {
+        Self {
+            project,
+            seq: 0,
+            entity_type: String::new(),
+            entity_id: String::new(),
+            intent: String::new(),
+        }
+    }
+
+    fn rank(&self) -> (i64, &str, &str, &str) {
+        (self.seq, &self.entity_type, &self.entity_id, &self.intent)
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            "{}.{}.{}.{}.{}",
+            self.project, self.seq, self.entity_type, self.entity_id, self.intent
+        )
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let parts = text.split('.').collect::<Vec<_>>();
+        let [project, seq, entity_type, entity_id, intent] = parts.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            project: Some(*project).filter(|tag| !tag.is_empty())?.to_string(),
+            seq: seq.parse().ok().filter(|seq| *seq >= 0)?,
+            entity_type: (*entity_type).to_string(),
+            entity_id: (*entity_id).to_string(),
+            intent: (*intent).to_string(),
+        })
+    }
 }
 
 impl Position {
@@ -77,6 +143,7 @@ impl Position {
             tag: position_tag(conn, agents, seq)?
                 .ok_or_else(|| anyhow!("event {seq} disappeared while it was read"))?,
             within: None,
+            cloud: None,
         })
     }
 
@@ -88,15 +155,23 @@ impl Position {
 
     pub(crate) fn encode(&self) -> String {
         let (seq, tag) = (self.seq, &self.tag);
-        match &self.within {
-            Some(key) => format!("{CURSOR_PREFIX}{seq}.{tag}.{key}"),
-            None => format!("{CURSOR_PREFIX}{seq}.{tag}"),
+        let mut text = format!("{CURSOR_PREFIX}{seq}.{tag}");
+        if let Some(key) = &self.within {
+            text.push_str(&format!(".{key}"));
         }
+        if let Some(cloud) = &self.cloud {
+            text.push_str(&format!("@{}", cloud.encode()));
+        }
+        text
     }
 
     pub(crate) fn decode(cursor: &str) -> Result<Self> {
         let parse = || {
-            let mut parts = cursor.strip_prefix(CURSOR_PREFIX)?.splitn(3, '.');
+            let (local, cloud) = match cursor.split_once('@') {
+                Some((local, cloud)) => (local, Some(CloudPosition::decode(cloud)?)),
+                None => (cursor, None),
+            };
+            let mut parts = local.strip_prefix(CURSOR_PREFIX)?.splitn(3, '.');
             let seq = parts.next()?.parse::<i64>().ok().filter(|seq| *seq >= 0)?;
             let tag = parts.next().filter(|tag| !tag.is_empty())?;
             let within = parts.next();
@@ -107,6 +182,7 @@ impl Position {
                 seq,
                 tag: tag.to_string(),
                 within: within.map(str::to_string),
+                cloud,
             })
         };
         parse().ok_or_else(|| {
@@ -117,8 +193,16 @@ impl Position {
     }
 
     /// Orders positions in one ledger: a read that stopped inside an event is
-    /// before the one that finished it.
+    /// before the one that finished it. A read of another Cloud project is
+    /// newer than any read of the last one.
     pub(crate) fn is_past(&self, other: &Self) -> bool {
+        let cloud_is_past = match (&self.cloud, &other.cloud) {
+            (Some(ours), Some(theirs)) => {
+                ours.project != theirs.project || ours.rank() > theirs.rank()
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
         let rank = |position: &Self| {
             (
                 position.seq,
@@ -126,7 +210,7 @@ impl Position {
                 position.within.clone().unwrap_or_default(),
             )
         };
-        rank(self) > rank(other)
+        rank(self) > rank(other) || (rank(self) == rank(other) && cloud_is_past)
     }
 }
 
@@ -185,6 +269,7 @@ struct SubjectIntent {
 
 struct Subject {
     agents: HashSet<String>,
+    registered: HashMap<String, chrono::DateTime<chrono::FixedOffset>>,
     intents: HashMap<String, SubjectIntent>,
 }
 
@@ -222,7 +307,25 @@ impl Subject {
                 );
             }
         }
-        Ok(Self { agents, intents })
+        let mut registered = HashMap::new();
+        for agent in &agents {
+            let at: Option<String> = conn
+                .prepare_cached("SELECT registered_at FROM agents WHERE id = ?1")?
+                .query_row([agent], |row| row.get(0))
+                .optional()?;
+            if let Some(at) = at.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok()) {
+                registered.insert(agent.clone(), at);
+            }
+        }
+        Ok(Self {
+            agents,
+            registered,
+            intents,
+        })
+    }
+
+    fn registered_at(&self, agent: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.registered.get(agent).copied()
     }
 
     fn owner(&self, intent_id: &str) -> Option<&str> {
@@ -238,6 +341,25 @@ impl Subject {
 /// registered, since nothing before that can concern them. `conn` should be a
 /// transaction, so the page is one consistent read.
 pub(crate) fn collect(
+    conn: &Connection,
+    agent_ids: &[String],
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Updates> {
+    // A page can hold nothing for this reader and still not be the last one.
+    // Going on here saves a caller who reads an empty page as "nothing new".
+    let mut page = collect_page(conn, agent_ids, after, limit)?;
+    for _ in 1..EMPTY_PAGES {
+        if !page.more || !page.entries.is_empty() {
+            break;
+        }
+        let cursor = page.next_cursor;
+        page = collect_page(conn, agent_ids, Some(&cursor), limit)?;
+    }
+    Ok(page)
+}
+
+fn collect_page(
     conn: &Connection,
     agent_ids: &[String],
     after: Option<&str>,
@@ -350,11 +472,236 @@ pub(crate) fn collect(
     }
     let mut next = Position::after(conn, agent_ids, cursor.max(start.seq))?;
     next.within = within;
+    // What Cloud brought comes once the local log is read to its end.
+    next.cloud = start.cloud;
+    if !more {
+        let arrived = cloud_updates(
+            conn,
+            &subject,
+            &mut lookup,
+            next.cloud.take(),
+            limit - entries.len(),
+        )?;
+        next.cloud = arrived.position;
+        more = arrived.more;
+        entries.extend(arrived.entries);
+        entries.sort_by_key(|entry| chrono::DateTime::parse_from_rfc3339(&entry.at).ok());
+    }
     Ok(Updates {
         entries,
         next_cursor: next.encode(),
         more,
     })
+}
+
+/// What [`cloud_updates`] read.
+struct CloudRead {
+    entries: Vec<UpdateEntry>,
+    position: Option<CloudPosition>,
+    more: bool,
+}
+
+/// One row that arrived through Cloud.
+struct CloudRow {
+    seq: i64,
+    entity_type: String,
+    entity_id: String,
+    local_conflict_id: String,
+    actor: Option<String>,
+    canonical: String,
+    applied_at: String,
+}
+
+/// What other machines did around the subject's open work: conflicts,
+/// messages, approvals and resolutions that a linked Cloud project sent here
+/// and that the local log therefore has no event for.
+///
+/// Each row is put in the shape of the event it would have been locally, so an
+/// entry reads the same wherever the change was made. Other changes, such as a
+/// landing on another machine, are not sent to this ledger and cannot be read
+/// here.
+fn cloud_updates(
+    conn: &Connection,
+    subject: &Subject,
+    lookup: &mut Lookup,
+    after: Option<CloudPosition>,
+    limit: usize,
+) -> Result<CloudRead> {
+    let link: Option<(String, String)> = conn
+        .query_row(
+            "SELECT tenant_id, project_id FROM cloud_link_generations
+             WHERE state = 'ACTIVE' AND tenant_id IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((tenant, project)) = link else {
+        return Ok(CloudRead {
+            entries: Vec::new(),
+            position: after,
+            more: false,
+        });
+    };
+    let mut tag = format!("{:x}", Sha256::digest(format!("{tenant}\n{project}")));
+    tag.truncate(8);
+    let start = after
+        .filter(|position| position.project == tag)
+        .unwrap_or_else(|| CloudPosition::start(tag));
+    let rows = conn
+        .prepare_cached(
+            "SELECT * FROM (
+                 SELECT first_applied_seq AS seq, entity_type, entity_id, local_conflict_id,
+                        actor_agent_id, canonical_json, first_applied_at
+                 FROM cloud_conflict_lifecycle_entities
+                 WHERE tenant_id = ?1 AND project_id = ?2
+                 UNION ALL
+                 SELECT first_applied_seq, 'CONFLICT', cloud_conflict_id, local_conflict_id,
+                        NULL, canonical_json, first_applied_at
+                 FROM cloud_conflict_aliases
+                 WHERE tenant_id = ?1 AND project_id = ?2 AND provenance = 'CLOUD_ONLY'
+             )
+             WHERE (seq, entity_type, entity_id) >= (?3, ?4, ?5)
+             ORDER BY seq, entity_type, entity_id LIMIT ?6",
+        )?
+        .query_map(
+            rusqlite::params![
+                tenant,
+                project,
+                start.seq,
+                start.entity_type,
+                start.entity_id,
+                SCAN_CAP as i64
+            ],
+            |row| {
+                Ok(CloudRow {
+                    seq: row.get(0)?,
+                    entity_type: row.get(1)?,
+                    entity_id: row.get(2)?,
+                    local_conflict_id: row.get(3)?,
+                    actor: row.get(4)?,
+                    canonical: row.get(5)?,
+                    applied_at: row.get(6)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let full = rows.len() == SCAN_CAP;
+    let mut position = start;
+    let mut entries = Vec::new();
+    for row in rows {
+        let at = |intent: &str| CloudPosition {
+            project: position.project.clone(),
+            seq: row.seq,
+            entity_type: row.entity_type.clone(),
+            entity_id: row.entity_id.clone(),
+            intent: intent.to_string(),
+        };
+        let whole = at(WHOLE_ROW);
+        if whole.rank() <= position.rank() {
+            continue;
+        }
+        let mut found = cloud_row_entries(conn, subject, lookup, &row)?;
+        found.sort_by_key(entry_key);
+        found.retain(|entry| {
+            at(entry.intent_id.as_deref().unwrap_or_default()).rank() > position.rank()
+        });
+        let room = limit - entries.len();
+        if found.len() > room {
+            found.truncate(room);
+            if let Some(last) = found.last() {
+                position = at(last.intent_id.as_deref().unwrap_or_default());
+            }
+            entries.extend(found);
+            return Ok(CloudRead {
+                entries,
+                position: Some(position),
+                more: true,
+            });
+        }
+        entries.extend(found);
+        position = whole;
+    }
+    Ok(CloudRead {
+        entries,
+        position: Some(position),
+        more: full,
+    })
+}
+
+/// The entries one Cloud row makes, unless the change was made in this ledger
+/// and its own event already said so.
+fn cloud_row_entries(
+    conn: &Connection,
+    subject: &Subject,
+    lookup: &mut Lookup,
+    row: &CloudRow,
+) -> Result<Vec<UpdateEntry>> {
+    let mut canonical: Value = serde_json::from_str(&row.canonical).unwrap_or(Value::Null);
+    // The event it would be in the local log, the kind and id it would be
+    // under there, and when it was made.
+    let (event_type, kind, entity_id, made_at) = match row.entity_type.as_str() {
+        "CONFLICT" => (
+            "conflict.detected",
+            "Conflict",
+            &row.local_conflict_id,
+            "detected_at",
+        ),
+        "COORDINATION_MESSAGE" => (
+            "coordination.sent",
+            "CoordinationMessage",
+            &row.entity_id,
+            "created_at",
+        ),
+        "RESOLUTION" => (
+            "conflict.resolved",
+            "Conflict",
+            &row.local_conflict_id,
+            "resolved_at",
+        ),
+        "RESOLUTION_APPROVAL" => (
+            "conflict.resolution_approved",
+            "ConflictResolutionApproval",
+            &row.entity_id,
+            "approved_at",
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    let made_here: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE entity_type = ?1 AND entity_id = ?2 AND event_type = ?3)",
+        )?
+        .query_row([kind, entity_id.as_str(), event_type], |row| row.get(0))?;
+    if made_here {
+        return Ok(Vec::new());
+    }
+    let made_at = canonical[made_at].as_str().map(str::to_string);
+    canonical["conflict_id"] = Value::String(row.local_conflict_id.clone());
+    let payload = match event_type {
+        "conflict.detected" => serde_json::json!({ "conflict": canonical, "detection": {} }),
+        "conflict.resolution_approved" => serde_json::json!({ "approval": canonical }),
+        _ => canonical,
+    };
+    let event = RawEvent {
+        seq: 0,
+        event_id: row.entity_id.clone(),
+        event_type: event_type.to_string(),
+        entity_id: entity_id.clone(),
+        agent_id: row.actor.clone(),
+        payload: payload.to_string(),
+        created_at: row.applied_at.clone(),
+    };
+    let mut found = classify(conn, subject, lookup, &event)?;
+    // A first sync brings a project's whole history at once. What is older
+    // than the reader was never news to it.
+    let made_at = made_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok());
+    found.retain(
+        |entry| match (made_at, subject.registered_at(&entry.agent_id)) {
+            (Some(made_at), Some(registered_at)) => made_at >= registered_at,
+            _ => true,
+        },
+    );
+    Ok(found)
 }
 
 /// The `seq` just before the earliest of these agents registered, or the log
@@ -516,6 +863,7 @@ fn classify(
             conflict_settled(conn, subject, lookup, event, &payload)
         }
         "conflict.overridden" => conflict_overridden(conn, subject, lookup, event),
+        "conflict.resolution_approved" => resolution_approved(conn, subject, event, &payload),
         "coordination.sent" => Ok(message(subject, event, &payload)),
         "intent.assessed" => Ok(assessed(subject, event, &payload)),
         "changeset.accepted" | "changeset.committed" => {
@@ -746,6 +1094,49 @@ fn conflict_settled(
         settled.status = Some(status.to_string());
         settled.text = text.clone();
         entries.push(settled);
+    }
+    Ok(entries)
+}
+
+/// The other owner of a Cloud-shared conflict approved a way to settle it,
+/// which is what lets this one resolve it.
+fn resolution_approved(
+    conn: &Connection,
+    subject: &Subject,
+    event: &RawEvent,
+    payload: &Value,
+) -> Result<Vec<UpdateEntry>> {
+    let approval = &payload["approval"];
+    let Some(conflict_id) = approval["conflict_id"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let Some(parties) = conflict_parties(conn, conflict_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for (index, party) in parties.iter().enumerate() {
+        let Some(party) = party else { continue };
+        let Some(owner) = subject.owner(party) else {
+            continue;
+        };
+        if caused_by(event, owner) {
+            continue;
+        }
+        let mut approved = entry(
+            event,
+            "conflict_approved",
+            owner,
+            format!(
+                "Conflict {conflict_id} on your intent {party}: {} approved settling it as {:?}.",
+                by_whom(event),
+                approval["resolution"].as_str().unwrap_or_default()
+            ),
+        );
+        approved.intent_id = Some(party.clone());
+        approved.other_intent_id = parties[1 - index].clone();
+        approved.conflict_id = Some(conflict_id.to_string());
+        approved.text = approval["rationale"].as_str().map(str::to_string);
+        entries.push(approved);
     }
     Ok(entries)
 }
@@ -1024,11 +1415,27 @@ mod tests {
             seq,
             tag: tag.to_string(),
             within: within.map(str::to_string),
+            cloud: None,
+        };
+        let arrived = |project: &str, seq: i64, intent: &str| CloudPosition {
+            project: project.to_string(),
+            seq,
+            entity_type: "CONFLICT".to_string(),
+            entity_id: "cfl_2".to_string(),
+            intent: intent.to_string(),
         };
         for good in [
             position(0, "0f3a9c1b22de", None),
             position(42, "0f3a9c1b22de", None),
             position(42, "0f3a9c1b22de", Some("int_1:cfl_2")),
+            Position {
+                cloud: Some(arrived("9d0c12ab", 7, WHOLE_ROW)),
+                ..position(42, "0f3a9c1b22de", Some("int_1:cfl_2"))
+            },
+            Position {
+                cloud: Some(CloudPosition::start("9d0c12ab".to_string())),
+                ..position(0, "0f3a9c1b22de", None)
+            },
         ] {
             assert_eq!(Position::decode(&good.encode()).unwrap(), good);
         }
@@ -1043,6 +1450,8 @@ mod tests {
             "u1.42",
             "u1.42.",
             "u1.42.ab.",
+            "u1.42.ab@",
+            "u1.42.ab@9d.7",
         ] {
             let error = Position::decode(bad).unwrap_err().to_string();
             assert!(error.starts_with("INVALID_INPUT:"), "{bad}: {error}");
@@ -1052,6 +1461,17 @@ mod tests {
         let finished = position(42, "ab", None);
         assert!(further.is_past(&inside) && finished.is_past(&further));
         assert!(!inside.is_past(&inside) && position(43, "cd", None).is_past(&finished));
+        let with = |cloud: CloudPosition| Position {
+            cloud: Some(cloud),
+            ..finished.clone()
+        };
+        let partly = with(arrived("9d0c12ab", 7, "int_1"));
+        let wholly = with(arrived("9d0c12ab", 7, WHOLE_ROW));
+        assert!(wholly.is_past(&partly) && partly.is_past(&finished));
+        assert!(!partly.is_past(&wholly) && !finished.is_past(&partly));
+        // Another project counts from its own beginning, so a lower number
+        // there is still newer.
+        assert!(with(arrived("00ffee11", 1, "int_1")).is_past(&wholly));
     }
 
     #[test]
@@ -1064,6 +1484,7 @@ mod tests {
             "conflict.resolved",
             "conflict.dismissed",
             "conflict.overridden",
+            "conflict.resolution_approved",
             "coordination.sent",
             "intent.assessed",
             "changeset.accepted",
