@@ -67,17 +67,23 @@ The machine-readable form of this contract is
 | `GET` | `/v1/changesets/{id}` | Read one ChangeSet |
 | `GET` | `/v1/changesets/{id}/validation-attempts` | Read all validation attempts |
 | `GET` | `/v1/agents/{id}/inbox` | Read coordination messages for an agent |
+| `GET` | `/v1/agents/{id}/updates` | Read what other agents changed around an agent's open work |
 | `POST` | `/v1/agents/register` | Register an agent session |
 | `POST` | `/v1/intents` | Publish an intent and detect conflicts |
 | `POST` | `/v1/claims` | Make advisory semantic claims |
 | `POST` | `/v1/conflicts/check` | Preflight or recheck intent conflicts |
-| `POST` | `/v1/conflicts/{id}/resolve` | Resolve a persisted conflict with rationale |
+| `POST` | `/v1/conflicts/{id}/resolve` | Resolve a persisted conflict with rationale, optionally citing `coordination_message_ids` and `approval_ids` |
+| `GET` | `/v1/conflicts/{id}/approvals` | Read the resolution approvals recorded for a conflict |
+| `POST` | `/v1/conflicts/{id}/approvals` | Approve an exact resolution and rationale as one of the conflict's parties |
 | `POST` | `/v1/changesets` | Publish implementation and provenance |
 | `POST` | `/v1/changesets/{id}/validate` | Execute validation for one fingerprint |
 | `POST` | `/v1/changesets/{id}/accept` | Apply the verification/conflict acceptance gate |
 | `POST` | `/v1/changesets/{id}/commit` | Record the durable integration Git ref |
 | `POST` | `/v1/coordinate` | Store an agent-to-agent coordination message |
 | `POST` | `/v1/work/{id}/start` | Mark an intent in progress |
+| `POST` | `/v1/work/{id}/wait` | Mark finished work as waiting on a human |
+| `POST` | `/v1/work/{id}/resume` | End a wait marked on your own work |
+| `POST` | `/v1/work/{id}/adopt` | Take over an intent whose agent has stopped |
 | `POST` | `/v1/work/{id}/discard` | Discard speculative work |
 
 ## Health
@@ -195,12 +201,34 @@ The response envelope contains:
 Conflict detection is part of publication, so a client does not need a second
 request to learn about existing incompatible work.
 
+Two optional fields describe an entry's state. `owner_stopped_since` marks work
+nobody has touched for two hours, with the time it was last active; it needs no
+assessment unless a HIGH conflict against it is listed. `waiting_on_human`
+marks finished work waiting on a person, a review or a commit, and is never
+stopped: findings against it are recorded and it is assessed like live work.
+
+```json
+"waiting_on_human": {
+  "source": "accepted",
+  "since": "2026-12-05T16:31:07+00:00",
+  "waited_seconds": 5400,
+  "reason": "ChangeSet chg_... was accepted; its landing commit has not been recorded yet (record_commit)",
+  "changeset_id": "chg_..."
+}
+```
+
+`source` is `accepted` for an `ACCEPTED` intent whose landing commit is not
+recorded yet, and `marked` for work its owner marked with
+`POST /v1/work/{id}/wait`. `GET /v1/intents/{id}` carries the same two fields
+at the top of `data`, and `GET /v1/status` carries `waiting_on_human` on each
+listed intent and a count on each group. See
+[Conflict detection](conflict-detection.md#finished-work-waiting-on-a-human).
+
 When there is something to say about the intent itself, `data` also carries
 `warnings`, a list of strings. An intent with no scopes is published with a
-warning that no scope-based conflict can be detected for it, and a `symbol:`
-key such as `CheckoutController.checkout`, whose matching alias
-`symbol:checkout` drops the class, is published with a warning suggesting
-`CheckoutController::checkout`. Neither
+warning that no scope-based conflict can be detected for it, and a key that
+ends with an operation, such as `file:src/app.rs:modify`, is published with a
+warning naming `file:src/app.rs` and the operation to declare instead. Neither
 refuses the publish. See [Protocol](protocol.md#intent-publication).
 
 `related_work` states what overlaps. Deciding what the overlap means is the
@@ -220,7 +248,9 @@ fm_curl \
   }' | jq .
 ```
 
-`GET /v1/intents/{id}/assessments` reads them back.
+`GET /v1/intents/{id}/assessments` reads them back. When the action is
+`waiting` and the other intent is already waiting on this one, the answer also
+carries `wait_cycle`; see [Wait cycles](conflict-detection.md#wait-cycles).
 
 ## Claim semantic work
 
@@ -239,12 +269,13 @@ fm_curl \
 
 Claims are always advisory. The response contains `claims`, `warnings` (the
 overlap conflicts), and `"advisory_only": true`, plus `scope_warnings` when a
-claimed `symbol:` key loses its class to canonicalization.
+claimed key ends with an operation.
 
 A claimed scope carries no operation, because the intent already declared one.
 A `key` that ends in `=OPERATION`, such as `PaymentService=replace`, is rejected
 with `400 INVALID_INPUT` rather than claimed as a symbol by that name, and so is
-a `scope` query parameter on `GET /v1/work` written that way. Any other `=` is
+a `scope` query parameter on `GET /v1/work` written that way, unless some intent
+declares that exact scope, which proves it is a real name. Any other `=` is
 part of the key, as in `config:FEATURE=on`.
 
 ## Query work
@@ -259,8 +290,9 @@ fm_curl --get "$FOREMERGE_URL/v1/work" \
   --data-urlencode 'limit=50' | jq .
 ```
 
-All filters are optional. The default limit is 50 and the service clamps it to
-1–500. Each returned item includes the intent, registered agent, recorded
+All filters are optional. `open=true` keeps only intents that are neither
+COMMITTED nor DISCARDED, applied before the limit. The default limit is 50 and
+the service clamps it to 1–500. Each returned item includes the intent, registered agent, recorded
 claims, latest ChangeSet ID and object, reverse dependent intent IDs, and number
 of open or coordinating conflicts.
 
@@ -402,6 +434,64 @@ Discarding records the speculative outcome; it does not delete history or Git
 objects. The `reason` must be non-empty: an empty or whitespace-only reason is
 rejected with `INVALID_INPUT` (a breaking change in 0.2.0).
 
+## Mark finished work as waiting on a human
+
+Finished work that waits on a review or a human commit stays open, and its
+owner marks it so that it is never treated as stopped work, as
+`foremerge work wait` and the `mark_waiting` MCP tool do:
+
+```bash
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/wait" \
+  -d '{"agent_id":"agt_REPLACE_ME","reason":"review of pull request 61"}' | jq .
+
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/resume" \
+  -d '{"agent_id":"agt_REPLACE_ME"}' | jq .
+```
+
+Only the owner may mark or resume (`403` with `FORBIDDEN` otherwise). Marking
+is allowed in `IN_PROGRESS`, `PROVISIONAL` and `VALIDATED` and keeps the
+intent's status; any other state returns `422` with `INVALID_TRANSITION`,
+including `ACCEPTED`, which already counts as waiting. An empty `reason`
+returns `400` with `INVALID_INPUT`. Marking again replaces the reason and
+restarts the wait. Resuming work that is not marked returns `422` with
+`INVALID_TRANSITION`. A claim on the intent also resumes it, and committing or
+discarding it ends the wait; publishing a ChangeSet revision does not. Both
+responses are the intent view `GET /v1/intents/{id}` returns.
+
+## Adopt stopped work
+
+Adoption hands an intent whose agent has stopped to the calling agent, as
+`foremerge work adopt` and the `adopt_work` MCP tool do:
+
+```bash
+fm_curl -H 'content-type: application/json' \
+  -X POST "$FOREMERGE_URL/v1/work/int_REPLACE_ME/adopt" \
+  -d '{"agent_id":"agt_REPLACE_ME","reason":"the owning session ended mid-task"}' | jq .
+```
+
+The gates apply and none can be waived. The intent must be `INTENT`,
+`CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`, or the call returns `422` with
+`INVALID_TRANSITION`. It must hold no live claim, nothing may have happened on
+it for two hours, its owner must have made no Foremerge call for two hours,
+and it must not be marked as waiting on a human, or the call returns `403`
+with `FORBIDDEN` naming the gate. An empty `reason` returns `400` with
+`INVALID_INPUT`.
+
+An intent with a published ChangeSet returns `422` with `PUBLISHED_CHANGESET`
+even when the gates pass, because finished work waiting on review looks the
+same as abandoned work once its lease lapses. The message names the
+ChangeSet. Add `"allow_published_changeset":true` to adopt it anyway; that
+waives this refusal and nothing else, and the `intent.adopted` event records
+the ChangeSet as `published_changeset_id`.
+
+The response is the updated intent, owned by the caller in the status it had.
+Its expired claims are released, so claim again before editing; claiming
+works in `PROVISIONAL` and `VALIDATED` too, and leaves the status as it is. A later write
+by the previous owner on that intent returns `403` with `FORBIDDEN`, and the
+message names the adopting agent, the time and the reason.
+
 ## Publish a ChangeSet
 
 ```bash
@@ -444,6 +534,14 @@ the actual `git diff <base> <candidate>` patch bytes.
 The response also carries an `open_conflicts` snapshot (count and ids of OPEN
 or COORDINATING conflicts touching the intent at that moment), so an earlier
 publisher learns about conflicts that later publishes created against it.
+
+Its `provenance.scope_check` is an advisory comparison of the files the
+ChangeSet changed, derived from Git, with the intent's declared `file:` scopes:
+`changed_files`, `empty_changeset`, `scope_drift` (changed files no declared
+scope covers), `scope_unmet` (declared scopes nothing changed) and
+`not_checked` (what was not compared, and why). It never refuses the publish or
+gates acceptance, and later reads return the same object. See
+[Scope check](protocol.md#scope-check).
 
 ## Validate a ChangeSet
 
@@ -561,14 +659,21 @@ next. The committed ChangeSet records how containment was shown in
 `provenance.integration`:
 
 ```json
-{"method":"content","merge_bases":["<sha>"],"paths_checked":2,"paths_with_other_changes":["CHANGELOG.md"]}
+{"method":"content","merge_bases":["<sha>"],"paths_checked":2,"paths_with_other_changes":["CHANGELOG.md"],"added_lines":{"base":"<sha>","files_checked":2},"intent_trailers":["int_..."]}
 ```
 
-`method` is `ancestor` or `content`; the other fields appear only for
-`content`. Every later read of the ChangeSet returns it, and the
+`method` is `ancestor` or `content`; `merge_bases`, `paths_checked` and
+`paths_with_other_changes` appear only for `content`. `added_lines` and
+`intent_trailers` come from two advisory checks that run for both and never
+refuse the record: a line count that hints whether what the ChangeSet added is
+still in the commit, and which `Foremerge-Intent` trailers it carries. When either finds
+something, the response carries a `warnings` array (`dropped_lines`,
+`intent_trailer_mismatch`); see
+[Git integration](git-integration.md#after-the-record-dropped-lines-and-intent-trailers).
+Every later read of the ChangeSet returns it, and the
 `changeset.committed` event stores the same object as the immutable copy. The
 caller
-remains responsible for supplying the intended target ref; the MVP does not
+remains responsible for supplying the intended target ref; Foremerge does not
 perform the merge.
 
 ## Coordinate and read the inbox
@@ -588,8 +693,20 @@ fm_curl \
   "$FOREMERGE_URL/v1/agents/agt_PAYPAL/inbox" | jq .
 ```
 
-Messages are durable polling state. The MVP does not push them to a running
-agent.
+Messages are durable state, and reading them changes nothing. An agent also
+sees them, with everything else other agents did around its open work, in its
+updates:
+
+```bash
+fm_curl --get "$FOREMERGE_URL/v1/agents/agt_PAYPAL/updates" \
+  --data-urlencode 'after=u1.2401.5b0e8c41d7f2' \
+  --data-urlencode 'limit=50' | jq .
+```
+
+It returns `{entries, next_cursor, more}`; pass `next_cursor` back as `after`
+to read on. A cursor from another agent or ledger, or from before a reset or
+restore, is refused with `INVALID_INPUT`. Unknown query parameters are refused. See
+[Updates](protocol.md#updates) for the entry kinds.
 
 ## Events
 
@@ -602,7 +719,7 @@ fm_curl --get "$FOREMERGE_URL/v1/events" \
 ```
 
 Store the last consumed `seq` and request later events. The endpoint returns
-ordinary JSON; it is not SSE or a long-lived stream in the MVP.
+ordinary JSON; it is not SSE or a long-lived stream.
 
 ## Graph
 
@@ -636,13 +753,21 @@ The current status mapping is:
 | `METHOD_NOT_ALLOWED` | `405` |
 | `STATE_RACE` | `409` |
 | `NOT_READY` | `503` |
-| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED` | `422` |
+| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED`, `PUBLISHED_CHANGESET` | `422` |
 | unclassified failure | `500` |
 
 Before retrying a mutation after a transport failure, query current state. The
-MVP API does not promise general HTTP idempotency keys. Generated IDs and the
+API does not promise general HTTP idempotency keys. Generated IDs and the
 append-only event log make duplicate semantic actions visible, but clients
 should not assume a repeated POST is deduplicated.
+
+`POST /v1/intents` is the one exception, and a narrow one. A publish that
+repeats an intent the same agent still has active on the same task, with the
+same summary, scopes, operations (each declared or inferred as before) and
+`depends_on`, returns that intent instead of storing a second. It is matched
+by content, not by a key: once the earlier intent is accepted, committed or
+discarded, or under a newly registered agent, the same request publishes new
+work. See [Protocol](protocol.md#intent-publication).
 
 ### Shutdown
 

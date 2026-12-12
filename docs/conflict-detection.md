@@ -53,13 +53,17 @@ Claim overlap is a separate deterministic warning.
 
 A finding is **asserted** when both sides *declared* an operation on the *same
 full scope*. That is a fact derived from two declarations, so Foremerge states
-it and may reach HIGH.
+it and may reach HIGH. One containment match is asserted too: a destructive
+operation on a class or directory whose full scope contains the other side's
+scope (see [Containment](#containment)).
 
 Everything else is **surfaced**: reported for the agent to judge and capped
-below HIGH. Two cases qualify:
+below HIGH. Three cases qualify:
 
 - the scopes matched loosely rather than exactly, including a symbol matched
-  only by its name without its namespace; or
+  only by its name without its namespace;
+- one scope contains the other but the container's operation preserves what
+  is inside it; or
 - either operation was inferred from prose rather than declared.
 
 The reasoning is the same in both: the ambiguity that had to be resolved to
@@ -68,6 +72,44 @@ so it must not carry the severity that stops an agent.
 
 Every finding carries `asserted` in its evidence, along with
 `source_operation_inferred` and `target_operation_inferred`.
+
+### What severity promises
+
+`severity` says what a finding does, not how sure Foremerge is of it. The
+detector produces two values:
+
+| Value | What it means |
+| --- | --- |
+| `HIGH` | The finding is [asserted](#what-foremerge-asserts-and-what-it-only-surfaces), and at least one of the two operations does not preserve what the other relies on. An `OPEN` or `COORDINATING` one blocks acceptance. |
+| `MEDIUM` | Worth reading. It does not block acceptance. |
+
+This is about conflicts only. Acceptance can still refuse work with no conflict
+at all, for example because its check failed or a dependency has not landed.
+
+For all of 1.x:
+
+- `HIGH` is the only severity that blocks acceptance. If another value is ever
+  added it will not block, so treat any value but `HIGH` as advisory. The
+  `blocking` field of a conflict report says the same thing directly.
+- The first detection of a conflict is history and is kept as it was stored.
+  Later detections are appended beside it and never rewrite it.
+- `score` ranks findings within the ruleset and does not gate. If a confidence
+  field is added it will be descriptive in the same way, and will not gate by
+  itself.
+- Which pairs reach `HIGH` can change when a rule is corrected. The changelog
+  says so when it does.
+
+One consequence today, which is not a promise: acceptance reads the stored
+severity. If a newer build detects an old `MEDIUM` conflict as `HIGH`, the
+[updates](protocol.md#updates) say so, but that conflict does not start to
+block.
+
+`MEDIUM` covers two different things: an asserted overlap whose operations can
+coexist, and an unasserted one that could be serious, because anything
+unasserted is capped there. `evidence.asserted` tells them apart. It is more
+than both operations being declared, since the scopes must also match closely
+enough: replacing `api:POST /payments` against extending
+`contract:POST /payments` declares both operations and is still unasserted.
 
 ## Prose inference
 
@@ -90,12 +132,22 @@ Anything inferred is marked `inferred: true` and can never assert.
 Foremerge scores every declared scope pair:
 
 1. The same full scope, such as `symbol:PaymentService` on both sides:
-   overlap score `1.0`. **Only this tier can assert.**
+   overlap score `1.0`. Asserted whenever both operations were declared.
 2. The same symbol name under a different namespace or path, where only the
    canonical alias matches: overlap score `0.9`.
 3. Same key across different kinds: overlap score `0.9`.
-4. Scope-key token Jaccard similarity of at least `0.66`: overlap score between
-   `0.782` and `0.85`.
+4. One scope contains the other, a class its member or a directory a path
+   inside it: overlap score `0.9` when the full scopes nest, `0.8` when only
+   the canonical aliases do. Asserted only in the case described under
+   [Containment](#containment).
+5. Scope-key token Jaccard similarity of at least `0.66`: overlap score between
+   `0.782` and `0.85`. Opaque identifiers and paths are narrower; see
+   [What the token tier leaves out](#what-the-token-tier-leaves-out).
+
+Each pair of declared scopes takes the first tier it meets. Containment comes
+before the token tier because a class and its own method often pass both
+(`PaymentService` against `PaymentService::charge`); matched by containment,
+the finding names the method and can assert when the class is destroyed.
 
 Every symbol scope has two forms, and both compare case-insensitively with the
 kind included:
@@ -116,23 +168,155 @@ apart from the names alone, so it asserts neither. Declare the fully qualified
 name on both sides to reach HIGH. Other scope kinds keep their whole key,
 lowercased, in both forms.
 
-A dot counts as a namespace separator in the alias, so the canonical alias of
-`symbol:CheckoutController.checkout` is `symbol:checkout`, although the key
-itself is stored as written. Claims and work queries compare that alias, so
-they meet `checkout` and `Cart.checkout` but never
-`symbol:CheckoutController::checkout`, and a collision between the two
-spellings can be surfaced as a candidate but never asserted. `publish_intent`
-and `claim_work` warn when a key has that shape (a member starting with a
-lowercase letter or `_` right after a name starting with an uppercase letter)
-and, if it names a class method, suggest the `Class::method` spelling. They
-neither refuse nor rewrite the key. A namespace path such as
-`App.Services.Report` does not warn.
+A dot usually counts as a namespace separator, so `App.Services.Report`,
+`app/services/Report` and `App\Services\Report` all have the alias
+`symbol:report`. A member written with a dot is the exception: when the last
+part of the key is a name starting with a lowercase letter or `_` right after
+a name starting with an uppercase letter, the dot is read as `::`. So
+`symbol:CheckoutController.checkout` has the alias
+`symbol:checkoutcontroller::checkout` and the same full name as
+`symbol:CheckoutController::checkout`: the two spellings are one scope, a
+collision between them can be asserted, and neither meets `Cart.checkout`.
+The key itself is stored as written. Python, JavaScript, TypeScript, Java and
+C# write members with a dot, which is why this case is handled.
 
-Tier 3 compares keys case-insensitively. Tier 4 splits CamelCase before token
+The two readings are told apart only by naming convention, so anything
+outside that shape keeps the namespace reading: `com.example.Report`, the
+all-lowercase `app.services.report`, a file name such as `Checkout.ts`, and a
+member that starts with a capital letter, as C# and Go methods do.
+`symbol:CheckoutController.Checkout` therefore still has the alias
+`symbol:checkout`. Write `Class::Method` for those. Because the reading
+follows the member's first letter, `Report.render` and a mis-cased
+`Report.Render` are not one scope: they meet only through the
+case-insensitive comparison below, which is never asserted.
+
+Tier 3 compares keys case-insensitively. Tier 5 splits CamelCase before token
 comparison.
+
+### What the token tier leaves out
+
+Tier 4 exists for one thing named two ways, such as `CreditLedgerService` and
+`CreditLedger`. Two kinds of key need a narrower rule, because for them alike
+tokens do not mean the same thing.
+
+**Opaque identifiers.** Two keys of the `env` kind, or two of the `migration`
+kind, never match through tier 4. `BILLING_STRIPE_SECRET_KEY_LIVE` and
+`BILLING_STRIPE_SECRET_KEY_TEST` share four of six tokens and are two
+variables; `2026_12_05_add_voice_flags_to_users` and
+`2026_12_05_add_voice_flags_to_teams` are two migrations. They still meet
+through tiers 1 to 3. Against a key of another kind, tier 4 still applies,
+because there the shared words are the name of the thing one key refers to:
+`migration:users-email-unique` still meets `schema:users.email`.
+
+**Paths.** Keys of the `file` kind are paths, and so is a key of any other
+kind written with `/`, a `test` key written as a path included, except a
+symbol, whose separators the alias already folds together, and an API route,
+whose last segment is more often a parameter or a verb than a name. Compared
+whole, two files side by side in a deep directory share most of their tokens:
+`resources/js/views/Knowledge.vue` and `resources/js/views/Conversation.vue`
+share four of six, and passed the threshold on location alone. So two paths
+are compared on their last segments:
+
+- Different names are compared on their own tokens. `package.json` and
+  `package-lock.json`, or `useMessageSending.js` and
+  `usePaneMessageSending.js`, still match; `Knowledge.vue` and
+  `Conversation.vue` do not.
+- The same name in two directories is two files and does not match:
+  `src/billing/index.ts` and `src/orders/index.ts`, or two copies of one
+  `SKILL.md`.
+- Paths where one is the other followed by `/`, `:`, `.` or `#` are compared
+  whole, as before: `resources/js/voice/` and `resources/js/voice/effects.js`,
+  or `project.pbxproj` and `project.pbxproj:MARKETING_VERSION`. So is one path
+  written two ways, such as `tests/voice/` and `./tests/voice`, or a Windows
+  path written with `\` and with `/`: separators are folded together for this
+  comparison, so `src\billing\Invoice.rs` and `src/billing/Invoice.rs` still
+  meet. The stored scopes keep their spelling, and a match found this way is
+  never asserted. Containment, by contrast, compares paths as written.
+
+A path against a key that is not one, such as `file:app/Billing/Invoice.php`
+against `symbol:App\Billing\Invoice`, keeps the whole-key comparison. That is
+how a file still meets the class it defines.
+
+Measured on one repository whose agents declare deep framework paths (3.7
+segments on average, against 1.9 to 2.4 in the others measured), token matches
+were 64% of all findings, and agents called 0.6% of the pairs they assessed on
+a token match alone anything but compatible. Replaying the stored findings
+under these rules keeps 2,118 of its 7,387 token matches. Of the 46 pairs where
+an agent recorded anything other than compatible and proceeding and every
+finding was a token match, 14 lose their findings: 8 the agent called
+compatible and rescoped anyway, 5 `depends_on`, and one `duplicate`. None was
+called a conflict. On another repository with shallower paths, 36 of 341 token
+matches go.
 
 The strongest interaction is reported once per pair of full scopes, so an
 intent declaring several related scopes does not produce a wall of findings.
+Several pairs can still reach one stored conflict, which is keyed on the
+intent pair, the kind and the scope the finding names. `publish_intent` lists
+such a conflict once in `conflicts`, and each `related_work` entry states one
+overlap per scope it names, the strongest: asserted first, then HIGH, then the
+closer match. Declaring one skill file against an intent that declares five
+copies of it gives one conflict and one overlap, not five of each.
+
+### Containment
+
+A shallow, fixed hierarchy, and nothing more:
+
+- A class contains its members. `symbol:X` contains `symbol:X::m` when `X` is
+  a strict prefix of the other key on a `::` boundary, so `Invoice` contains
+  `Invoice::total` and `Outer` contains `Outer::Inner::run`, but `Invoice` does
+  not contain `InvoiceLine::total`. A namespace separator (`\`, `/` or `.`) is
+  not a boundary, so `App\Billing` does not contain `App\Billing\Invoice`.
+  A dotted member that reads as `::` (see above) is a member, so
+  `CheckoutController` contains `CheckoutController.checkout`, while
+  `CheckoutController.Checkout` keeps the namespace reading and is not
+  contained; write `CheckoutController::Checkout` for it.
+- A directory contains its files. `file:src/billing` and `file:src/billing/`
+  contain `file:src/billing/ledger.rs` and `file:src/billing/tax/`, compared
+  case-insensitively on a `/` boundary, so `file:src/a` does not contain
+  `file:src/ab.rs`.
+
+Both scopes must be the same kind. A file does not contain the symbols written
+in it, because telling which file holds a symbol needs a language adapter.
+Nothing follows dependencies, imports or calls, and no other kind has a
+hierarchy.
+
+The full scopes nest when the class or path is written the same way on both
+sides, after separators fold together. When only the canonical aliases nest,
+for example `App\Services\ConversationContextService` against
+`ConversationContextService::buildContext`, the match is surfaced like a
+tier 2 match and never asserted.
+
+Severity comes from the two declared operations, exactly as for a direct
+overlap, and is never higher than the same two operations on one identical
+scope would get. The finding is asserted, and so may reach HIGH, only when the
+full scopes nest, both operations were declared, and the container's
+operation is destructive. Removing, replacing, renaming or migrating a class or
+a directory does the same to everything inside it, so a member receives that
+operation as surely as if it had been declared on the member. An additive
+operation on the container (`modify` the class) may never touch the particular
+member at all, so that pairing is surfaced and capped at MEDIUM. Deleting a
+class while another agent modifies one of its methods is therefore an asserted
+HIGH `destructive_vs_additive`; modifying the class while another agent
+removes one method is a MEDIUM candidate.
+
+The finding's `scope` names the inner scope, the member or the file, never the
+container, so it is always the smallest scope both intents reach, and its
+conflict identity is keyed on it. The evidence says it was a containment match
+and names the container:
+
+```json
+"overlap": "a member of a declared class",
+"containment": {
+  "container": {"kind": "symbol", "key": "CheckoutController"},
+  "contained": {"kind": "symbol", "key": "CheckoutController::checkout"}
+}
+```
+
+In `related_work`, the overlap's `scope` is likewise the inner scope and
+`contained_in` names the container, which either side may have declared.
+
+Claims do not use containment. A claim overlap (FM-C005) still needs the same
+canonical scope.
 
 The detector does not inspect changed files, dependency reachability, or call
 graphs. Agents improve precision by declaring the narrowest useful scopes.
@@ -288,8 +472,8 @@ Each finding contains:
 Scores are rounded to three decimal places. They rank evidence inside the
 ruleset; they are not calibrated probabilities.
 
-The top-level `scope` names the source intent’s best-overlapping scope, but the
-evidence records the canonical best-overlapping scope from **each** side as
+The top-level `scope` names the source intent’s best-overlapping scope, or for
+a containment match the inner scope from either side, but the evidence records the canonical best-overlapping scope from **each** side as
 `source_scope` and `target_scope` (or `null` when no scope overlap was
 determinable, as in a purely summary-based duplicate-work finding). When the
 two keys differ (for example a token-based overlap between
@@ -321,45 +505,123 @@ the observation history with `foremerge conflicts detections <cfl_id>` or the
 matching authenticated HTTP read.
 
 Claims never fail because of a finding. Acceptance evaluates high-severity
-conflicts separately. The MVP permits an explicit `allow_high_conflicts`
+conflicts separately. Foremerge permits an explicit `allow_high_conflicts`
 override only with a non-empty reason. Foremerge records that reason as a
 decision, appends `conflict.overridden`, and changes affected high findings to
 `OVERRIDDEN`. Explicitly discarded work changes linked open findings to
 `DISMISSED`, so abandoned speculation cannot block the surviving intent.
 
-### Work whose agent has stopped
+### Work nobody is doing any more
 
 A session that ends without closing its intent leaves it open for good. Such
-an intent is treated as stopped when it is in `INTENT`, `CLAIMED`,
-`IN_PROGRESS` or `PROVISIONAL`, holds no live claim, and its agent has made no
-call that writes to the record for two hours. Reads and validation runs do not
-count. That is the test `work adopt` applies.
+an intent is treated as stopped when all of these hold:
+
+- it is in `INTENT`, `CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`;
+- it is not finished work waiting on a human (below);
+- it holds no live claim;
+- nothing has happened on the intent itself for two hours.
+
+Liveness is measured per intent, not per agent. What counts as activity on an
+intent is work on it: a lifecycle change, a claim or a lease renewal, an
+assessment recorded for it, a ChangeSet, and a validation run on its ChangeSet,
+passing or failing, whoever ran it. The intent's `updated_at` is the time of the
+latest. Calls about anything else do not count, so an agent busy on another
+intent, or one that only sends messages or reads, does not keep an untouched
+intent live. Reads never count. A renewal keeps the intent live for two hours
+after the renewal itself, even once the lease it set has run out. Before a long
+run or wait, renew your claims with a longer lease, up to 24 hours.
+
+`work adopt` applies this test and also requires the owning agent itself to
+have made no call for two hours, so it never takes work from an agent that is
+still around; ask that agent with `coordinate_with_agent` instead.
 
 A finding below `HIGH` against stopped work is not recorded as a conflict.
 The stopped intent is still listed in `related_work`, marked with
-`owner_stopped_since`, and a what-if check names it under `stopped_work`.
-`HIGH` findings are recorded as before, because they gate acceptance and an
-agent that was only quiet must not lose that protection.
+`owner_stopped_since` (the time it was last active), and a what-if check names
+it under `stopped_work`. `HIGH` findings are recorded as before, because they
+gate acceptance and work that was only quiet must not lose that protection.
 
-The findings skipped while the agent was silent, between its open intents and
-the live work around them, are recorded by the first of these: the agent's next
-call that writes to the record, another agent adopting the work, or a check
-that validates it. A pair stays unrecorded while the other side is also
-stopped.
+The findings skipped while an intent was stopped, between it and the live work
+around it, are recorded by the first activity on it, or by another agent
+adopting it. A pair stays unrecorded while the other side is also stopped.
 
-If none of these happens, those findings are never recorded, and nothing
-records that they were skipped. The stopped intent stays listed in
-`related_work`, but nothing requires anyone to act on it. The rule relies on
-severity: everything below `HIGH` counts as safe to skip, so a finding rated too
-low is skipped with the rest.
+If neither happens, those findings are never recorded, and nothing records that
+they were skipped. The stopped intent stays listed in `related_work`, but
+nothing requires anyone to act on it. The rule relies on severity: everything
+below `HIGH` counts as safe to skip, so a finding rated too low is skipped with
+the rest.
+
+### Finished work waiting on a human
+
+Finished work often waits on a person: a review, or a commit a human will make.
+Left open, it used to read as stopped once its lease ran out, so findings
+against it were dropped and another agent could adopt it. Two kinds of intent
+now count as waiting on a human, and neither is ever stopped work:
+
+- An `ACCEPTED` intent, until its landing commit is recorded with
+  `record_commit`. This needs no call. Accepted work is also compared against
+  new work again: it used to be left out of every comparison, although its
+  code is not on the trunk until it lands.
+- An intent in `IN_PROGRESS`, `PROVISIONAL` or `VALIDATED` whose owner marked it
+  with `mark_waiting` (CLI: `foremerge work wait`), with a reason. The intent
+  keeps its status; the mark is an `intent.waiting` event.
+
+Findings against waiting work are recorded like findings against live work, and
+it asks for an assessment like live work. `related_work`, `get_intent` and
+`status` show it with `waiting_on_human`: where the wait comes from (`marked`
+or `accepted`), when it began, how long it has waited, the reason, and the
+current ChangeSet. `status` lists it for as long as the wait lasts. Adoption
+refuses it.
+
+The wait ends when the intent is committed or discarded, or when its owner
+resumes it: `mark_waiting` with `waiting: false` (CLI: `foremerge work
+resume`), or a claim on it. Publishing a ChangeSet revision does not end it,
+because a revision answering a review is still in review. Nothing ends it on a
+timer: work whose human never acts stays listed as waiting, with its age.
+
+## Wait cycles
+
+An assessment's `action` says what its agent will do next, and `waiting` means
+holding until the other work lands. An intent waits on another while the latest
+assessment its owner recorded about that intent says `waiting`; a later
+assessment with any other action ends the wait. Only open intents take part:
+ACCEPTED, COMMITTED and DISCARDED work waits on nothing, and nothing has to
+wait behind it.
+
+When two open intents each wait on the other, neither will move. Foremerge
+finds this from the assessments already stored, with no new declaration:
+
+- The `record_assessment` answer that closes the loop carries `wait_cycle`,
+  with `intent_ids`, the `waits` (each the waiting intent, the agent that
+  recorded it, the intent it waits on, and the `asm_` id), and a `message`
+  naming both intents.
+- `status` lists every open cycle in `wait_cycles`, under the same 25-entry
+  limit as its other lists, and the CLI screen shows a `Wait cycles` section
+  when there is one.
+
+A longer loop, such as three intents each waiting on the next, is found the
+same way: a cycle is every intent that can reach every other along waiting
+edges, so each one waits, directly or through the others, on all of them.
+
+A cycle ends when either owner records a new assessment with another action,
+or either intent is closed. Resolving the conflict between them does not end
+it by itself, because the assessments still say `waiting`; the agents record
+what they will do once they agree. It is advisory, like every finding here: it
+changes no status and blocks nothing.
+
+A `waiting` assessment has no expiry, and none is added here. A timeout would
+bound a stalled wait without naming it, and would be safe only if expiry meant
+no rather than go ahead. A wait cycle is how a stalled negotiation shows up
+instead: named, with both sides, for as long as it lasts.
 
 ## Known limitations
 
 - A declared operation is only as good as the declaration. An agent that
   declares `extend` and then rewrites the thing is not detectable here, and no
   rule in this document claims otherwise.
-- Scope hierarchy is not modeled; `domain:payments` does not automatically imply
-  every payment symbol.
+- Scope hierarchy goes no further than a class containing its members and a
+  directory its files. A file does not contain its symbols, and
+  `domain:payments` does not automatically imply every payment symbol.
 - Dependency edges and schema compatibility are not yet evaluated by rules.
 - File overlap and AST ownership are not conflict signals in this release.
 - Prose inference, used only by CLI callers who omit the `=OPERATION` suffix
@@ -376,9 +638,12 @@ than silently blocking work at claim time.
 Additional analyzers should preserve the same finding contract, remain
 optional, and respect the same boundary: assert only what follows from
 declarations, and surface everything else for the agent to judge. Candidates
-include scope hierarchies, dependency reachability, tree-sitter symbol
+include deeper scope hierarchies, dependency reachability, tree-sitter symbol
 extraction, and API/schema compatibility rules. Deterministic rules should
 remain available as the offline baseline and test oracle.
+
+An adapter that supplies scopes is not an analyzer and gets no say in a
+finding; see [Adapters](protocol.md#adapters).
 
 Foremerge deliberately ships no model of its own. The clients driving it are
 already models, and asking the calling agent to judge an overlap costs no

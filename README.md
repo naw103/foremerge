@@ -8,55 +8,44 @@
 [![crates.io](https://img.shields.io/crates/v/foremerge.svg)](https://crates.io/crates/foremerge)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Foremerge is the open-source coordination protocol for coding agents, built
-above Git. Agents keep isolated worktrees while sharing intent, semantic
-claims, dependencies, provisional ChangeSets, decisions, validation, and
-provenance.
+**Catch intent conflicts before code conflicts.** Foremerge is the open-source
+coordination protocol for coding agents, built above Git.
+
+Two agents can each be correct and jointly wrong. Git catches conflicts after
+your agents write code. Foremerge catches them before: each agent says what it
+is about to change, and Foremerge flags the plans that clash while they are
+still plans.
+
+It is one local binary, with no daemon to run and no model of its own. It warns
+and never locks. It compares only what agents declare, so it can miss a conflict
+or flag work that turns out to be compatible. If you only ever run one coding
+agent, you do not need it.
 
 | [**Tell your agent to install**](#quickstart-first-conflict-in-under-five-minutes) | → | **Done** | → | **See collisions before they land** |
 | :---: | :---: | :---: | :---: | :---: |
 | Paste one line into Claude Code, Codex, or Cursor | | It installs Foremerge and wires itself up | | Every agent sees what the others are about to change, even in separate worktrees |
 
-> **Status:** Foremerge `0.7.0` is a pre-1.0, local-first MVP. The CLI, JSON API,
-> MCP server, SQLite store, deterministic conflict detector, and
-> verification-gated lifecycle are implemented. Public schemas may still
-> change. Published benchmark results do not yet exist, and coordination
-> between machines is outside this project's scope.
+> **Status:** Foremerge `1.0.0` is the first stable release: within 1.x, its
+> [public interfaces](docs/protocol.md#compatibility) gain things but do not
+> break. There are no published benchmark results yet. Coordination is between
+> agents on one machine; across machines it needs
+> [Foremerge Cloud](docs/cloud-connector.md), a paid service.
 
 ## How it works
 
-Say you have two AI agents working on the same project at the same time. Each
-one gets its own copy of the code, so they never fight over files. Both finish.
-Both look correct. Then you find they undid each other's work.
-
-Git cannot warn you about that, because Git compares text and not intent. It
-will stop you when two agents edit the same part of the same file. What it
-cannot see is two edits that are each perfectly reasonable on their own and
-land in different files. If one agent moves every caller onto a new
-`StripePaymentService` while another adds PayPal support to the old
-`PaymentService`, nothing overlaps, so Git merges both without complaint and
-the PayPal work is left stranded on a class nothing calls any more.
-
-Foremerge fixes this by having agents announce what they are about to do,
-before they do it.
-
 1. **Each agent says what it is about to touch.** Not the code, just the
-   target, like "I am going to change the `sendEmail` function."
-2. **Every agent reads from one shared list.** It is a small database inside
-   your project's `.git` folder, so every agent on your machine sees the same
-   picture, whether it is Claude, Codex, or Cursor.
-3. **If two plans collide, you hear about it right away.** Foremerge names the
-   two agents, explains why their plans clash, and suggests how to split the
-   work. Both worktrees are still clean at that point, so no work has to be
-   thrown away.
+   target and what it will do to it, like "I am going to replace
+   `PaymentService`."
+2. **Every agent reads from one shared list.** It is a small database in the
+   Git directory that all your worktrees share, so every agent on your machine
+   sees the same picture, whether it is Claude, Codex, or Cursor.
+3. **Foremerge compares the plans right away.** When two clash, it names the two
+   agents, explains why, and suggests how to split the work.
 
-Think of it as a shared whiteboard. Before an agent starts, it writes down what
-it is about to work on, and it reads what everyone else already wrote.
-
-Two things Foremerge deliberately does not do. It never locks a file or blocks
-an agent, because a single crashed agent would then stall the whole fleet, so
-the warnings are advisory and you stay in charge. And it never asks a model to
-judge conflicts, so the same inputs always produce the same answer.
+Two things it deliberately does not do. It never locks a file or stops an agent
+from editing, because a single crashed agent would then stall the whole fleet.
+And it never asks a model to judge conflicts, so the same inputs always produce
+the same answer.
 
 ## The conflict Git cannot see yet
 
@@ -65,33 +54,29 @@ Agent A: Replace PaymentService with StripePaymentService
 Agent B: Add PayPal support to PaymentService
 ```
 
-These agents can work in different trees without touching the same line. The
-plans still collide: one removes the extension point while the other depends on
-it.
+Agent A moves every caller onto the new class. Agent B adds PayPal to the old
+one. They edit different files, so Git merges both without complaint, and the
+PayPal work is left on a class nothing calls any more.
 
-Both agents declare the same `symbol:PaymentService` scope, one saying it will
-`replace` it and the other that it will `extend` it. Foremerge compares those
-two declarations before either writes code, raises a `HIGH` advisory, and
-suggests coordinating on a stable abstraction such as `PaymentProvider`. That
-suggestion is explainable evidence, not an automatic architecture decision or a
-hard lock.
-
-Because the operation is declared rather than read out of the summary, it does
-not matter how either agent phrased its plan. "Consolidate payments onto
-Stripe" and "Replace PaymentService with Stripe" reach the same verdict.
-
-Git remains the durable repository. Foremerge supplies the missing shared
-awareness above it.
+With Foremerge, both agents declare `symbol:PaymentService` before they write
+code, one to `replace` it and the other to `extend` it. One is about to replace
+what the other is about to build on, so Foremerge raises a `HIGH` finding and
+suggests agreeing on a stable abstraction such as `PaymentProvider` first. The
+suggestion comes from a rule you can read, and the decision stays with you and
+your agents. The wording of either plan does not matter, because the operation
+is declared rather than read out of the summary.
 
 ![Terminal rendering of an actual Foremerge release demo detecting the PaymentService conflict before either worktree changed](https://raw.githubusercontent.com/naw103/foremerge/main/docs/assets/foremerge-terminal-demo.png)
 
-_Rendered from the actual conflict fields captured by the `0.1.0`
-release-binary run in
+_Rendered from the actual conflict fields captured from a release
+build of `1.0.0` in
 [`examples/terminal-session.txt`](examples/terminal-session.txt). The displayed
 command uses the shown `jq` filter; output is abridged for readability._
 
 ## Quickstart: first conflict in under five minutes
 
+Once it is installed, `foremerge demo` plays the PaymentService example in a
+throwaway sandbox, so you can see a finding before setting anything up.
 
 ### Let your coding agent do it
 
@@ -140,14 +125,24 @@ install time:
 npm install -g foremerge
 ```
 
-Or build from source with Rust 1.85+: `cargo install --locked --git
+Or build from source with Rust 1.89+: `cargo install --locked --git
 https://github.com/naw103/foremerge foremerge`, or `cargo install --locked
 --path .` from a checkout. Windows binaries are on the
-[releases page](https://github.com/naw103/foremerge/releases). To update,
-upgrade the same way you installed, then re-run `foremerge setup` and restart
-your agent clients; [Upgrading Foremerge](docs/mcp-setup.md#upgrading-foremerge)
-explains why each step matters. Then, inside the repository you want to
-coordinate:
+[releases page](https://github.com/naw103/foremerge/releases).
+
+To update later, run `foremerge upgrade`. On macOS and Linux it replaces a
+binary from the install script or a release archive in place, once the archive
+matches the SHA-256 published beside it. A cargo or npm install gets the
+command that upgrades it instead, and Windows gets the download link and steps.
+It then names the agent clients to restart, says whether `foremerge setup`
+needs to run again, and lists any process that still has this repository's
+ledger open; `foremerge upgrade --check` reports all of that and replaces
+nothing. [Upgrading Foremerge](docs/mcp-setup.md#upgrading-foremerge) explains
+why each step matters. `foremerge doctor --check-updates` and
+`foremerge status --check-updates` say whether a newer release exists; without
+that flag, neither makes a network request.
+
+Then, inside the repository you want to coordinate:
 
 ```sh
 foremerge init
@@ -184,14 +179,18 @@ whether the registered checks can actually run here, which matters in agent
 worktrees, because dependency directories are usually gitignored and
 `git worktree add` will not create them.
 
-Use `setup codex`, `setup claude`, or `setup cursor` for one client. Setup
-preserves unrelated configuration (including key order in project MCP JSON).
+Use `setup codex`, `setup claude`, or `setup cursor` for one client, and
+`setup gemini`, `setup copilot`, `setup opencode`, or `setup goose` for Gemini
+CLI, GitHub Copilot CLI, OpenCode, or Goose; `setup all` covers the first
+three. Setup preserves unrelated configuration (including key order in project
+MCP JSON). It does not edit Goose's user configuration: it prints the entry to
+add.
 Upgrading Foremerge refreshes its own unedited skill file in place, but a skill
 file you edited, or a differing Foremerge MCP entry, is never replaced unless
 you explicitly pass `--force`. `setup all` attempts every client and reports each
-result, exiting nonzero if any failed. The Codex MCP registration is user-level
-and serves every repository, resolved from the directory Codex is started in;
-see [agent client setup](docs/agent-clients.md).
+result, exiting nonzero if any failed. The Codex MCP registration and the Goose
+extension entry are user-level and serve every repository, resolved from the
+directory the client is started in; see [agent client setup](docs/agent-clients.md).
 
 `init` creates local coordination state under the repository's Git common
 directory. It does not change tracked files. The following no-worktree sessions
@@ -270,7 +269,29 @@ claim is a leased advisory, never exclusive ownership.
 
 ![Real terminal recording: two agents declare intents on symbol:PaymentService and Foremerge raises the HIGH destructive_vs_additive finding before either writes code](docs/assets/foremerge-demo.gif)
 
-_Recorded against the released 0.4.0 binary; every command and its output is real._
+_Recorded against a release build of 1.0.0; every command and its output is real._
+
+## What does "above Git" mean, concretely?
+
+Git stays the repository. Foremerge calls the `git` you already have, and this
+is what it adds to your repository:
+
+| What | Where | When |
+| --- | --- | --- |
+| Its database and settings | `foremerge/` in the Git directory your worktrees share, which is `.git` in the main checkout | `foremerge init` |
+| One ref for each accepted ChangeSet | `refs/foremerge/accepted/`, which an ordinary `git push` does not send | You or an agent accepts work |
+| The agent skill and MCP entry | Each client's own files, such as `.claude/skills/` and `.mcp.json` | `foremerge setup` |
+| A hook that adds an intent trailer to commit messages | Your Git hooks directory | Only `foremerge hooks install` |
+
+Two commands also make a checkout: `foremerge worktree create` runs
+`git worktree add` for you, and `foremerge changeset validate-pair` checks a
+merge in a temporary directory and removes it afterwards. The merge's objects
+stay unreferenced in your repository until `git gc` prunes them.
+
+It never commits to your branches, merges into them or rebases them, and it
+never fetches or pushes. It adds no merge driver and changes no Git
+configuration. Nothing it does stops a Git command: if you ignore every finding,
+Git behaves exactly as it did before.
 
 ## How it fits above Git
 
@@ -328,7 +349,7 @@ foremerge --cwd ../payments-paypal --json agent register \
 Another worktree in the same repository sees the registered agent and its
 intents immediately. You can override storage with `--database PATH` or
 `FOREMERGE_DB`, but every local agent must point at the same database to share
-state. The MVP does not replicate SQLite across machines; do not infer
+state. Foremerge does not replicate SQLite across machines; do not infer
 distributed safety from a network-mounted database.
 
 Foremerge snapshots Git state for ChangeSet fingerprints and accepted refs. It
@@ -349,6 +370,10 @@ Supported scope kinds are:
 symbol api schema config infra test migration env file component contract domain
 ```
 
+[Scope kinds](docs/protocol.md#scope-kinds) defines what each one names. A
+path is always `file`, test and configuration files included; `api` is what is
+called and `contract` is what is sent or emitted across a boundary.
+
 Publish the narrowest useful semantic scope. File paths alone miss API,
 configuration, schema, infrastructure, and cross-language collisions.
 
@@ -362,6 +387,8 @@ Common commands:
 | Start implementation | `foremerge work start INTENT_ID --agent AGENT_ID` |
 | Ask who is changing it | `foremerge work query --scope KIND:KEY` |
 | See what every agent is doing | `foremerge status` |
+| Keep that view on screen, live | `foremerge watch` |
+| Export a branch's record for its pull request | `foremerge export --output coordination.md` |
 | Preflight a plan | `foremerge conflicts check --intent TEXT --scope KIND:KEY=OPERATION` |
 | Record what you concluded | `foremerge assess record --agent ID --intent ID --related-intent-id ID --verdict V --rationale TEXT --action A` |
 | Send coordination | `foremerge coordinate send --from ID --to ID --message TEXT` |
@@ -466,14 +493,19 @@ adapters over the same database.
 | `check_conflicts` | Check a published or provisional intent before code changes |
 | `publish_changeset` | Record implementation, tests, decisions, and Git provenance |
 | `coordinate_with_agent` | Send a durable message linked to a conflict or ChangeSet |
+| `read_updates` | Read what other agents changed around your open work since a cursor |
 | `start_work` | Advance claimed work into implementation |
 | `resolve_conflict` | Record an audited resolution for a durable conflict |
+| `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
+| `list_conflict_approvals` | Read the approvals recorded for one conflict |
 | `run_verification` | Run a trusted repository check by name, never raw MCP argv |
 | `accept_changeset` | Apply final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual Git integration commit |
+| `adopt_work` | Take over an intent whose agent has stopped, under the same gates as `foremerge work adopt` |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and blockers |
+| `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
-| `get_intent` | Read one intent and current conflict snapshot |
+| `get_intent` | Read one intent, its current conflicts, and the assessments recorded on it |
 | `get_changeset` | Read one ChangeSet and Git/provenance state |
 | `status` | Read one consistent coordinator status snapshot |
 
@@ -526,14 +558,14 @@ Do not print, commit, or share the token. `/healthz` is database-free process
 liveness and `/readyz` is a bounded non-waiting store probe; both are public.
 Every `/v1` route, including the paged event-chain audit, requires the token unless
 the daemon was deliberately started with `--no-auth` for a trusted local test.
-The MVP refuses non-loopback binds and is not a hardened multi-tenant service.
+Foremerge refuses non-loopback binds and is not a hardened multi-tenant service.
 
 The CLI escape hatch `foremerge request` reads local auth automatically. A
 runnable curl walkthrough is in
 [`examples/api-requests.sh`](examples/api-requests.sh); the full route and error
 reference is [JSON API](docs/json-api.md).
 
-## What the MVP deliberately does not claim
+## What Foremerge deliberately does not claim
 
 - Conflict detection is deterministic and explainable, but heuristic. It can
   miss synonymous concepts and warn on compatible work.
@@ -555,6 +587,14 @@ reference is [JSON API](docs/json-api.md).
 Read the complete [limitations and trust model](docs/limitations.md) before
 using Foremerge as an integration gate.
 
+Coordination across machines, people and CI is Foremerge Cloud, a paid
+service. The same binary connects to it: `foremerge cloud login` links a
+repository to a Cloud project, after which new agents, intents and conflict
+coordination go to Cloud and other machines' work comes back as a verified
+local view. Every `cloud` command needs a Foremerge Cloud account. Until a
+repository is linked nothing is sent anywhere. See the
+[Cloud connector](docs/cloud-connector.md).
+
 ## Documentation
 
 | Document | What it answers |
@@ -564,14 +604,16 @@ using Foremerge as an integration gate.
 | [State model](docs/state-model.md) | Which transitions and invariants gate work? |
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
-| [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, and Cursor discover the skill and MCP server? |
-| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 18 lifecycle/read tools? |
+| [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, Cursor, Gemini CLI, Copilot CLI, OpenCode, and Goose discover the skill and MCP server? |
+| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 23 lifecycle/read tools? |
+| [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |
+| [JSON Schemas](docs/schemas/v1) | What shape are the events, records and MCP results? |
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |
 | [Validation exclusion ADR](docs/adr/0001-validation-exclusion-rules.md) | Which generated paths may validation ignore, and why? |
 | [Roadmap](docs/roadmap.md) | What is current, next, later, or a non-goal? |
-| [Limitations](docs/limitations.md) | What does the MVP not guarantee? |
+| [Limitations](docs/limitations.md) | What does Foremerge not guarantee? |
 | [Brand](docs/brand.md) | Which mark, colors, type, icons, and CLI output rules apply to any Foremerge surface? |
 
 Also see the [changelog](CHANGELOG.md), [security policy](SECURITY.md), and

@@ -1,4 +1,4 @@
-ACTUAL RELEASE-BINARY DEMO CAPTURE — Foremerge 0.1.0 — 2026-08-15
+ACTUAL RELEASE-BUILD DEMO CAPTURE: Foremerge 1.0.0, 2026-12-12
 This is an abridged excerpt from `FOREMERGE_BIN=target/release/foremerge
 ./scripts/demo.sh`. IDs came from the disposable Git repository created by the
 script. No expected-output placeholders are used below.
@@ -6,8 +6,8 @@ script. No expected-output placeholders are used below.
 $ FOREMERGE_BIN=target/release/foremerge ./scripts/demo.sh
 
 1. Two agents, two isolated Git worktrees, one shared coordination store
-stripe-agent: agt_77cd75bdaff24b42b07232e2132f8662
-paypal-agent: agt_63e76b432f0a45b786e5cdcdfea2c6b9
+stripe-agent: agt_f43e9a823db849129e2258fbd4bcc191
+paypal-agent: agt_865e2478ea694a6589af8eac9d510901
 
 2. Agent A publishes a replacement intent before editing
 summary: Replace PaymentService with StripePaymentService
@@ -15,21 +15,22 @@ conflicts: []
 
 3. Agent B publishes an extension intent; Foremerge catches the collision
 {
-  "evidence": {
-    "detected_before_code": true,
-    "overlap": "exact semantic scope",
-    "rule": "FM-C001",
-    "source_operation": "extend",
-    "target_operation": "replace"
-  },
-  "explanation": "One intent will replace `PaymentService` while the other will extend it; both rely on exact semantic scope.",
-  "id": "cfl_4b6ac55faab040ff9b9d40b501d21104",
-  "kind": "replace_vs_extend",
-  "scope": {"key": "PaymentService", "kind": "symbol"},
-  "score": 0.989,
+  "id": "cfl_882e6bd3ea534a2498a9c170a209a6b4",
+  "kind": "destructive_vs_additive",
   "severity": "HIGH",
-  "status": "OPEN",
-  "suggestion": "Coordinate on a stable `PaymentProvider` contract first, then implement StripePaymentProvider and PayPalPaymentProvider behind it and migrate callers deliberately. This is a heuristic suggestion, not an automatic design decision."
+  "score": 0.97,
+  "scope": {"kind": "symbol", "key": "PaymentService"},
+  "explanation": "One intent will replace `PaymentService` while the other will extend it; both declare the same semantic scope.",
+  "suggestion": "Coordinate on a stable `PaymentProvider` contract first, then implement StripePaymentProvider and PayPalPaymentProvider behind it and migrate callers deliberately. This is a heuristic suggestion, not an automatic design decision.",
+  "evidence": {
+    "rule": "FM-C001",
+    "detected_before_code": true,
+    "overlap": "the same semantic scope",
+    "source_operation": "replace",
+    "target_operation": "extend",
+    "asserted": true
+  },
+  "status": "OPEN"
 }
 
 4. The conflict exists before either worktree has a code diff
@@ -45,4 +46,4 @@ status: UNREAD
 paypal-agent: Add PayPal support to PaymentService (open_conflicts: 1)
 stripe-agent: Replace PaymentService with StripePaymentService (open_conflicts: 1)
 
-Conflict cfl_4b6ac55faab040ff9b9d40b501d21104 was detected before either agent changed code.
+Conflict cfl_882e6bd3ea534a2498a9c170a209a6b4 was detected while intent int_778518ec23694d0ebd98bf28c6fe8860 still had no code changes.

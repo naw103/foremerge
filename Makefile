@@ -2,12 +2,12 @@
 
 CARGO ?= cargo
 
-MSRV ?= 1.85.0
+MSRV ?= 1.89.0
 
-.PHONY: help fmt fmt-check check clippy test benchmarks query-benchmark doc build release verify msrv npm-test clean
+.PHONY: help fmt fmt-check check clippy test benchmarks query-benchmark doc build release verify msrv npm-test changelog changelog-release clean
 
 help: ## Show available targets
-	@awk 'BEGIN {FS = ":.*## "; printf "Foremerge development targets:\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "; printf "Foremerge development targets:\n"} /^[a-zA-Z_-]+:.*## / {printf "  %-17s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 fmt: ## Format Rust sources
 	$(CARGO) fmt --all
@@ -50,6 +50,13 @@ msrv: ## Run clippy and tests on the pinned MSRV toolchain, as CI does
 npm-test: ## Test the npm launcher and package builder (needs Node 18+, tar, zip)
 	npm test --prefix npm/foremerge
 	node --test npm/scripts/build.test.mjs
+
+changelog: ## Print the next release's changelog sections from changelog.d/
+	$(CARGO) run --quiet --example changelog -- preview
+
+changelog-release: ## Fold changelog.d/ into CHANGELOG.md: VERSION=x.y.z [DATE=YYYY-MM-DD]
+	@test -n "$(VERSION)" || { echo "usage: make changelog-release VERSION=x.y.z [DATE=YYYY-MM-DD]" >&2; exit 2; }
+	$(CARGO) run --quiet --example changelog -- release $(VERSION) $(DATE)
 
 verify: fmt-check check clippy test query-smoke doc ## Run the local release gate
 # `query-smoke` is here because `cargo test` only ever *compiles* the example.

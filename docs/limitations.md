@@ -1,6 +1,6 @@
 # Limitations and trust model
 
-Foremerge is pre-1.0 local coordination software. It makes concurrent agent work
+Foremerge is local coordination software. It makes concurrent agent work
 more visible; it does not make untrusted code, commands, agents, or repositories
 safe. This document is intentionally direct about the boundary.
 
@@ -59,7 +59,10 @@ changes by another route is accepted as its landing. Because ancestry is reflexi
 legitimately records `integration_commit == accepted_commit`, and a dishonest or
 confused caller can record a commit that never landed anywhere. Treat the
 recorded integration commit as provenance to audit against Git hosting state,
-not as proof of landing.
+not as proof of landing. The same holds for the `Foremerge-Intent` trailers
+`record_commit` reads from that commit, which the opt-in commit hook writes:
+anyone writing a commit message can add one, so they are provenance, not
+attestation.
 
 Local coordination data stored under Git's common directory is not included in a
 normal clone or push. Until export/import or Git-hosted provenance support lands,
@@ -113,9 +116,43 @@ Prompts, command output, decisions, and intent summaries may contain secrets or
 proprietary source. The local state is not automatically redacted. Inspect and
 sanitize it before sharing benchmark data or exports.
 
+## Scope conformance is reported, not enforced
+
+An intent's scopes are what its agent declared before the work existed, and
+nothing stops the work from changing more or less than that. `publish_changeset`
+compares the two for `file:` scopes and records the result as
+`provenance.scope_check` (see [Scope check](protocol.md#scope-check)):
+`scope_drift` names changed files
+no declared `file:` scope covers, `scope_unmet` names declared `file:` scopes
+nothing changed, and `empty_changeset` says the ChangeSet changed no files at
+all.
+
+These are findings, not refusals. They never block a publish and never gate
+acceptance, so work that strayed outside its declared scopes can still be
+validated and accepted, with its undeclared edits inside the validated
+fingerprint. Someone has to read the findings and act on them.
+
+What is still not checked:
+
+- Symbol, API, schema, config and every other non-file scope. Mapping one to
+  changed files needs a language adapter, which Foremerge does not have, so
+  each is listed under `not_checked` instead. The symbol hints Foremerge infers
+  from the diff are not used either: a declaration regex cannot say whether a
+  change stayed inside a declared symbol.
+- Anything about an intent that declares no `file:` scope. Its changed files
+  are listed, but drift and unmet scopes are reported as not computed rather
+  than flagging every file.
+- Changes outside the measured diff. The changed files are the candidate's
+  diff against the same base as `provenance.git.diff_hash`, plus uncommitted
+  changes. Work spread over several commits and published without `base_ref`
+  is measured against its last commit alone, so earlier commits go unseen and
+  their scopes can look unmet. At a shallow clone boundary without `base_ref`
+  nothing is compared.
+- Glob patterns in a `file:` key, which are compared literally.
+
 ## Network exposure
 
-Loopback is the only bind mode accepted by the MVP CLI. Removing that guard or
+Loopback is the only bind mode accepted by the CLI. Removing that guard or
 embedding the API on a non-loopback listener can expose repository intent,
 paths, validation output, and coordination controls; doing so requires an
 explicit authentication, encryption, and network-isolation plan. MCP stdio
@@ -123,7 +160,7 @@ clients inherit the permissions of the process that launches them.
 
 ## Scale and portability
 
-The MVP targets small, local agent teams and repository-sized event histories.
+Foremerge targets small, local agent teams and repository-sized event histories.
 Large-scale latency, long-running retention, and hundreds of concurrent writers
 have not been established until published benchmark artifacts say otherwise.
 Worktree paths and Git status entries are represented in the public protocol as
@@ -134,9 +171,9 @@ CI is the authoritative platform-compatibility record. Linux runs MSRV and
 stable full gates, macOS runs the complete integration suite, and Windows runs
 portable library/binary tests, the executable benchmark corpus, and an explicit
 validation-timeout cleanup test before binaries release. A platform absent from
-CI should be treated as unverified. Public CLI, API, MCP, and event schemas may
-still change before 1.0; migrations and breaking changes will be called out in
-the changelog.
+CI should be treated as unverified. What a 1.x release may and may not change in
+the CLI, API, MCP, and event shapes is listed under
+[Compatibility](protocol.md#compatibility).
 
 The tagged `0.1.0` schema is the first supported database boundary. SQLite files
 created by untagged development snapshots before that release may need their

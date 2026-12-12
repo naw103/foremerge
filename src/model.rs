@@ -1,959 +1,112 @@
+//! Compatibility facade for Foremerge's public protocol types.
+//!
+//! Wire and domain types live in [`protocol`](crate::protocol) so the local product and
+//! the Cloud coordinator compile against one definition. `DoctorReport` stays
+//! in this crate because it includes diagnostics from local-only integrations.
+
+pub use crate::protocol::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub struct Scope {
-    pub kind: String,
-    pub key: String,
-}
-
-impl Scope {
-    pub fn new(kind: impl Into<String>, key: impl Into<String>) -> Self {
-        Self {
-            kind: kind.into().to_lowercase(),
-            key: key.into(),
-        }
-    }
-
-    pub fn parse(value: &str) -> anyhow::Result<Self> {
-        let (kind, key) = value.split_once(':').ok_or_else(|| {
-            anyhow::anyhow!(
-                "INVALID_INPUT: invalid scope '{value}'; expected KIND:KEY, for example symbol:PaymentService"
-            )
-        })?;
-        if kind.trim().is_empty() || key.trim().is_empty() {
-            anyhow::bail!("INVALID_INPUT: invalid scope '{value}'; kind and key must be non-empty");
-        }
-        let kind = kind.trim().to_lowercase();
-        const VALID: &[&str] = &[
-            "symbol",
-            "api",
-            "schema",
-            "config",
-            "infra",
-            "test",
-            "migration",
-            "env",
-            "file",
-            "component",
-            "contract",
-            "domain",
-        ];
-        if !VALID.contains(&kind.as_str()) {
-            anyhow::bail!(
-                "INVALID_INPUT: unknown scope kind '{kind}'; use one of {}",
-                VALID.join(", ")
-            );
-        }
-        Ok(Self::new(kind, key.trim()))
-    }
-
-    pub fn normalized(&self) -> anyhow::Result<Self> {
-        Self::parse(&format!("{}:{}", self.kind, self.key))
-    }
-
-    /// The identity two agents must agree on for an overlap to be detected.
-    ///
-    /// Symbol keys are reduced to their last two `::` segments with any
-    /// namespace, module or path prefix removed, so
-    /// `App\Services\Report::render` and `Report::render` are one scope rather
-    /// than two. Agents describe the same method differently, and before this
-    /// they simply never collided.
-    ///
-    /// The deliberate cost is that two same-named classes in different
-    /// namespaces now share a scope and can warn about each other. For an
-    /// advisory system that is the right direction to err: a spurious warning
-    /// is cheap, and a missed collision is the failure the tool exists to
-    /// prevent. Other scope kinds keep their key verbatim, because a path or a
-    /// route is already unambiguous and truncating it would lose meaning.
-    pub fn canonical(&self) -> String {
-        let key = if self.kind.eq_ignore_ascii_case("symbol") {
-            normalize_symbol_key(&self.key)
-        } else {
-            self.key.to_lowercase()
-        };
-        format!("{}:{}", self.kind.to_lowercase(), key)
-    }
-
-    /// The strictest identity for a scope: everything [`Scope::canonical`]
-    /// keeps, plus the namespace or path prefix it discards.
-    ///
-    /// `canonical` deliberately reduces `App\Billing\Report::render` to
-    /// `report::render` so differently qualified names still meet. That is the
-    /// right net for *finding* an overlap and the wrong one for *asserting*
-    /// one: `App\Billing\Report::render` and `App\Admin\Report::render` reduce
-    /// to the same name while naming unrelated code, and an asserted HIGH
-    /// finding blocks acceptance rather than merely warning. A detector
-    /// stating a conflict on its own authority compares this; a match on
-    /// `canonical` alone is a fuzzy alias and stays advisory.
-    ///
-    /// Separators are still folded together, because `App\Services\Report`,
-    /// `app/services/Report` and `app.services.Report` name one thing. Only
-    /// the discarding of prefixes is undone.
-    pub fn precise(&self) -> String {
-        let key = if self.kind.eq_ignore_ascii_case("symbol") {
-            self.key
-                .split("::")
-                .map(str::trim)
-                .filter(|segment| !segment.is_empty())
-                .map(|segment| segment.replace(['\\', '/'], ".").to_lowercase())
-                .collect::<Vec<_>>()
-                .join("::")
-        } else {
-            self.key.to_lowercase()
-        };
-        format!("{}:{}", self.kind.to_lowercase(), key)
-    }
-
-    /// The `Class::method` spelling of a `symbol:` key whose class
-    /// [`Scope::canonical`] would otherwise discard, or `None` when nothing
-    /// that names a class is lost.
-    ///
-    /// Canonicalization reads every `.` as a namespace separator, which is
-    /// right for `app.services.Report` and wrong for
-    /// `CheckoutController.checkout`: the second gets the alias `checkout`,
-    /// so its claims and work queries never meet
-    /// `CheckoutController::checkout`, and an intent declaring it is never an
-    /// asserted match for that spelling. The key itself is stored as written. The two are told apart only by naming
-    /// convention, so this answers only for the unambiguous shape, a member
-    /// starting with a lowercase letter or `_` directly after a name starting
-    /// with an uppercase letter. A namespace path (`App.Services.Report`,
-    /// `com.example.Report`), an all-lowercase module path
-    /// (`app.services.report`) and a file name written as a symbol
-    /// (`Checkout.ts`) are left alone. Canonicalization itself is unchanged,
-    /// because changing it would change existing conflict identities.
-    pub fn class_preserving_key(&self) -> Option<String> {
-        if !self.kind.eq_ignore_ascii_case("symbol") {
-            return None;
-        }
-        let key = self.key.trim();
-        // Only the last `::` segment is a member; the container before it is
-        // reduced on purpose.
-        let segment_start = key.rfind("::").map_or(0, |index| index + 2);
-        let segment = &key[segment_start..];
-        let dot = segment.rfind(['\\', '/', '.'])?;
-        if segment.as_bytes()[dot] != b'.' {
-            return None;
-        }
-        let member = segment[dot + 1..].trim();
-        let owner_start = segment[..dot].rfind(['\\', '/', '.']).map_or(0, |i| i + 1);
-        let owner = segment[owner_start..dot].trim();
-        const FILE_EXTENSIONS: &[&str] = &[
-            "c", "cc", "cpp", "cs", "css", "go", "h", "hpp", "html", "java", "js", "json", "jsx",
-            "kt", "md", "php", "py", "rb", "rs", "scss", "sql", "swift", "toml", "ts", "tsx",
-            "txt", "vue", "xml", "yaml", "yml",
-        ];
-        let starts_lower = member
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase() || first == '_');
-        let owner_is_type = owner
-            .chars()
-            .next()
-            .is_some_and(|first| first.is_ascii_uppercase());
-        if !starts_lower || !owner_is_type || FILE_EXTENSIONS.contains(&member) {
-            return None;
-        }
-        let dot = segment_start + dot;
-        Some(format!("{}::{}", &key[..dot], &key[dot + 1..]))
-    }
-}
-
-/// Reduce a symbol key to `container::member`, or `member` when it has no
-/// container, discarding namespace and path prefixes in either part.
-fn normalize_symbol_key(key: &str) -> String {
-    let segments: Vec<&str> = key
-        .split("::")
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return key.trim().to_lowercase();
-    }
-    let start = segments.len().saturating_sub(2);
-    segments[start..]
-        .iter()
-        .map(|segment| {
-            // Whatever separator the language uses, only the final name
-            // identifies the thing: `App\Services\Report`, `app/services/Report`
-            // and `app.services.Report` all name `Report`.
-            segment
-                .rsplit(['\\', '/', '.'])
-                .next()
-                .unwrap_or(segment)
-                .trim()
-                .to_lowercase()
-        })
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>()
-        .join("::")
-}
-
-/// What an intent will do to one semantic scope.
-///
-/// Declared by the agent rather than inferred from its prose. The agent
-/// already knows which it means, and English paraphrase is not recoverable by
-/// keyword matching: "consolidate onto Stripe", "cut over to Stripe" and
-/// "replace with Stripe" are one operation written three ways, and a fixed
-/// vocabulary will always be one phrasing behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Operation {
-    /// Introduce something that did not exist.
-    Add,
-    /// Widen an existing thing while preserving what depends on it.
-    Extend,
-    /// Change behaviour without removing an extension point.
-    Modify,
-    /// Substitute a different implementation for this one.
-    Replace,
-    /// Delete this thing.
-    Remove,
-    /// Change this thing's name or address.
-    Rename,
-    /// Move this thing to a new representation, ordered against its readers.
-    Migrate,
-}
-
-impl Operation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Extend => "extend",
-            Self::Modify => "modify",
-            Self::Replace => "replace",
-            Self::Remove => "remove",
-            Self::Rename => "rename",
-            Self::Migrate => "migrate",
-        }
-    }
-
-    pub const ALL: &'static [Operation] = &[
-        Self::Add,
-        Self::Extend,
-        Self::Modify,
-        Self::Replace,
-        Self::Remove,
-        Self::Rename,
-        Self::Migrate,
-    ];
-
-    /// Removes or relocates what other work may depend on.
-    pub fn destructive(self) -> bool {
-        matches!(
-            self,
-            Self::Replace | Self::Remove | Self::Rename | Self::Migrate
-        )
-    }
-
-    /// Preserves what other work depends on.
-    pub fn additive(self) -> bool {
-        matches!(self, Self::Add | Self::Extend | Self::Modify)
-    }
-
-    pub fn parse(value: &str) -> anyhow::Result<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|operation| operation.as_str().eq_ignore_ascii_case(value.trim()))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "INVALID_INPUT: unknown operation '{value}'; use one of {}",
-                    Self::ALL
-                        .iter()
-                        .map(|operation| operation.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
-    }
-}
-
-/// A semantic scope together with what the declaring intent will do to it.
-///
-/// An intent commonly treats its scopes differently, replacing one while
-/// adding another, so the operation belongs here rather than on the intent.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ScopeClaim {
-    #[serde(flatten)]
-    pub scope: Scope,
-    pub operation: Operation,
-    /// True when the operation was inferred from prose instead of declared,
-    /// which happens only for CLI callers who write a `--scope` without the
-    /// `=OPERATION` suffix. An inferred operation never produces an asserted
-    /// conflict.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub inferred: bool,
-}
-
-impl ScopeClaim {
-    pub fn new(scope: Scope, operation: Operation) -> Self {
-        Self {
-            scope,
-            operation,
-            inferred: false,
-        }
-    }
-
-    pub fn inferred(scope: Scope, operation: Operation) -> Self {
-        Self {
-            scope,
-            operation,
-            inferred: true,
-        }
-    }
-
-    pub fn normalized(&self) -> anyhow::Result<Self> {
-        Ok(Self {
-            scope: self.scope.normalized()?,
-            operation: self.operation,
-            inferred: self.inferred,
-        })
-    }
-}
-
-/// How two declared operations on the same scope relate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Interaction {
-    /// One intent removes or relocates what the other is building on.
-    DestructiveVsAdditive,
-    /// Both intents replace the same thing, toward different designs.
-    DivergentRewrite,
-    /// Both intents grow the same thing and must agree on its shape.
-    SharedContract,
-}
-
-impl Interaction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::DestructiveVsAdditive => "destructive_vs_additive",
-            Self::DivergentRewrite => "divergent_rewrite",
-            Self::SharedContract => "shared_contract",
-        }
-    }
-
-    /// The factual relationship between two declared operations. Returns
-    /// `None` when the pair implies no interaction worth surfacing.
-    pub fn classify(left: Operation, right: Operation) -> Option<Self> {
-        if (left.destructive() && right.additive()) || (right.destructive() && left.additive()) {
-            return Some(Self::DestructiveVsAdditive);
-        }
-        if left.destructive() && right.destructive() {
-            return Some(Self::DivergentRewrite);
-        }
-        Some(Self::SharedContract)
-    }
-
-    /// Severity for an interaction both sides declared. Inferred operations
-    /// are capped separately by the detector and never reach HIGH.
-    pub fn severity(self) -> &'static str {
-        match self {
-            Self::DestructiveVsAdditive | Self::DivergentRewrite => "HIGH",
-            Self::SharedContract => "MEDIUM",
-        }
-    }
-}
-
-/// One overlapping scope between two intents, stated as fact.
+/// Run a trusted named check on the merge of two ChangeSets' candidate
+/// commits. As with `run_verification`, the caller names a registered check
+/// and never supplies the command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScopeOverlapView {
-    pub scope: Scope,
-    pub your_operation: Operation,
-    pub their_operation: Operation,
-    pub interaction: Interaction,
-    /// False when either side's operation was inferred from prose.
-    pub asserted: bool,
-}
-
-/// Another agent's active intent surfaced for the caller to assess.
-///
-/// Foremerge retrieves candidates and states what overlaps; the calling agent
-/// decides what it means and records that decision.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelatedWork {
-    pub intent_id: String,
-    pub agent_id: String,
-    pub agent: String,
-    pub task: String,
-    pub summary: String,
-    pub status: String,
-    pub overlap: Vec<ScopeOverlapView>,
-    /// Why this intent was surfaced when no operation pair asserts a conflict,
-    /// for example similar wording that may indicate duplicated work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why_surfaced: Option<String>,
-    /// True when at least one overlap is a declared operation pair, so
-    /// Foremerge is stating a conflict rather than offering a candidate.
-    pub asserted: bool,
-    /// Set when the owning agent has stopped: it has been silent for longer
-    /// than [`AGENT_STALE_AFTER_SECONDS`] and holds no live claim on this
-    /// intent, which is the test `work adopt` applies. The value is that
-    /// agent's last Foremerge call. Findings below HIGH against such an intent
-    /// are not recorded as conflicts, and unless a HIGH one was recorded it
-    /// needs no assessment; it is listed so that an agent continuing the same
-    /// work adopts it instead of duplicating it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_stopped_since: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordAssessmentRequest {
-    pub agent_id: String,
-    pub intent_id: String,
-    pub related_intent_id: String,
-    pub verdict: AssessmentVerdict,
-    pub rationale: String,
-    pub action: AssessmentAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssessmentVerdict {
-    Conflicts,
-    Compatible,
-    Duplicate,
-    DependsOn,
-}
-
-impl AssessmentVerdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Conflicts => "conflicts",
-            Self::Compatible => "compatible",
-            Self::Duplicate => "duplicate",
-            Self::DependsOn => "depends_on",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssessmentAction {
-    Proceeding,
-    Rescoping,
-    Waiting,
-    Abandoning,
-}
-
-impl AssessmentAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Proceeding => "proceeding",
-            Self::Rescoping => "rescoping",
-            Self::Waiting => "waiting",
-            Self::Abandoning => "abandoning",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Assessment {
-    pub id: String,
-    pub agent_id: String,
-    pub intent_id: String,
-    pub related_intent_id: String,
-    pub verdict: AssessmentVerdict,
-    pub rationale: String,
-    pub action: AssessmentAction,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterAgentRequest {
-    pub name: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub worktree: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Agent {
-    pub id: String,
-    pub name: String,
-    pub model: Option<String>,
-    pub capabilities: Vec<String>,
-    pub worktree: Option<String>,
-    pub git_branch: Option<String>,
-    pub git_head: Option<String>,
-    pub status: String,
-    pub registered_at: String,
-}
-
-/// A registration, plus anything the caller should know about it.
-///
-/// The agent is flattened, so the response keeps the shape callers already
-/// depend on and gains `warnings` only when there is something to say.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterAgentOutcome {
-    #[serde(flatten)]
-    pub agent: Agent,
-    /// Advisory notes about the registration itself. Empty in the normal case.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PublishIntentRequest {
-    pub agent_id: String,
-    pub task: String,
-    pub summary: String,
-    #[serde(default)]
-    pub rationale: Option<String>,
-    #[serde(default)]
-    pub scopes: Vec<ScopeClaim>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    #[serde(default = "empty_object")]
-    pub metadata: Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Intent {
-    pub id: String,
-    pub agent_id: String,
-    pub task_id: String,
-    pub task: String,
-    pub summary: String,
-    pub rationale: Option<String>,
-    pub scopes: Vec<ScopeClaim>,
-    pub depends_on: Vec<String>,
-    pub metadata: Value,
-    pub status: String,
-    pub created_at: String,
-    pub updated_at: String,
-    /// Open or coordinating conflicts touching this intent at the moment the
-    /// response was produced. Populated on `start_work` responses; absent on
-    /// stored records and other reads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_conflicts: Option<OpenConflicts>,
-}
-
-/// Full read view of one intent for the CLI `intent show` convenience.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IntentDetail {
-    pub intent: Intent,
-    pub agent: Agent,
-    pub open_conflicts: OpenConflicts,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PublishIntentOutcome {
-    pub intent: Intent,
-    pub conflicts: Vec<Conflict>,
-    /// Other active intents that touch this one, with the overlap stated as
-    /// fact. The caller is expected to assess each and record what it decided.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub related_work: Vec<RelatedWork>,
-    /// True while any surfaced item has not yet been assessed by this agent.
-    #[serde(default)]
-    pub assessment_required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<String>,
-    /// Advisory notes about the intent itself, as opposed to conflicts with
-    /// other agents: no scopes declared, a `symbol:` key whose class the
-    /// matching alias drops, and, when a repository opts in, a symbol that
-    /// appears nowhere in the worktree. Never a refusal.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimWorkRequest {
-    pub agent_id: String,
-    pub intent_id: String,
-    pub scopes: Vec<Scope>,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default = "default_lease_seconds")]
-    pub lease_seconds: u64,
-}
-
-fn default_lease_seconds() -> u64 {
-    3600
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Claim {
-    pub id: String,
-    pub agent_id: String,
-    pub intent_id: String,
-    pub scope: Scope,
-    pub status: String,
-    pub reason: Option<String>,
-    pub lease_expires_at: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimOutcome {
-    pub claims: Vec<Claim>,
-    pub warnings: Vec<Conflict>,
-    pub advisory_only: bool,
-    /// Advisory notes about the claimed scopes themselves, as opposed to
-    /// overlaps with other claims, such as a `symbol:` key whose class the
-    /// matching alias drops. `warnings` holds conflicts, so these live apart.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scope_warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WorkQuery {
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub scope: Option<Scope>,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
-}
-
-fn default_limit() -> usize {
-    50
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkItem {
-    pub intent: Intent,
-    pub agent: Agent,
-    pub claims: Vec<Claim>,
-    pub latest_changeset_id: Option<String>,
-    pub latest_changeset: Option<ChangeSet>,
-    pub dependents: Vec<String>,
-    pub open_conflicts: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConflictCheckRequest {
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub intent_id: Option<String>,
-    #[serde(default)]
-    pub intent: Option<String>,
-    #[serde(default)]
-    pub scopes: Vec<ScopeClaim>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Conflict {
-    pub id: String,
-    pub kind: String,
-    pub severity: String,
-    pub score: f64,
-    pub source_intent_id: Option<String>,
-    pub target_intent_id: String,
-    pub scope: Option<Scope>,
-    pub explanation: String,
-    pub suggestion: String,
-    pub evidence: Value,
-    pub status: String,
-    pub detected_at: String,
-    /// True when this response came from a new detection of an identity whose
-    /// lifecycle was already settled. Redetection never silently reopens a
-    /// resolved, dismissed, or operator-overridden conflict.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub previously_settled: bool,
-}
-
-/// One immutable observation of a stable conflict identity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConflictDetection {
-    pub id: String,
-    pub conflict_id: String,
-    pub severity: String,
-    pub score: f64,
-    pub scope: Option<Scope>,
-    pub explanation: String,
-    pub suggestion: String,
-    pub evidence: Value,
-    pub previously_settled: bool,
-    pub detected_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConflictReport {
-    pub conflicts: Vec<Conflict>,
-    pub checked_intents: usize,
-    pub blocking: bool,
-    pub policy: String,
-    /// True when the findings came from an in-memory what-if comparison
-    /// rather than the stored conflicts: their `eph_` ids are new on every
-    /// call, are not recorded, and are refused by `coordinate_with_agent`
-    /// and `resolve_conflict`. False for the persisted read of an intent's
-    /// OPEN or COORDINATING conflicts, whose `cfl_` ids are stable.
-    #[serde(default)]
-    pub ephemeral: bool,
-    /// The ledger's latest event sequence number, read in the same
-    /// transaction as the findings, so two reports can be compared: equal
-    /// values saw the same conflict state.
-    #[serde(default)]
-    pub as_of_event: i64,
-    /// Intents whose owner has stopped and whose findings below HIGH were
-    /// therefore left out of `conflicts`. Present only on a what-if check.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stopped_work: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TestEvidence {
-    pub command: String,
-    pub status: String,
-    #[serde(default)]
-    pub summary: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionInput {
-    pub title: String,
-    pub rationale: String,
-    #[serde(default)]
-    pub alternatives: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PublishChangeSetRequest {
-    pub agent_id: String,
-    pub intent_id: String,
-    pub summary: String,
-    #[serde(default)]
-    pub files: Vec<String>,
-    #[serde(default)]
-    pub symbols: Vec<String>,
-    #[serde(default)]
-    pub contracts: Vec<String>,
-    #[serde(default)]
-    pub dependencies: Vec<String>,
-    #[serde(default)]
-    pub tests: Vec<TestEvidence>,
-    #[serde(default)]
-    pub decisions: Vec<DecisionInput>,
-    #[serde(default = "empty_object")]
-    pub provenance: Value,
-    #[serde(default)]
-    pub git_ref: Option<String>,
-    /// Optional true diff base for callers that know it (for example the fork
-    /// point of the agent branch). When absent, Foremerge derives the base
-    /// from the candidate commit's first parent.
-    #[serde(default)]
-    pub base_ref: Option<String>,
-    #[serde(default)]
-    pub worktree: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangeSet {
-    pub id: String,
-    pub agent_id: String,
-    pub task_id: String,
-    pub intent_id: String,
-    pub summary: String,
-    pub files: Vec<String>,
-    pub symbols: Vec<String>,
-    pub contracts: Vec<String>,
-    pub dependencies: Vec<String>,
-    pub tests: Vec<TestEvidence>,
-    pub decisions: Vec<DecisionInput>,
-    pub provenance: Value,
-    pub base_ref: Option<String>,
-    pub git_ref: Option<String>,
-    #[serde(default)]
-    pub accepted_commit: Option<String>,
-    #[serde(default)]
-    pub integration_commit: Option<String>,
-    pub supersedes_changeset_id: Option<String>,
-    pub fingerprint: String,
-    pub status: String,
-    /// What Foremerge actually knew about this work when it was accepted:
-    /// `VERIFIED`, `FAILED` or `UNVERIFIED`. `None` until acceptance.
-    #[serde(default)]
-    pub acceptance_verification: Option<String>,
-    /// Why unverified or failing work was accepted anyway. Recorded so the
-    /// audit trail never has to imply a check ran when none did.
-    #[serde(default)]
-    pub acceptance_reason: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    /// Open or coordinating conflicts touching this ChangeSet's intent at the
-    /// moment the response was produced. Populated on `publish_changeset`
-    /// responses so an earlier publisher learns about conflicts created by
-    /// later publishes; absent on stored records and other reads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_conflicts: Option<OpenConflicts>,
-}
-
-/// How a recorded integration commit was shown to contain an accepted
-/// candidate. `record_commit` stores it in the ChangeSet's
-/// `provenance.integration`, so every later read returns it, and in the
-/// `changeset.committed` event, which is the immutable copy.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IntegrationEvidence {
-    /// `ancestor` when the accepted commit is in the integration commit's
-    /// history. `content` when it is not, because a squash or rebase merge
-    /// rewrote it, and every path the candidate changed since its merge base
-    /// with the integration commit was found holding the candidate's change.
-    pub method: String,
-    /// For `content`: the merge bases the candidate's changes were measured
-    /// against.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub merge_bases: Vec<String>,
-    /// For `content`: how many paths the candidate changed, all found.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paths_checked: Option<usize>,
-    /// For `content`: paths that hold the candidate's change together with
-    /// other changes, such as edits that reached the target branch first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths_with_other_changes: Vec<String>,
-}
-
-/// A snapshot of the OPEN or COORDINATING conflicts touching one intent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OpenConflicts {
-    pub count: usize,
-    pub ids: Vec<String>,
-    /// The ledger's latest event sequence number, read in the same
-    /// transaction as `ids`. On a write response it includes that write's
-    /// own events.
-    #[serde(default)]
-    pub as_of_event: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationRequest {
-    pub command: Vec<String>,
-    #[serde(default)]
-    pub worktree: Option<String>,
-    #[serde(default = "default_timeout_seconds")]
-    pub timeout_seconds: u64,
-}
-
-/// Validation by name from the repository's trusted check registry. The
-/// command that runs comes from the registry, never from the request, and it
-/// runs in the ChangeSet's recorded worktree, never in a directory the caller
-/// names. A caller-chosen directory would leave the fingerprint unchanged while
-/// changing what a registered command does, for example running a root test
-/// command inside a nested package whose tests pass.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct CheckValidationRequest {
+pub struct PairValidationRequest {
+    pub changeset_ids: [String; 2],
     pub check: String,
 }
 
-fn default_timeout_seconds() -> u64 {
-    300
+/// One of the two ChangeSets a pair validation merged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PairMember {
+    pub changeset_id: String,
+    pub intent_id: String,
+    pub agent_id: String,
+    pub summary: String,
+    /// The ChangeSet's status when the pair was validated. Pair validation
+    /// never changes it.
+    pub status: String,
+    /// The candidate commit that was merged: the accepted commit once there
+    /// is one, otherwise the commit the ChangeSet was published from.
+    pub commit: String,
 }
 
+/// A recorded finding between the two intents of a pair.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PairFinding {
+    pub conflict_id: String,
+    pub kind: String,
+    pub severity: String,
+    pub status: String,
+}
+
+/// How the two ChangeSets of a pair overlap. Both lists can be empty: the
+/// pair is still validated. A failing check on such a pair is something
+/// conflict detection did not see only if the same check passes on each side
+/// alone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PairOverlap {
+    /// Every finding recorded between the two intents, in any status.
+    pub findings: Vec<PairFinding>,
+    /// Paths both candidates changed, each relative to its own diff base.
+    pub shared_paths: Vec<String>,
+}
+
+/// What Git's merge of the two candidates produced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PairMerge {
+    pub merge_bases: Vec<String>,
+    pub clean: bool,
+    /// The merged tree, which is exactly what the check ran on.
+    pub tree: String,
+    /// The throwaway merge commit that was checked out for the check. `None`
+    /// when the merge conflicted and nothing ran.
+    pub commit: Option<String>,
+    pub conflicted_paths: Vec<String>,
+}
+
+/// The result of validating two ChangeSets together. It is evidence only:
+/// recording it never changes either ChangeSet or intent, and it neither
+/// satisfies nor fails the acceptance gate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Validation {
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PairValidation {
     pub id: String,
-    pub changeset_id: String,
+    pub changesets: Vec<PairMember>,
+    pub check: String,
     pub command: Vec<String>,
-    pub passed: bool,
+    /// The check's registered timeout.
+    pub timeout_seconds: u64,
+    pub overlap: PairOverlap,
+    pub merge: PairMerge,
+    /// `PASSED` or `FAILED` when the check ran on a clean merge,
+    /// `MERGE_CONFLICT` when the merge conflicted and the check did not run,
+    /// or `STALE` when the check changed the merged tree while it ran, so its
+    /// result says nothing about the merge. `FAILED` means this check failed
+    /// on this merged tree and no more: it does not say that the two pieces of
+    /// work caused it between them.
+    pub outcome: String,
+    /// Whether the command passed. `None` when it did not run.
+    pub passed: Option<bool>,
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
-    pub fingerprint: String,
-    pub run_at: String,
-}
-
-/// Every Foremerge-executed validation is retained, including results that
-/// could not authoritatively update lifecycle state because the candidate or
-/// worktree changed while the command ran.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationAttempt {
-    pub id: String,
-    pub changeset_id: String,
-    pub command: Vec<String>,
-    pub passed: bool,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub duration_ms: u128,
-    pub expected_fingerprint: String,
-    pub observed_fingerprint: String,
+    /// Whether the result is about the merged tree as Git made it. False only
+    /// for `STALE`. It says nothing about why a check failed.
     pub authoritative: bool,
     pub stale_reason: Option<String>,
-    pub changed_files: Vec<String>,
+    /// The validation exclusion rules in force, and the generated files they
+    /// covered when the check ended. Absent when the check did not run.
+    pub exclusion_ruleset_digest: Option<String>,
     pub excluded_paths: Vec<String>,
-    pub exclusion_ruleset_digest: String,
     pub run_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventChainAudit {
-    pub valid: bool,
-    pub events_verified: usize,
-    pub last_seq: Option<i64>,
-    pub head_hash: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AcceptRequest {
-    #[serde(default)]
-    pub git_ref: Option<String>,
-    #[serde(default)]
-    pub allow_high_conflicts: bool,
-    /// Accept work that Foremerge did not verify, or verified as failing.
-    /// Requires `override_reason`, and the outcome is recorded on the
-    /// ChangeSet rather than being disguised as a passing check.
-    #[serde(default)]
-    pub allow_unverified: bool,
-    #[serde(default)]
-    pub override_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoordinateRequest {
-    pub from_agent_id: String,
-    pub to_agent_id: String,
-    pub message: String,
-    #[serde(default)]
-    pub conflict_id: Option<String>,
-    #[serde(default)]
-    pub changeset_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CoordinationMessage {
-    pub id: String,
-    pub from_agent_id: String,
-    pub to_agent_id: String,
-    pub message: String,
-    pub conflict_id: Option<String>,
-    pub changeset_id: Option<String>,
-    pub status: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResolveConflictRequest {
-    pub agent_id: String,
-    pub resolution: String,
-    pub rationale: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordCommitRequest {
-    pub git_ref: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Event {
-    pub seq: i64,
-    pub event_id: String,
-    pub event_type: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub agent_id: Option<String>,
-    pub payload: Value,
-    pub created_at: String,
-    pub prev_hash: String,
-    pub event_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -998,6 +151,14 @@ pub struct DoctorReport {
     /// break it later, such as a second installation at another version.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Linked-Cloud command delivery health, when run inside a Git repository
+    /// that has been linked with `foremerge cloud login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<crate::cloud::CloudDoctorDiagnostic>,
+    /// Whether a newer release exists. Present only when the doctor run was
+    /// asked to check, because checking is a network request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<crate::upgrade::VersionCheck>,
 }
 
 /// A typed failure inside a doctor report.
@@ -1008,245 +169,106 @@ pub struct DoctorError {
     pub message: String,
 }
 
-/// The most entries `status` lists in any one section or ChangeSet group. The
-/// intent groups share one limit between them.
-///
-/// `status` is the orientation call an agent makes at the start of a session,
-/// so its answer has to fit in that agent's context. Without a bound it grows
-/// with the ledger's whole history: a repository that had run agents for two
-/// months returned 5.5 MB, nearly all of it conflicts between agents that had
-/// long since stopped. Counts are never capped, and every section that leaves
-/// entries out says how many, so nothing disappears without a trace.
-pub const STATUS_LIST_LIMIT: usize = 25;
-
-/// One consistent snapshot answering "what are my agents doing right now".
-/// Produced by `foremerge status`; every section comes from the same read
-/// transaction so the sections cannot disagree with each other. Each list is
-/// capped at [`STATUS_LIST_LIMIT`]; `query_work`, `list_agents` and the
-/// conflict list give the rest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusReport {
-    /// Registered agents whose status is ACTIVE: those still calling
-    /// Foremerge first, oldest first, then silent ones, most recently seen
-    /// first.
-    pub agents: Vec<StatusAgent>,
-    /// ACTIVE agents left out of `agents` by the limit.
-    #[serde(default)]
-    pub agents_omitted: usize,
-    /// ACTIVE agents silent for longer than [`AGENT_STALE_AFTER_SECONDS`],
-    /// listed or not.
-    #[serde(default)]
-    pub stale_agents: usize,
-    /// All intents grouped by lifecycle status in lifecycle order; empty
-    /// groups are omitted. COMMITTED and DISCARDED groups carry the count only.
-    pub intents: Vec<StatusIntentGroup>,
-    /// ACTIVE claims whose lease has not expired, oldest first.
-    pub claims: Vec<StatusClaim>,
-    /// Live claims left out of `claims` by the limit.
-    #[serde(default)]
-    pub claims_omitted: usize,
-    /// OPEN or COORDINATING conflicts that someone can act on: HIGH ones,
-    /// which gate acceptance, and any with an unfinished party whose agent is
-    /// still calling Foremerge or that holds a live claim. HIGH first, then
-    /// most recently detected first.
-    pub conflicts: Vec<StatusConflict>,
-    /// OPEN or COORDINATING conflicts below HIGH where no party is attended:
-    /// each one's agent has gone silent with no live claim, or its work is
-    /// finished. Nobody is there to act on them, so they are counted, not
-    /// listed. They clear when that work is closed with `discard_work`, and
-    /// come back into the list when its agent returns or someone adopts it.
-    #[serde(default)]
-    pub conflicts_on_stopped_work: usize,
-    /// Actionable conflicts left out of `conflicts` by the limit, HIGH ones
-    /// included when there are more of them than the limit.
-    #[serde(default)]
-    pub conflicts_omitted: usize,
-    /// All ChangeSets grouped by status in lifecycle order; empty groups are
-    /// omitted.
-    pub changesets: Vec<StatusChangeSetGroup>,
-    /// The ledger's latest event sequence number, read in the same
-    /// transaction as every section above.
-    #[serde(default)]
-    pub as_of_event: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusAgent {
-    pub id: String,
-    pub name: String,
-    pub model: Option<String>,
-    pub worktree: Option<String>,
-    /// When this agent last called Foremerge.
-    #[serde(default)]
-    pub last_seen_at: String,
-    /// Whether it has been silent for longer than [`AGENT_STALE_AFTER_SECONDS`].
-    /// Registration status alone never expires, so without this a fleet that
-    /// died hours ago still reports as fully active.
-    #[serde(default)]
-    pub stale: bool,
-}
-
-/// How long an agent may be silent before `status` stops calling it active.
-///
-/// Agents go quiet for legitimate reasons: one drafting a long document can
-/// easily run forty minutes between tool calls. Two hours is well beyond that
-/// while still being far short of "yesterday". This marks agents rather than
-/// hiding them, so nothing is ever silently dropped from view.
-pub const AGENT_STALE_AFTER_SECONDS: i64 = 2 * 60 * 60;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusIntentGroup {
-    pub status: String,
-    /// Every intent in this status, listed or not.
-    pub count: usize,
-    /// How many of them are stranded.
-    #[serde(default)]
-    pub stranded: usize,
-    /// At most [`STATUS_LIST_LIMIT`] across all groups together, chosen with
-    /// attended work first (its agent still calling Foremerge, or a live
-    /// claim), in lifecycle order and oldest first, then the rest newest first.
-    /// Empty for COMMITTED and DISCARDED, which are history rather than work.
-    pub intents: Vec<StatusIntent>,
-    /// Intents left out of `intents` by the limit. Zero for COMMITTED and
-    /// DISCARDED, whose members are never listed.
-    #[serde(default)]
-    pub omitted: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusIntent {
-    pub id: String,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub summary: String,
-    /// Set when this intent is open but nothing is holding it: it is in a
-    /// state `foremerge work adopt` accepts, every claim has lapsed and its
-    /// agent has gone silent. The work is not progressing and can be taken
-    /// over. It is the same test adoption applies.
-    #[serde(default)]
-    pub stranded: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusClaim {
-    pub id: String,
-    pub agent_id: String,
-    pub agent_name: String,
-    pub intent_id: String,
-    pub scope: Scope,
-    pub lease_expires_at: String,
-}
-
-/// A durable conflict that still needs coordination, with both parties named
-/// so a human can act without further lookups.
-///
-/// Each party's full scope list is not repeated here: an intent in many
-/// conflicts would carry it into every one of them, which is how most of a
-/// 5.5 MB status answer was made. `scope` is the overlap; `get_intent` has the
-/// rest.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusConflict {
-    pub id: String,
-    pub kind: String,
-    pub severity: String,
-    pub status: String,
-    /// The overlapping scope recorded on the conflict, when one exists.
-    pub scope: Option<Scope>,
-    /// Absent when the conflict has no recorded source intent.
-    pub source_intent_id: Option<String>,
-    pub source_agent_name: Option<String>,
-    pub target_intent_id: String,
-    pub target_agent_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusChangeSetGroup {
-    pub status: String,
-    pub count: usize,
-    /// Populated for non-terminal statuses (PROVISIONAL, VALIDATED, and
-    /// ACCEPTED), newest first; terminal groups carry the count only.
-    pub ids: Vec<String>,
-    /// Ids left out of `ids` by the limit. Zero for terminal groups.
-    #[serde(default)]
-    pub omitted: usize,
-}
-
-pub fn empty_object() -> Value {
-    json!({})
-}
-
 #[cfg(test)]
-mod scope_tests {
+mod scope_kind_docs_tests {
     use super::*;
 
-    #[test]
-    fn a_namespaced_symbol_and_a_bare_one_are_the_same_scope() {
-        // The GPTree dogfood run: two agents named one method two ways and so
-        // never collided.
-        let namespaced = Scope::new(
-            "symbol",
-            "App\\Services\\ConversationContextService::buildContext",
-        );
-        let bare = Scope::new("symbol", "ConversationContextService::buildContext");
-        assert_eq!(namespaced.canonical(), bare.canonical());
-        assert_eq!(
-            bare.canonical(),
-            "symbol:conversationcontextservice::buildcontext"
-        );
+    fn read_repo_file(path: &str) -> String {
+        let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        std::fs::read_to_string(&full)
+            .unwrap_or_else(|error| panic!("read {}: {error}", full.display()))
     }
 
+    /// Agents read the definitions in protocol.md and the skill, and clients
+    /// read the enum in the README and the OpenAPI spec. Each must say the
+    /// same thing as the table the parser checks.
     #[test]
-    fn every_language_separator_is_reduced_to_the_final_name() {
-        for key in [
-            "App\\Services\\Report::render",
-            "app/services/Report::render",
-            "app.services.Report::render",
-            "crate::app::services::Report::render",
-            "Report::render",
+    fn every_published_kind_list_matches_the_definitions() {
+        let protocol = read_repo_file("docs/protocol.md");
+        for (name, definition) in SCOPE_KINDS {
+            let row = format!("| `{name}` | {definition} |");
+            assert!(
+                protocol.contains(&row),
+                "docs/protocol.md must define `{name}` exactly as SCOPE_KINDS does: {row}"
+            );
+        }
+
+        let names = scope_kind_names();
+        let readme = read_repo_file("README.md");
+        assert!(
+            readme.contains(&format!("```text\n{}\n```", names.join(" "))),
+            "README.md must list exactly the scope kinds, in order"
+        );
+
+        // The enum must be the live `enum:` of each schema's `kind` property,
+        // not merely text somewhere in the file, such as a comment.
+        let openapi = read_repo_file("docs/openapi.yaml");
+        let enum_line = format!("enum: [{}]", names.join(", "));
+        for schema in ["Scope", "ScopeClaim"] {
+            let kind_lines = openapi_property_lines(&openapi, schema, "kind");
+            assert!(
+                kind_lines.iter().any(|line| line.trim() == enum_line),
+                "docs/openapi.yaml {schema}.kind must carry `{enum_line}`"
+            );
+        }
+
+        // The tie-break rules are part of the vocabulary: rewording one
+        // changes what a kind names, so each must stay as written in both
+        // the protocol and the skill agents read.
+        for rule in [
+            "- A path is always `file`.",
+            "- `api` is what is called; `contract` is what is sent, received or emitted.",
+            "- `schema` is data at rest; a message in flight is `contract`.",
+            "- An environment variable is `env`, never `config`.",
+            "- The operation is never part of the key.",
         ] {
-            assert_eq!(
-                Scope::new("symbol", key).canonical(),
-                "symbol:report::render",
-                "{key} did not normalize"
+            assert!(
+                protocol.contains(rule),
+                "docs/protocol.md must keep the rule: {rule}"
+            );
+        }
+        let skill = read_repo_file(".codex/skills/foremerge/SKILL.md");
+        for rule in [
+            "- A path is always `file`, test and configuration files included.",
+            "`api` is an entry point that is called",
+            "`contract` is what is sent, received or emitted across a boundary",
+            "`schema` is stored data",
+            "`config` is a setting by its key, `env` an environment variable by its name (never its value), `test` a test by its name.",
+            "- The operation never goes in the key",
+        ] {
+            assert!(skill.contains(rule), "the skill must keep the rule: {rule}");
+        }
+        for name in names {
+            assert!(
+                skill.contains(&format!("`{name}`")),
+                "the skill must say when to use `{name}`"
             );
         }
     }
 
-    #[test]
-    fn a_symbol_without_a_container_keeps_its_own_name() {
-        assert_eq!(
-            Scope::new("symbol", "App\\Services\\Report").canonical(),
-            "symbol:report"
+    /// The lines of one property of one component schema in the OpenAPI
+    /// file, read by indentation: schemas sit at four spaces, their
+    /// properties at eight.
+    fn openapi_property_lines<'a>(spec: &'a str, schema: &str, property: &str) -> Vec<&'a str> {
+        let schema_header = format!("    {schema}:");
+        let property_header = format!("        {property}:");
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let mut lines = spec.lines().skip_while(|line| *line != schema_header);
+        assert!(
+            lines.next().is_some(),
+            "docs/openapi.yaml has no schema {schema}"
         );
-        assert_eq!(Scope::new("symbol", "render").canonical(), "symbol:render");
-    }
-
-    #[test]
-    fn non_symbol_scopes_keep_their_key_verbatim() {
-        // A path or a route is already unambiguous, and truncating it would
-        // merge genuinely different files.
-        assert_eq!(
-            Scope::new("file", "app/Services/Report.php").canonical(),
-            "file:app/services/report.php"
+        let block: Vec<&str> = lines
+            .take_while(|line| line.trim().is_empty() || indent(line) > 4)
+            .collect();
+        let mut property_lines = block.iter().skip_while(|line| **line != property_header);
+        assert!(
+            property_lines.next().is_some(),
+            "docs/openapi.yaml {schema} has no property {property}"
         );
-        assert_eq!(
-            Scope::new("api", "/api/admin/reports/{id}").canonical(),
-            "api:/api/admin/reports/{id}"
-        );
-        assert_ne!(
-            Scope::new("file", "a/Report.php").canonical(),
-            Scope::new("file", "b/Report.php").canonical()
-        );
-    }
-
-    #[test]
-    fn normalization_is_idempotent() {
-        // Canonical forms are stored, so a second pass must not shift them
-        // again or a later migration would keep chasing its own output.
-        for key in ["App\\Services\\Report::render", "Report::render", "render"] {
-            let once = Scope::new("symbol", key).canonical();
-            let stripped = once.strip_prefix("symbol:").unwrap();
-            assert_eq!(Scope::new("symbol", stripped).canonical(), once);
-        }
+        property_lines
+            .take_while(|line| line.trim().is_empty() || indent(line) > 8)
+            .copied()
+            .collect()
     }
 }

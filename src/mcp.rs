@@ -1,9 +1,12 @@
-use crate::Foremerge;
 use crate::model::*;
+use crate::{Foremerge, cloud};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// The newest legacy MCP revision: a session opened by `initialize`.
@@ -90,7 +93,7 @@ Press Ctrl-C to exit.
 
 /// What a server with a working store tells the agent, in the `initialize`
 /// and the `server/discover` result alike.
-const INSTRUCTIONS: &str = "Publish intent and the scopes you will change, declaring what you do to each, before creating or editing any file meant for the repository. publish_intent returns related_work: assess each entry and call record_assessment before changing files. then claim and start work. Claims are advisory. Resolve durable HIGH conflicts, publish a clean ChangeSet, run a trusted named verification check, and accept before ordinary Git integration. Record the landing commit afterward.";
+const INSTRUCTIONS: &str = "Publish intent and the scopes you will change, declaring what you do to each, before creating or editing any file meant for the repository. publish_intent returns related_work: assess each entry and call record_assessment before changing files. then claim and start work. Claims are advisory. Resolve durable HIGH conflicts, publish a clean ChangeSet, run a trusted named verification check, and accept before ordinary Git integration. Record the landing commit afterward. After a context summary or a resumed session, read back your work before editing: query_work with your agent_id and open, get_intent for each, and read_updates.";
 
 /// Why the MCP server is running without its coordination store.
 ///
@@ -109,6 +112,14 @@ pub struct StoreUnavailable {
     /// resolved and so there is no ledger to name.
     database: Option<String>,
     remedy: String,
+    /// Whether the server answering with this tries the store again, which
+    /// [`run_stdio_recovering`] does and [`run_stdio_unavailable`] does not.
+    /// It changes what the instructions and the remedy promise.
+    recovers: bool,
+    /// Set when the store failed to open for a reason that is, or may be,
+    /// Foremerge's own defect rather than the operator's to fix. Boxed, so the
+    /// error every open returns stays small.
+    defect_report: Option<Box<DefectReport>>,
 }
 
 impl StoreUnavailable {
@@ -116,13 +127,33 @@ impl StoreUnavailable {
     /// and `message` its full text.
     pub fn new(code: impl Into<String>, message: impl Into<String>, database: &Path) -> Self {
         let code = code.into();
-        let remedy = remedy(&code);
+        let remedy = remedy(&code, false);
         Self {
             code,
             message: message.into(),
             database: Some(database.display().to_string()),
             remedy,
+            recovers: false,
+            defect_report: None,
         }
+    }
+
+    /// Attach a defect report when `error`, the reason the store could not be
+    /// opened, is Foremerge's own failure. Operator states such as
+    /// `MIGRATION_REQUIRED` and a locked or unreadable ledger get none.
+    pub fn with_defect_report(mut self, error: &anyhow::Error) -> Self {
+        self.defect_report =
+            DefectReport::for_error(ReportSurface::CliCommand, "mcp", error).map(Box::new);
+        // A confirmed defect has one code on every surface.
+        if self
+            .defect_report
+            .as_ref()
+            .is_some_and(|report| report.confirmed())
+        {
+            self.code = INTERNAL_ERROR.to_string();
+            self.remedy = remedy(&self.code, self.recovers);
+        }
+        self
     }
 
     /// No repository was resolved, so there is no ledger to open: `code` is
@@ -136,21 +167,75 @@ impl StoreUnavailable {
             code: code.to_string(),
             message: message.into(),
             database: None,
-            remedy: remedy(code),
+            remedy: remedy(code, false),
+            recovers: false,
+            defect_report: None,
+        }
+    }
+
+    /// The error's typed prefix, such as `NOT_INITIALIZED`, or `ERROR`.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// The full reason, as the server writes it to its stderr log.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The same reason, served by a server that tries the store again.
+    fn recovering(mut self) -> Self {
+        self.recovers = true;
+        self.remedy = remedy(&self.code, true);
+        self
+    }
+
+    /// What a request is told while an attempt to open the store has been
+    /// running for `waited` and has not finished. Nothing has failed yet, so
+    /// repeating the last failure would be stale: the ledger may well exist
+    /// now. An open that outlasts the wait is almost always queued behind
+    /// another process's write lock, so that is what it says.
+    fn still_opening(&self, waited: Duration) -> Self {
+        let seconds = waited.as_secs().max(1);
+        let unit = if seconds == 1 { "second" } else { "seconds" };
+        let message = format!(
+            "an attempt to open the coordination ledger has been waiting for {seconds} {unit}, usually because another process holds its write lock; the server keeps that attempt running and serves every call normally once it opens"
+        );
+        Self {
+            code: "ERROR".to_string(),
+            message,
+            database: self.database.clone(),
+            remedy: remedy("ERROR", true),
+            recovers: true,
+            defect_report: None,
         }
     }
 
     fn instructions(&self) -> String {
         let reason = self.message.trim_end().trim_end_matches('.');
-        match &self.database {
+        // A server that tries again must not tell the agent the error is
+        // permanent: the agent would stop calling, and never see the fix.
+        let (tools, recovery) = if self.recovers {
+            (
+                "Foremerge tools return this error until it does",
+                format!(" {RECOVERY_NOTICE}"),
+            )
+        } else {
+            ("every Foremerge tool returns this error", String::new())
+        };
+        let instructions = match &self.database {
             Some(database) => format!(
-                "Foremerge unavailable: {reason}. The server is running, but it could not open the coordination ledger at {database}, so every Foremerge tool returns this error and this session is not coordinated with other agents. {UNAVAILABLE_GUIDANCE} For the user: {}",
+                "Foremerge unavailable: {reason}. The server is running, but it could not open the coordination ledger at {database}, so {tools} and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
             ),
             None => format!(
-                "Foremerge unavailable: {reason}. The server is running, but it could not resolve a Git repository where it was started, so there is no coordination ledger, every Foremerge tool returns this error, and this session is not coordinated with other agents. {UNAVAILABLE_GUIDANCE} For the user: {}",
+                "Foremerge unavailable: {reason}. The server is running, but it could not resolve a Git repository where it was started, so there is no coordination ledger, {tools}, and this session is not coordinated with other agents.{recovery} {UNAVAILABLE_GUIDANCE} For the user: {}",
                 self.remedy
             ),
+        };
+        match &self.defect_report {
+            Some(report) => format!("{instructions} {}", report.text()),
+            None => instructions,
         }
     }
 
@@ -164,17 +249,18 @@ impl StoreUnavailable {
         if !tool_catalog().iter().any(|tool| tool["name"] == name) {
             return Err((-32602, format!("unknown tool: {name}")));
         }
-        Ok(tool_result(
-            json!({
-                "error": format!("Foremerge unavailable: {}", self.message),
-                "code": self.code,
-                "message": self.message,
-                "database": self.database,
-                "guidance": UNAVAILABLE_GUIDANCE,
-                "remedy": self.remedy,
-            }),
-            true,
-        ))
+        let mut body = json!({
+            "error": format!("Foremerge unavailable: {}", self.message),
+            "code": self.code,
+            "message": self.message,
+            "database": self.database,
+            "guidance": UNAVAILABLE_GUIDANCE,
+            "remedy": self.remedy,
+        });
+        if let Some(report) = &self.defect_report {
+            body["defect_report"] = report.to_json();
+        }
+        Ok(tool_result(body, true))
     }
 }
 
@@ -194,9 +280,25 @@ pub const REPOSITORY_UNREADABLE: &str = "REPOSITORY_UNREADABLE";
 
 const UNAVAILABLE_GUIDANCE: &str = "Tell the user and leave the fix to them: do not delete, move, or edit the ledger, and do not change the MCP client configuration.";
 
+/// What an unavailable server that tries the store again tells the agent, in
+/// the instructions, on top of the reason and the remedy.
+const RECOVERY_NOTICE: &str = "The server tries again when a Foremerge tool is called, at most once a second, so once the cause is fixed the next call is served normally, without a restart.";
+
 /// What the operator does about a store the server could not open.
-fn remedy(code: &str) -> String {
+///
+/// `recovers` says whether this server tries the store again on later calls.
+/// When it does, a fix that leaves the server's own launch alone, such as
+/// `init`, `ledger migrate` or a lock clearing, needs no restart. A fix that
+/// changes where or how the client launches it still does.
+fn remedy(code: &str, recovers: bool) -> String {
     const RELAUNCH: &str = "then restart the client session so it relaunches `foremerge mcp`";
+    // What follows the operator's fix, completing the sentence that names it.
+    let then = if recovers {
+        "; the server tries again on the next Foremerge tool call, so the session needs no restart"
+            .to_string()
+    } else {
+        format!(", {RELAUNCH}")
+    };
     if code == NOT_A_REPOSITORY {
         // Nothing is broken: the client started the server somewhere that is
         // not a repository. Which repository to coordinate is the operator's
@@ -205,28 +307,41 @@ fn remedy(code: &str) -> String {
             "Start the client from inside the repository you want coordinated, or register the server as `foremerge --cwd /absolute/path/to/repository mcp`, {RELAUNCH}. Nothing else is wrong."
         )
     } else if code == GIT_UNAVAILABLE {
-        format!(
-            "Install Git, or make it available on the PATH of the client that starts Foremerge, {RELAUNCH}."
-        )
+        if recovers {
+            // A running process keeps the PATH it was started with, so only
+            // Git installed into a directory already on it is found again.
+            "Install Git, or make it available on the PATH of the client that starts Foremerge. The server looks for Git again on the next Foremerge tool call, but with the PATH it was started with: if the client's PATH had to change, restart the client session so it relaunches `foremerge mcp`.".to_string()
+        } else {
+            format!(
+                "Install Git, or make it available on the PATH of the client that starts Foremerge, {RELAUNCH}."
+            )
+        }
     } else if code == REPOSITORY_UNREADABLE {
         // Git's own error, carried in the message, names the cause: commonly
         // `safe.directory` ownership protection, a gitfile pointing nowhere,
         // or metadata the client's user cannot read.
         format!(
-            "Run `git status` in that directory as the user the client runs as, fix what Git reports there, {RELAUNCH}."
+            "Run `git status` in that directory as the user the client runs as, fix what Git reports there{then}."
         )
     } else if code == "NOT_INITIALIZED" {
         // Initializing a repository is the operator's decision, so the server
         // says what to run rather than running it. A client starting is not
-        // permission to opt a repository into coordination.
+        // permission to opt a repository into coordination, and neither is a
+        // later retry: it only opens a ledger `init` has already created.
         format!(
-            "Run `foremerge init` in this repository if you want its agents coordinated, {RELAUNCH}. Until then Foremerge is inactive here, which is a valid state: nothing else is wrong."
+            "Run `foremerge init` in this repository if you want its agents coordinated{then}. Until then Foremerge is inactive here, which is a valid state: nothing else is wrong."
         )
     } else if code == "MIGRATION_REQUIRED" {
         // Migrating is one way, so it is the operator's step, never the
         // server's: an older client still using the ledger would be locked out.
+        // A retry opens the ledger only once the operator has migrated it.
+        let close = if recovers {
+            "close the sessions still running an older one"
+        } else {
+            "close their sessions"
+        };
         format!(
-            "This server is Foremerge {} and the ledger is at an older schema. Upgrade every client in this repository to this version and close their sessions. Then, in the repository, run `foremerge ledger migrate` to see what it will do and `foremerge ledger migrate --yes` to do it (it backs the ledger up first), {RELAUNCH}.",
+            "This server is Foremerge {} and the ledger is at an older schema. Upgrade every client in this repository to this version and {close}. Then, in the repository, run `foremerge ledger migrate` to see what it will do and `foremerge ledger migrate --yes` to do it (it backs the ledger up first){then}.",
             crate::db::build_label()
         )
     } else if code == "UNSUPPORTED_SCHEMA" {
@@ -237,34 +352,553 @@ fn remedy(code: &str) -> String {
             |_| "foremerge".to_string(),
             |path| path.display().to_string(),
         );
+        // A new binary needs a new process, so upgrading always means a
+        // restart. Setting the ledger aside does not.
+        let reset = if recovers {
+            ", and the server tries the resulting ledger on the next Foremerge tool call, with no restart"
+        } else {
+            ""
+        };
         format!(
-            "This server is {binary} (version {}). Upgrade the binary this client launches to a Foremerge release that supports the ledger's schema, and run `foremerge setup` with it, {RELAUNCH}. If no release supports that schema yet, a development build has migrated this ledger: `foremerge ledger reset` sets it aside and starts a fresh one or restores a backup.",
+            "This server is {binary} (version {}). Upgrade the binary this client launches to a Foremerge release that supports the ledger's schema, and run `foremerge setup` with it, {RELAUNCH}. If no release supports that schema yet, a development build has migrated this ledger: `foremerge ledger reset` sets it aside and starts a fresh one or restores a backup{reset}.",
             env!("CARGO_PKG_VERSION")
         )
     } else {
+        let transient = if recovers {
+            "nothing needs doing: the server opens the ledger once the lock clears"
+        } else {
+            "the restart alone is enough"
+        };
         format!(
-            "Run `foremerge doctor` in the repository to diagnose the ledger and fix the cause, {RELAUNCH}. If the cause was transient, such as another process holding the database lock, the restart alone is enough."
+            "Run `foremerge doctor` in the repository to diagnose the ledger and fix the cause{then}. If the cause was transient, such as another process holding the database lock, {transient}."
         )
     }
 }
 
-/// The state the server answers from.
+/// The code a defect report names. An error that carries no typed code is
+/// reported under it, the name the JSON API already gives such an error.
+pub(crate) const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
+
+/// Where a defect report opens a new issue.
+const ISSUE_TRACKER: &str = "https://github.com/naw103/foremerge/issues/new";
+
+/// What a defect report tells whoever meets a confirmed failure of
+/// Foremerge, agent or person.
+pub(crate) const DEFECT_REPORT_HINT: &str = "This is a defect in Foremerge, not a refusal: tell the user and offer them this prefilled issue link, which holds only the version, error code, command, OS and architecture; do not file it yourself.";
+
+/// What a report tells them about an error nothing anticipated, which may be
+/// Foremerge's or may come from input or a machine state no code names yet.
+pub(crate) const POSSIBLE_DEFECT_HINT: &str = "Foremerge did not expect this error. If the input and the machine look right, it may be a defect in Foremerge: tell the user and offer them this prefilled issue link, which holds only the version, command, OS and architecture; do not file it yourself.";
+
+/// Where a defect was met, which the report names beside the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportSurface {
+    McpTool,
+    CliCommand,
+}
+
+/// How to report a failure that is Foremerge's own, rather than a refusal or
+/// a problem with the machine it runs on.
+///
+/// Agents met such failures, worked around them or stopped, and the defect
+/// never reached the issue tracker. The report is a link, never a request:
+/// nothing leaves the machine unless a person opens it and submits the issue,
+/// and the link holds only the version, the code, the tool or command, and the
+/// OS and architecture. The error message stays out of it, because messages
+/// carry paths, ids, scope keys and summaries from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DefectReport {
+    url: String,
+    /// True for a confirmed failure of Foremerge, reported as
+    /// [`INTERNAL_ERROR`]. False for an error nothing anticipated, which may
+    /// be Foremerge's: the hint says so instead of asserting a defect.
+    confirmed: bool,
+}
+
+impl DefectReport {
+    /// A report for `error`, or `None` when the error is not Foremerge's own
+    /// failure. `command` is the MCP tool or CLI subcommand that failed.
+    pub(crate) fn for_error(
+        surface: ReportSurface,
+        command: &str,
+        error: &anyhow::Error,
+    ) -> Option<Self> {
+        fault(error).map(|fault| Self::new(surface, command, fault == Fault::Confirmed))
+    }
+
+    fn new(surface: ReportSurface, command: &str, confirmed: bool) -> Self {
+        let version = crate::db::build_label();
+        // Callers pass a tool or subcommand name, never input. Anything else is
+        // replaced whole rather than cleaned, so no part of it reaches the link.
+        let named = !command.is_empty()
+            && command.len() <= 64
+            && command.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '_' | '-' | ' ')
+            });
+        let command = if named { command } else { "unknown" };
+        let label = match surface {
+            ReportSurface::McpTool => "MCP tool",
+            ReportSurface::CliCommand => "CLI command",
+        };
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let (title, failed, code) = if confirmed {
+            (
+                format!("{INTERNAL_ERROR} in {command} (Foremerge {version})"),
+                "Foremerge failed with an internal error.",
+                INTERNAL_ERROR,
+            )
+        } else {
+            (
+                format!("Unexpected error in {command} (Foremerge {version})"),
+                "Foremerge failed with an error it did not expect. It may be a defect.",
+                "none",
+            )
+        };
+        let body = format!(
+            "{failed}\n\n\
+             - Version: {version}\n\
+             - Error code: {code}\n\
+             - {label}: {command}\n\
+             - OS and architecture: {os} {arch}\n\n\
+             What were you doing when it happened? This issue is public, so leave out \
+             paths, repository names and anything from your coordination ledger.\n"
+        );
+        Self {
+            url: format!(
+                "{ISSUE_TRACKER}?title={}&body={}",
+                percent_encode(&title),
+                percent_encode(&body)
+            ),
+            confirmed,
+        }
+    }
+
+    /// Whether the failure is confirmed as Foremerge's own.
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    fn hint(&self) -> &'static str {
+        if self.confirmed {
+            DEFECT_REPORT_HINT
+        } else {
+            POSSIBLE_DEFECT_HINT
+        }
+    }
+
+    /// The report as a JSON field value: the hint, the link and whether the
+    /// defect is confirmed.
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "hint": self.hint(), "url": self.url, "confirmed": self.confirmed })
+    }
+
+    /// The report as one line of prose for a log or the MCP instructions.
+    pub(crate) fn text(&self) -> String {
+        format!("{} {}", self.hint(), self.url)
+    }
+}
+
+/// How sure Foremerge is that a failure is its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// An [`INTERNAL_ERROR`], or a statement SQLite refused for a reason that
+    /// is not the database file or the machine.
+    Confirmed,
+    /// An error no code anticipated and no recognized cause explains. It may
+    /// be Foremerge's, or input or a machine state nothing names yet.
+    Possible,
+}
+
+/// Whether `error` is Foremerge's own failure, and how sure that is.
+///
+/// Every refusal and operator state carries a typed code, such as
+/// `INVALID_INPUT` or `MIGRATION_REQUIRED`, and none of them is a defect; only
+/// [`INTERNAL_ERROR`] is. A code counts at any layer of the chain, so context
+/// added around a refusal does not turn it into a defect. A failure whose
+/// cause is the machine (a file or a program that could not be used, a
+/// locked, read-only, full or damaged database, an unreachable daemon) or input
+/// that did not parse is none either. The first layer recognized decides. What
+/// is left is possible, never confirmed: nothing anticipated it, which does not
+/// prove whose it is.
+fn fault(error: &anyhow::Error) -> Option<Fault> {
+    for cause in error.chain() {
+        if let Some(code) = typed_code(&cause.to_string()) {
+            return (code == INTERNAL_ERROR).then_some(Fault::Confirmed);
+        }
+        if let Some(sqlite) = cause.downcast_ref::<rusqlite::Error>() {
+            return (!sqlite_environment(sqlite)).then_some(Fault::Confirmed);
+        }
+        if cause.is::<std::io::Error>()
+            || cause.is::<serde_json::Error>()
+            || cause.is::<reqwest::Error>()
+        {
+            return None;
+        }
+    }
+    Some(Fault::Possible)
+}
+
+/// The typed code an error message starts with, as the CLI and the JSON API
+/// read it: the text before the first colon, when it is all capitals and
+/// underscores.
+fn typed_code(message: &str) -> Option<&str> {
+    message
+        .split_once(':')
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| {
+            !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|character| character.is_ascii_uppercase() || character == '_')
+        })
+}
+
+/// SQLite failures that describe the database file or the machine rather than
+/// a statement Foremerge got wrong: the operator's to fix, not a defect.
+fn sqlite_environment(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _) if matches!(
+            failure.code,
+            ErrorCode::PermissionDenied
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::OutOfMemory
+                | ErrorCode::ReadOnly
+                | ErrorCode::OperationInterrupted
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DatabaseCorrupt
+                | ErrorCode::DiskFull
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+                | ErrorCode::NoLargeFileSupport
+                | ErrorCode::NotADatabase
+        )
+    )
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters, so the
+/// text survives as one query parameter value.
+fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    encoded
+}
+
+/// A failed tool call's result: the error, and for a failure that is or may
+/// be Foremerge's own a defect report, with [`INTERNAL_ERROR`] as the code
+/// when it is confirmed.
+fn tool_error(tool: &str, error: &anyhow::Error) -> Value {
+    let mut body = json!({ "error": format!("{error:#}") });
+    if let Some(report) = DefectReport::for_error(ReportSurface::McpTool, tool, error) {
+        if report.confirmed() {
+            body["code"] = json!(INTERNAL_ERROR);
+        }
+        body["defect_report"] = report.to_json();
+    }
+    body
+}
+
+/// The state one request is answered from.
 #[derive(Clone, Copy)]
 enum Backend<'a> {
     Ready(&'a Foremerge),
+    /// A working store served to one client session over stdio, which also
+    /// remembers how far it has told each agent about updates.
+    Session(&'a Session),
     Unavailable(&'a StoreUnavailable),
 }
 
+/// Opens the store again, exactly as the server tried to at startup.
+type Reopen = Arc<dyn Fn() -> Result<Foremerge, StoreUnavailable> + Send + Sync>;
+
+/// How often an unavailable server tries the store, and how long a request
+/// waits for one try.
+#[derive(Clone, Copy, Debug)]
+struct Pacing {
+    /// The least time from the end of one attempt to the start of the next.
+    interval: Duration,
+    /// The longest a request waits for the attempt it started.
+    wait: Duration,
+}
+
+/// One attempt a second at most, and never more than two seconds of waiting
+/// for one.
+///
+/// An attempt resolves the repository with a few short `git` processes and,
+/// when a ledger exists, opens it, which holds the ledger's write lock for the
+/// length of a schema check. A failure that never clears, a repository that
+/// never runs `foremerge init` above all, therefore costs at most one attempt
+/// a second however fast an agent calls, and nothing while the server is
+/// idle, because only requests start attempts. A second is still shorter than
+/// any fix takes an operator, so the agent's first call after the fix is
+/// served.
+///
+/// A healthy open takes tens of milliseconds, so two seconds is ample for it,
+/// yet it is a fifth of the ten-second busy timeout an attempt queued behind
+/// another process's write lock can run to. Such an attempt keeps running on
+/// its blocking thread after its request gives up, only the request that
+/// started an attempt waits for it, and no attempt starts while one runs. A
+/// lock held for minutes therefore costs one two-second wait per attempt, not
+/// one per call.
+const PACING: Pacing = Pacing {
+    interval: Duration::from_secs(1),
+    wait: Duration::from_secs(2),
+};
+
+/// An attempt to open the store, running on a blocking thread. It yields when
+/// it finished, so a result collected late is not mistaken for a fresh one.
+struct Attempt {
+    started: Instant,
+    handle: tokio::task::JoinHandle<(Instant, Result<Foremerge, StoreUnavailable>)>,
+}
+
+/// An unavailable server's way back to ready.
+struct Recovery {
+    /// The newest failure: the startup one until an attempt fails.
+    failure: StoreUnavailable,
+    /// Shown instead of `failure` while an attempt outlasts the wait.
+    opening: Option<StoreUnavailable>,
+    /// `None` for a server that never tries again.
+    reopen: Option<Reopen>,
+    attempt: Option<Attempt>,
+    /// When the last attempt finished, or the server started.
+    finished_at: Instant,
+    pacing: Pacing,
+}
+
+impl Recovery {
+    fn never(failure: StoreUnavailable) -> Self {
+        Self {
+            failure,
+            opening: None,
+            reopen: None,
+            attempt: None,
+            finished_at: Instant::now(),
+            pacing: PACING,
+        }
+    }
+
+    fn new(failure: StoreUnavailable, reopen: Reopen, pacing: Pacing) -> Self {
+        Self {
+            failure: failure.recovering(),
+            opening: None,
+            reopen: Some(reopen),
+            attempt: None,
+            // The caller has just tried and failed, so the first retry waits
+            // out the interval like any other.
+            finished_at: Instant::now(),
+            pacing,
+        }
+    }
+
+    /// What a request is told while the store stays unavailable.
+    fn reason(&self) -> &StoreUnavailable {
+        self.opening.as_ref().unwrap_or(&self.failure)
+    }
+
+    /// Try the store when the pacing allows, and return it once it opens.
+    async fn try_open(&mut self) -> Option<Foremerge> {
+        let reopen = Arc::clone(self.reopen.as_ref()?);
+        if let Some(attempt) = self.attempt.take() {
+            if !attempt.handle.is_finished() {
+                // An earlier request already waited for this attempt. Waiting
+                // again would make every call as slow as the wait while a lock
+                // is held, and starting another would queue two behind it.
+                self.opening = Some(self.failure.still_opening(attempt.started.elapsed()));
+                self.attempt = Some(attempt);
+                return None;
+            }
+            if let Some(service) = self.settle(attempt.handle.await) {
+                return Some(service);
+            }
+        }
+        if self.finished_at.elapsed() < self.pacing.interval {
+            return None;
+        }
+        let started = Instant::now();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let outcome = reopen();
+            (Instant::now(), outcome)
+        });
+        match tokio::time::timeout(self.pacing.wait, &mut handle).await {
+            Ok(joined) => self.settle(joined),
+            Err(_) => {
+                self.opening = Some(self.failure.still_opening(started.elapsed()));
+                self.attempt = Some(Attempt { started, handle });
+                None
+            }
+        }
+    }
+
+    /// Record how an attempt ended. A failure replaces the reason every later
+    /// request is given, and reaches the server's log when it changed.
+    fn settle(
+        &mut self,
+        joined: Result<(Instant, Result<Foremerge, StoreUnavailable>), tokio::task::JoinError>,
+    ) -> Option<Foremerge> {
+        self.opening = None;
+        let (finished_at, outcome) = joined.unwrap_or_else(|error| {
+            // An attempt that panicked is Foremerge's own failure.
+            let panicked = error.is_panic();
+            let stopped = StoreUnavailable {
+                code: if panicked { INTERNAL_ERROR } else { "ERROR" }.to_string(),
+                message: format!("the attempt to open the coordination ledger stopped: {error}"),
+                database: self.failure.database.clone(),
+                remedy: String::new(),
+                recovers: false,
+                defect_report: panicked
+                    .then(|| Box::new(DefectReport::new(ReportSurface::CliCommand, "mcp", true))),
+            };
+            (Instant::now(), Err(stopped))
+        });
+        self.finished_at = finished_at;
+        match outcome {
+            Ok(service) => Some(service),
+            Err(failure) => {
+                let failure = failure.recovering();
+                if failure.code != self.failure.code || failure.message != self.failure.message {
+                    log(format_args!("error: {}", failure.message));
+                }
+                self.failure = failure;
+                None
+            }
+        }
+    }
+}
+
+/// One stdio server process serves one client session, so what it has
+/// already told each agent can live in the process.
+struct Session {
+    service: Foremerge,
+    /// The next_cursor of the last updates shown to each agent, by agent id.
+    told: Mutex<HashMap<String, String>>,
+}
+
+impl Session {
+    fn new(service: Foremerge) -> Self {
+        Self {
+            service,
+            told: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Write one line to the server's log, its stderr, which clients keep beside
+/// the session. `eprintln!` panics when the write fails, and a client that
+/// closed the pipe mid-session must cost the line, not the server.
+fn log(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// What the server answers from, owned by the loop that reads stdin.
+///
+/// It only ever moves from unavailable to ready. A ready server never reopens:
+/// a ledger replaced or migrated under it is refused by every call with
+/// `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA`, because reopening would quietly
+/// move the session onto a different ledger.
+enum State {
+    Ready(Session),
+    Unavailable(Box<Recovery>),
+}
+
+impl State {
+    /// Before answering `message`, give an unavailable store another try if
+    /// the answer depends on it, and become ready if it opens.
+    async fn prepare(&mut self, message: &Value) {
+        let Self::Unavailable(recovery) = self else {
+            return;
+        };
+        if !reads_store(message) {
+            return;
+        }
+        let Some(service) = recovery.try_open().await else {
+            return;
+        };
+        log(format_args!(
+            "foremerge mcp: opened the coordination ledger at {}; serving every call normally",
+            service.store().path().display()
+        ));
+        *self = Self::Ready(Session::new(service));
+    }
+
+    fn backend(&self) -> Backend<'_> {
+        match self {
+            Self::Ready(session) => Backend::Session(session),
+            Self::Unavailable(recovery) => Backend::Unavailable(recovery.reason()),
+        }
+    }
+}
+
+/// Whether answering `message` depends on the store: a tool call, or the
+/// instructions `initialize` and `server/discover` carry. Only these make an
+/// unavailable server try the store again. The catalog, `ping` and
+/// notifications read the same either way.
+fn reads_store(message: &Value) -> bool {
+    let reads = |entry: &Value| {
+        entry.get("id").is_some()
+            && matches!(
+                entry.get("method").and_then(Value::as_str),
+                Some("tools/call" | "initialize" | "server/discover")
+            )
+    };
+    match message {
+        Value::Array(batch) => batch.iter().any(reads),
+        message => reads(message),
+    }
+}
+
 pub async fn run_stdio(service: Foremerge) -> anyhow::Result<()> {
-    serve_stdio(Backend::Ready(&service)).await
+    serve_stdio(State::Ready(Session::new(service))).await
 }
 
 /// Serve MCP without a store, so the client can still tell the agent why.
+///
+/// This server never tries the store again: every tool call returns the same
+/// reason until the client relaunches it. `foremerge mcp` serves with
+/// [`run_stdio_recovering`] instead.
 pub async fn run_stdio_unavailable(unavailable: StoreUnavailable) -> anyhow::Result<()> {
-    serve_stdio(Backend::Unavailable(&unavailable)).await
+    serve_stdio(State::Unavailable(Box::new(Recovery::never(unavailable)))).await
 }
 
-async fn serve_stdio(backend: Backend<'_>) -> anyhow::Result<()> {
+/// Serve MCP without a store, and keep trying to open it.
+///
+/// A lock held past the busy timeout at startup, or an operator's fix such as
+/// `foremerge init` or `foremerge ledger migrate --yes`, used to need the
+/// client to relaunch the server. Now, while the store is unavailable, a
+/// request whose answer depends on it calls `reopen`, which must repeat what
+/// the caller tried at startup, and the first success makes the server ready
+/// for that request and every later one, exactly as if it had started ready.
+/// A failure is answered with its own reason rather than the startup one.
+/// Attempts start at most once a second, only one runs at a time, and a
+/// request waits at most two seconds for the one it started.
+///
+/// `reopen` runs again and again, so it must leave nothing behind when it
+/// fails: it must not create a ledger the operator has not initialized, nor
+/// migrate one.
+pub async fn run_stdio_recovering<F>(unavailable: StoreUnavailable, reopen: F) -> anyhow::Result<()>
+where
+    F: Fn() -> Result<Foremerge, StoreUnavailable> + Send + Sync + 'static,
+{
+    let recovery = Recovery::new(unavailable, Arc::new(reopen), PACING);
+    serve_stdio(State::Unavailable(Box::new(recovery))).await
+}
+
+async fn serve_stdio(mut state: State) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
     // A terminal on stdin means a person is here, not a client. Real clients
     // get byte-identical behaviour because their stdin is a pipe.
@@ -279,7 +913,10 @@ async fn serve_stdio(backend: Backend<'_>) -> anyhow::Result<()> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => dispatch(backend, message).await,
+            Ok(message) => {
+                state.prepare(&message).await;
+                dispatch(state.backend(), message).await
+            }
             Err(error) => {
                 if interactive {
                     eprintln!("\n{}", interactive_parse_hint(line.trim()));
@@ -589,7 +1226,10 @@ async fn respond(backend: Backend<'_>, message: Value) -> Option<Value> {
             "cacheScope": "public"
         })),
         (_, "tools/call") => match backend {
-            Backend::Ready(service) => call_tool(service, params).await,
+            Backend::Ready(service) => call_tool(service, params, None).await,
+            Backend::Session(session) => {
+                call_tool(&session.service, params, Some(&session.told)).await
+            }
             Backend::Unavailable(unavailable) => unavailable.tool_call(&params),
         },
         // `initialize`, `notifications/initialized` and `ping` do not exist in
@@ -628,7 +1268,7 @@ fn capabilities() -> Value {
 
 fn instructions(backend: Backend<'_>) -> String {
     match backend {
-        Backend::Ready(_) => INSTRUCTIONS.to_string(),
+        Backend::Ready(_) | Backend::Session(_) => INSTRUCTIONS.to_string(),
         Backend::Unavailable(unavailable) => unavailable.instructions(),
     }
 }
@@ -641,7 +1281,7 @@ fn instructions(backend: Backend<'_>) -> String {
 /// after the fix.
 fn discover(backend: Backend<'_>) -> Value {
     let ttl_ms = match backend {
-        Backend::Ready(_) => CATALOG_TTL_MS,
+        Backend::Ready(_) | Backend::Session(_) => CATALOG_TTL_MS,
         Backend::Unavailable(_) => 0,
     };
     json!({
@@ -671,6 +1311,25 @@ struct ResolveConflictToolRequest {
     agent_id: String,
     resolution: String,
     rationale: String,
+    #[serde(default)]
+    coordination_message_ids: Vec<String>,
+    #[serde(default)]
+    approval_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveConflictResolutionToolRequest {
+    conflict_id: String,
+    agent_id: String,
+    resolution: String,
+    rationale: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListConflictApprovalsToolRequest {
+    conflict_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -687,6 +1346,15 @@ struct AcceptChangeSetToolRequest {
     allow_unverified: bool,
     #[serde(default)]
     override_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptWorkToolRequest {
+    agent_id: String,
+    intent_id: String,
+    reason: String,
+    #[serde(default)]
+    allow_published_changeset: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,7 +1377,39 @@ struct IdToolRequest {
     id: String,
 }
 
-async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, String)> {
+#[derive(Debug, Deserialize)]
+struct MarkWaitingToolRequest {
+    agent_id: String,
+    intent_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default = "waiting_by_default")]
+    waiting: bool,
+}
+
+fn waiting_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadUpdatesToolRequest {
+    agent_id: String,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Updates attached to an ordinary tool result: few enough to read at a
+/// glance, with a pointer to read_updates for the rest.
+const ATTACHED_UPDATES_LIMIT: usize = 10;
+
+async fn call_tool(
+    service: &Foremerge,
+    params: Value,
+    told: Option<&Mutex<HashMap<String, String>>>,
+) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -718,29 +1418,90 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // The agent a call acts for, whose updates ride along with its result.
+    // read_updates is the read itself, so nothing rides along with it, and
+    // the agent query_work names is a filter, often someone else: telling the
+    // caller that agent's updates would also mark them as told.
+    let named_agent = arguments["agent_id"]
+        .as_str()
+        .or_else(|| arguments["from_agent_id"].as_str())
+        .map(str::to_string);
+    let (acting_agent, read_updates_agent) = match name {
+        "read_updates" => (None, named_agent),
+        "query_work" => (None, None),
+        _ => (named_agent, None),
+    };
     let outcome: anyhow::Result<Value> = match name {
-        "register_agent" => {
+        "approve_conflict_resolution" => {
+            let service = service.clone();
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<ApproveConflictResolutionToolRequest>(
+                    "approve_conflict_resolution",
+                    arguments,
+                )
+                .and_then(|request| {
+                    service.approve_conflict_resolution_publish_through(
+                        &request.conflict_id,
+                        ResolveConflictRequest {
+                            agent_id: request.agent_id,
+                            resolution: request.resolution,
+                            rationale: request.rationale,
+                        },
+                    )
+                })
+            })
+            .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
+        }
+        "list_conflict_approvals" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RegisterAgentRequest>(arguments)
-                    .and_then(|request| service.register_agent(request))
+                parse::<ListConflictApprovalsToolRequest>("list_conflict_approvals", arguments)
+                    .and_then(|request| service.conflict_resolution_approvals(&request.conflict_id))
                     .and_then(to_value)
             })
             .await
         }
-        "publish_intent" => {
+        "register_agent" => {
             let service = service.clone();
-            mcp_blocking(move || {
-                parse::<PublishIntentRequest>(arguments)
-                    .and_then(|request| service.publish_intent(request))
-                    .and_then(to_value)
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<RegisterAgentRequest>("register_agent", arguments)
+                    .and_then(|request| service.register_agent_publish_through(request))
             })
             .await
+            {
+                Ok(attempt) => {
+                    let local_reference = format!("agent {}", attempt.local.agent.id);
+                    cloud::complete_mutation_attempt(&store, attempt, &local_reference).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+        "publish_intent" => {
+            let service = service.clone();
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<PublishIntentRequest>("publish_intent", arguments)
+                    .and_then(|request| service.publish_intent_publish_through(request))
+            })
+            .await
+            {
+                Ok(attempt) => {
+                    let local_reference = format!("intent {}", attempt.local.intent.id);
+                    cloud::complete_mutation_attempt(&store, attempt, &local_reference).await
+                }
+                Err(error) => Err(error),
+            }
         }
         "record_assessment" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RecordAssessmentRequest>(arguments)
+                parse::<RecordAssessmentRequest>("record_assessment", arguments)
                     .and_then(|request| service.record_assessment(request))
                     .and_then(to_value)
             })
@@ -749,7 +1510,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "claim_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<ClaimWorkRequest>(arguments)
+                parse::<ClaimWorkRequest>("claim_work", arguments)
                     .and_then(|request| service.claim_work(request))
                     .and_then(to_value)
             })
@@ -758,7 +1519,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "query_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<WorkQuery>(arguments)
+                parse::<WorkQuery>("query_work", arguments)
                     .and_then(|request| service.query_work(request))
                     .and_then(to_value)
             })
@@ -767,7 +1528,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "check_conflicts" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<ConflictCheckRequest>(arguments)
+                parse::<ConflictCheckRequest>("check_conflicts", arguments)
                     .and_then(|request| service.check_conflicts(request))
                     .and_then(to_value)
             })
@@ -776,7 +1537,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "publish_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<PublishChangeSetRequest>(arguments)
+                parse::<PublishChangeSetRequest>("publish_changeset", arguments)
                     .and_then(|request| service.publish_changeset(request))
                     .and_then(to_value)
             })
@@ -784,56 +1545,71 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
         "coordinate_with_agent" => {
             let service = service.clone();
-            mcp_blocking(move || {
-                parse::<CoordinateRequest>(arguments)
-                    .and_then(|request| service.coordinate_with_agent(request))
-                    .and_then(to_value)
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<CoordinateRequest>("coordinate_with_agent", arguments)
+                    .and_then(|request| service.coordinate_with_agent_publish_through(request))
             })
             .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
         }
         "start_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<StartWorkToolRequest>(arguments)
+                parse::<StartWorkToolRequest>("start_work", arguments)
                     .and_then(|request| service.start_work(&request.agent_id, &request.intent_id))
                     .and_then(to_value)
             })
             .await
         }
-        "run_verification" => match parse::<RunVerificationToolRequest>(arguments) {
-            Ok(request) => service
-                .validate_changeset_with_check(
-                    &request.changeset_id,
-                    CheckValidationRequest {
-                        check: request.check,
-                    },
-                )
-                .await
-                .and_then(to_value),
-            Err(error) => Err(error),
-        },
+        "run_verification" => {
+            match parse::<RunVerificationToolRequest>("run_verification", arguments) {
+                Ok(request) => service
+                    .validate_changeset_with_check(
+                        &request.changeset_id,
+                        CheckValidationRequest {
+                            check: request.check,
+                        },
+                    )
+                    .await
+                    .and_then(to_value),
+                Err(error) => Err(error),
+            }
+        }
         "resolve_conflict" => {
             let service = service.clone();
-            mcp_blocking(move || {
-                parse::<ResolveConflictToolRequest>(arguments)
-                    .and_then(|request| {
-                        service.resolve_conflict_as_party(
+            let store = service.store().clone();
+            match mcp_blocking(move || {
+                parse::<ResolveConflictToolRequest>("resolve_conflict", arguments).and_then(
+                    |request| {
+                        // Over MCP only a party may resolve, as in 1.0.
+                        service.resolve_conflict_publish_through(
                             &request.conflict_id,
                             ResolveConflictRequest {
                                 agent_id: request.agent_id,
                                 resolution: request.resolution,
                                 rationale: request.rationale,
                             },
+                            request.coordination_message_ids,
+                            request.approval_ids,
+                            true,
                         )
-                    })
-                    .and_then(to_value)
+                    },
+                )
             })
             .await
+            {
+                Ok(attempt) => cloud::complete_routed_mutation(&store, attempt).await,
+                Err(error) => Err(error),
+            }
         }
         "accept_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<AcceptChangeSetToolRequest>(arguments)
+                parse::<AcceptChangeSetToolRequest>("accept_changeset", arguments)
                     .and_then(|request| {
                         if request.allow_high_conflicts
                             || request.allow_unverified
@@ -861,10 +1637,26 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
             })
             .await
         }
+        "adopt_work" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<AdoptWorkToolRequest>("adopt_work", arguments)
+                    .and_then(|request| {
+                        service.adopt_intent(
+                            &request.agent_id,
+                            &request.intent_id,
+                            &request.reason,
+                            request.allow_published_changeset,
+                        )
+                    })
+                    .and_then(to_value)
+            })
+            .await
+        }
         "discard_work" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<DiscardWorkToolRequest>(arguments)
+                parse::<DiscardWorkToolRequest>("discard_work", arguments)
                     .and_then(|request| match request.landed_ref.as_deref() {
                         Some(landed_ref) => service.close_landed_work(
                             &request.agent_id,
@@ -885,7 +1677,7 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "record_commit" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<RecordCommitToolRequest>(arguments)
+                parse::<RecordCommitToolRequest>("record_commit", arguments)
                     .and_then(|request| {
                         service.record_commit(&request.changeset_id, &request.git_ref)
                     })
@@ -897,10 +1689,29 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
             let service = service.clone();
             mcp_blocking(move || service.list_agents().and_then(to_value)).await
         }
+        "mark_waiting" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<MarkWaitingToolRequest>("mark_waiting", arguments)
+                    .and_then(|request| {
+                        if request.waiting {
+                            service.mark_waiting(
+                                &request.agent_id,
+                                &request.intent_id,
+                                request.reason.as_deref().unwrap_or_default(),
+                            )
+                        } else {
+                            service.resume_work(&request.agent_id, &request.intent_id)
+                        }
+                    })
+                    .and_then(to_value)
+            })
+            .await
+        }
         "get_intent" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<IdToolRequest>(arguments)
+                parse::<IdToolRequest>("get_intent", arguments)
                     .and_then(|request| service.show_intent(&request.id))
                     .and_then(to_value)
             })
@@ -909,11 +1720,30 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         "get_changeset" => {
             let service = service.clone();
             mcp_blocking(move || {
-                parse::<IdToolRequest>(arguments)
+                parse::<IdToolRequest>("get_changeset", arguments)
                     .and_then(|request| service.get_changeset(&request.id))
                     .and_then(to_value)
             })
             .await
+        }
+        "read_updates" => {
+            let service = service.clone();
+            mcp_blocking(move || {
+                parse::<ReadUpdatesToolRequest>("read_updates", arguments).and_then(|request| {
+                    service.read_updates(
+                        std::slice::from_ref(&request.agent_id),
+                        request.after.as_deref(),
+                        request.limit.unwrap_or(crate::updates::DEFAULT_LIMIT),
+                    )
+                })
+            })
+            .await
+            .and_then(|updates| {
+                if let (Some(told), Some(agent)) = (told, read_updates_agent) {
+                    remember_told(told, &agent, &updates.next_cursor);
+                }
+                to_value(updates)
+            })
         }
         "status" => {
             let service = service.clone();
@@ -921,10 +1751,105 @@ async fn call_tool(service: &Foremerge, params: Value) -> Result<Value, (i64, St
         }
         _ => return Err((-32602, format!("unknown tool: {name}"))),
     };
-    match outcome {
-        Ok(value) => Ok(tool_result(value, false)),
-        Err(error) => Ok(tool_result(json!({ "error": format!("{error:#}") }), true)),
+    let mut result = match outcome {
+        Ok(value) => {
+            #[cfg(test)]
+            crate::schemas::check_tool_result(name, &value);
+            let subject = acting_agent.or_else(|| {
+                (name == "register_agent")
+                    .then(|| value["id"].as_str().map(str::to_string))
+                    .flatten()
+            });
+            let mut result = tool_result(value, false);
+            if let (Some(told), Some(agent)) = (told, subject) {
+                if let Some(text) = attached_updates(service, told, &agent).await {
+                    if let Some(content) = result["content"].as_array_mut() {
+                        content.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+            }
+            result
+        }
+        Err(error) => tool_result(tool_error(name, &error), true),
+    };
+    // A Cloud-linked repository whose sync needs a person says so on every
+    // tool result; an unlinked one adds nothing.
+    if let Ok(Some(attention)) = crate::cloud_watch::attention(service) {
+        if let Some(content) = result["content"].as_array_mut() {
+            content.push(json!({ "type": "text", "text": attention.to_string() }));
+        }
     }
+    Ok(result)
+}
+
+/// Record that `agent` has now been told everything up to `cursor`, unless it
+/// had already been told more.
+fn remember_told(told: &Mutex<HashMap<String, String>>, agent: &str, cursor: &str) {
+    let Ok(mut told) = told.lock() else { return };
+    let newer = match told.get(agent) {
+        Some(previous) => match (
+            crate::updates::Position::decode(previous),
+            crate::updates::Position::decode(cursor),
+        ) {
+            (Ok(previous), Ok(next)) => next.is_past(&previous),
+            _ => true,
+        },
+        None => true,
+    };
+    if newer {
+        told.insert(agent.to_string(), cursor.to_string());
+    }
+}
+
+/// What changed for `agent`'s open work since this session last told it, as
+/// a second text block for the tool result, or None when nothing did. The
+/// first call for an agent reads from its registration. Any failure here is
+/// swallowed: these updates ride along with a call that already succeeded.
+async fn attached_updates(
+    service: &Foremerge,
+    told: &Mutex<HashMap<String, String>>,
+    agent: &str,
+) -> Option<String> {
+    let after = told.lock().ok()?.get(agent).cloned();
+    let service = service.clone();
+    let reader = agent.to_string();
+    let updates = mcp_blocking(move || {
+        service.read_updates(
+            std::slice::from_ref(&reader),
+            after.as_deref(),
+            ATTACHED_UPDATES_LIMIT,
+        )
+    })
+    .await
+    .ok()?;
+    remember_told(told, agent, &updates.next_cursor);
+    if updates.entries.is_empty() {
+        // Nothing yet is not nothing: what is still unread may be a HIGH
+        // conflict or a message, so the agent has to hear that it is there.
+        return updates.more.then(|| {
+            format!(
+                "Foremerge has more updates for {agent} than this call read, and they may include a HIGH conflict or a message. Before editing further, call read_updates with after {} until more is false.",
+                updates.next_cursor
+            )
+        });
+    }
+    let mut text = format!("Foremerge updates for {agent} since your last Foremerge call:");
+    for entry in &updates.entries {
+        text.push_str("\n- ");
+        text.push_str(&entry.summary);
+        if let Some(words) = &entry.text {
+            let words: String = words.chars().take(300).collect();
+            text.push_str(&format!(" \"{words}\""));
+        }
+    }
+    if updates.more {
+        text.push_str(&format!(
+            "\nMore: call read_updates with after {}.",
+            updates.next_cursor
+        ));
+    }
+    text.push_str("\nAct on HIGH conflicts and messages before editing further.");
+    Some(text)
 }
 
 async fn mcp_blocking<T, F>(operation: F) -> anyhow::Result<T>
@@ -934,11 +1859,277 @@ where
 {
     tokio::task::spawn_blocking(operation)
         .await
-        .map_err(|error| anyhow::anyhow!("blocking coordinator operation failed: {error}"))?
+        .map_err(|error| {
+            if error.is_panic() {
+                anyhow::anyhow!("INTERNAL_ERROR: blocking coordinator operation panicked: {error}")
+            } else {
+                anyhow::anyhow!("blocking coordinator operation failed: {error}")
+            }
+        })?
 }
 
-fn parse<T: serde::de::DeserializeOwned>(value: Value) -> anyhow::Result<T> {
-    serde_json::from_value(value).map_err(Into::into)
+/// Deserializes a tool's arguments, and when they are refused, says what to
+/// send instead.
+///
+/// Serde alone decides whether the call is accepted, so validation is exactly
+/// as strict as the request types make it. Only a refusal is explained, from
+/// the tool's advertised schema: a bare "missing field `action`" left agents
+/// that had lost the schema to a context summary guessing again.
+fn parse<T: serde::de::DeserializeOwned>(tool: &str, value: Value) -> anyhow::Result<T> {
+    T::deserialize(&value).map_err(|error| anyhow::anyhow!(argument_error(tool, &value, &error)))
+}
+
+/// The INVALID_INPUT message for arguments that did not deserialize: the
+/// tool, each field that is missing, invalid or of the wrong type, what it
+/// takes, and a hint to load the schema rather than guess again.
+fn argument_error(tool: &str, arguments: &Value, error: &serde_json::Error) -> String {
+    let schema = tool_catalog()
+        .into_iter()
+        .find(|definition| definition["name"] == tool)
+        .map(|definition| definition["inputSchema"].clone());
+    let problems = schema
+        .as_ref()
+        .map(|schema| {
+            let mut problems = Vec::new();
+            argument_problems(schema, arguments, "", &mut problems);
+            problems
+        })
+        .unwrap_or_default();
+    let detail = if problems.is_empty() {
+        error.to_string()
+    } else {
+        problems.join("; ")
+    };
+    format!(
+        "INVALID_INPUT: {tool} arguments rejected: {detail}. Load the {tool} tool schema again \
+         (tools/list, or your client's tool search) and send every required field; \
+         after a context summary, do not guess the arguments."
+    )
+}
+
+/// Walks `value` against the subset of JSON Schema the catalog uses and
+/// describes each departure serde would refuse: a missing required field, a
+/// value outside an enum, or a value of the wrong type. Fields the schema does
+/// not know are mentioned as well, since a misnamed field is the usual reason
+/// a required one is missing.
+fn argument_problems(schema: &Value, value: &Value, path: &str, problems: &mut Vec<String>) {
+    let expected = schema.get("type").and_then(Value::as_str);
+    if expected.is_some_and(|expected| !has_json_type(value, expected)) {
+        problems.push(format!(
+            "`{path}` must be {}, not {}",
+            describe_shape(schema),
+            json_type_name(value)
+        ));
+        return;
+    }
+    let allowed = schema.get("enum").and_then(Value::as_array);
+    if allowed.is_some_and(|allowed| !allowed.contains(value)) {
+        problems.push(format!(
+            "`{path}` is {value}, which is not {}",
+            describe_shape(schema)
+        ));
+        return;
+    }
+    match value {
+        Value::Object(object) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            for field in required {
+                if !object.contains_key(field) {
+                    let field_schema = properties.and_then(|properties| properties.get(field));
+                    problems.push(missing_field(&join_path(path, field), field_schema));
+                }
+            }
+            let Some(properties) = properties else {
+                return;
+            };
+            let mut unknown = Vec::new();
+            for (field, field_value) in object {
+                match properties.get(field) {
+                    Some(field_schema) => argument_problems(
+                        field_schema,
+                        field_value,
+                        &join_path(path, field),
+                        problems,
+                    ),
+                    None => unknown.push(format!("`{}`", join_path(path, field))),
+                }
+            }
+            if !unknown.is_empty() && !problems.is_empty() {
+                let known: Vec<&str> = properties.keys().map(String::as_str).collect();
+                problems.push(format!(
+                    "{} {} not in the schema, which takes {}",
+                    unknown.join(", "),
+                    if unknown.len() == 1 { "is" } else { "are" },
+                    known.join(", ")
+                ));
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    argument_problems(item_schema, item, &format!("{path}[{index}]"), problems);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn missing_field(path: &str, schema: Option<&Value>) -> String {
+    let Some(schema) = schema else {
+        return format!("missing required field `{path}`");
+    };
+    let mut message = format!(
+        "missing required field `{path}`, {}",
+        describe_shape(schema)
+    );
+    if matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("array" | "object")
+    ) {
+        message.push_str(&format!(", for example {}", example_value(schema)));
+    }
+    if let Some(description) = schema.get("description").and_then(Value::as_str) {
+        message.push_str(&format!(" ({})", description.trim_end_matches('.')));
+    }
+    message
+}
+
+fn join_path(path: &str, field: &str) -> String {
+    if path.is_empty() {
+        field.to_string()
+    } else {
+        format!("{path}.{field}")
+    }
+}
+
+fn has_json_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(number) if number.is_f64() => "a fractional number",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// What a schema accepts, in words, for example `one of "proceeding",
+/// "rescoping"` or `an array of at least 1, each an object with kind (...) and
+/// key (a string)`.
+fn describe_shape(schema: &Value) -> String {
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        let allowed: Vec<String> = allowed.iter().map(Value::to_string).collect();
+        return format!("one of {}", allowed.join(", "));
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => "a string".to_string(),
+        Some("boolean") => "true or false".to_string(),
+        Some("integer") => {
+            let minimum = schema.get("minimum").and_then(Value::as_i64);
+            let maximum = schema.get("maximum").and_then(Value::as_i64);
+            match (minimum, maximum) {
+                (Some(minimum), Some(maximum)) => {
+                    format!("an integer from {minimum} to {maximum}")
+                }
+                _ => "an integer".to_string(),
+            }
+        }
+        Some("array") => {
+            let item = schema
+                .get("items")
+                .map(describe_shape)
+                .unwrap_or_else(|| "values".to_string());
+            match schema.get("minItems").and_then(Value::as_u64) {
+                Some(minimum) if minimum > 0 => {
+                    format!("an array of at least {minimum}, each {item}")
+                }
+                _ => format!("an array, each item {item}"),
+            }
+        }
+        Some("object") => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let required: Vec<String> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|field| {
+                    let shape = properties
+                        .and_then(|properties| properties.get(field))
+                        .map(describe_shape)
+                        .unwrap_or_else(|| "a value".to_string());
+                    format!("{field} ({shape})")
+                })
+                .collect();
+            match required.as_slice() {
+                [] => "an object".to_string(),
+                [only] => format!("an object with {only}"),
+                [rest @ .., last] => format!("an object with {} and {last}", rest.join(", ")),
+            }
+        }
+        _ => "a value".to_string(),
+    }
+}
+
+/// A minimal value the schema accepts, holding only required fields: the
+/// first allowed value of an enum, "..." for free text.
+fn example_value(schema: &Value) -> Value {
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|allowed| allowed.first())
+    {
+        return first.clone();
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let mut example = serde_json::Map::new();
+            for field in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let value = properties
+                    .and_then(|properties| properties.get(field))
+                    .map(example_value)
+                    .unwrap_or(Value::Null);
+                example.insert(field.to_string(), value);
+            }
+            Value::Object(example)
+        }
+        Some("array") => json!([schema
+            .get("items")
+            .map(example_value)
+            .unwrap_or(Value::Null)]),
+        Some("integer") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+        Some("boolean") => json!(false),
+        _ => json!("..."),
+    }
 }
 
 fn to_value<T: serde::Serialize>(value: T) -> anyhow::Result<Value> {
@@ -1003,7 +2194,7 @@ fn scope_claim_schema() -> Value {
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["symbol", "api", "schema", "config", "infra", "test", "migration", "env", "file", "component", "contract", "domain"],
+                "enum": scope_kind_names(),
                 "description": SCOPE_KIND_DESCRIPTION
             },
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION },
@@ -1018,7 +2209,7 @@ fn scope_claim_schema() -> Value {
     })
 }
 
-const SCOPE_KIND_DESCRIPTION: &str = "What sort of thing the scope names: a code symbol, an API route, a data schema, a config key, infrastructure, a test, a migration, an environment variable, a file path, a component, a contract, or a broader domain.";
+const SCOPE_KIND_DESCRIPTION: &str = "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change.";
 const SCOPE_KEY_DESCRIPTION: &str = "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive.";
 
 fn scope_schema() -> Value {
@@ -1027,7 +2218,7 @@ fn scope_schema() -> Value {
         "properties": {
             "kind": {
                 "type": "string",
-                "enum": ["symbol", "api", "schema", "config", "infra", "test", "migration", "env", "file", "component", "contract", "domain"],
+                "enum": scope_kind_names(),
                 "description": SCOPE_KIND_DESCRIPTION
             },
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION }
@@ -1080,7 +2271,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "accept_changeset",
             "Accept a validated ChangeSet",
-            "Accept a ChangeSet as done so other agents may build on it. Use this after run_verification passes; use record_commit later, once the work has actually landed on the target branch. Foremerge re-checks every gate before accepting: the worktree must be clean and unchanged since publication, verification must have passed (unless the repository's policy is advisory and nothing was verified), no HIGH conflict on the intent may be OPEN or COORDINATING (resolve_conflict clears an agreed one, and discard_work dismisses the conflicts of work you drop), and every intent in the ChangeSet's dependencies must already be accepted, with its accepted commit, or once committed its recorded integration commit, in this commit's history. On success it marks the ChangeSet and intent ACCEPTED, pins the commit as accepted_commit, writes refs/foremerge/accepted/<changeset_id>, and returns the updated ChangeSet. A failed gate returns an error naming it (CHECK_FAILED, BLOCKING_CONFLICT, UNSATISFIED_DEPENDENCY, STALE_CHANGESET, INVALID_TRANSITION) and changes nothing. Overriding a gate is an operator action on the CLI or HTTP API and is refused over MCP, so ask a human when a gate should be bypassed.",
+            "Accept a ChangeSet as done so other agents may build on it. Use this after run_verification passes; use record_commit later, once the work has actually landed on the target branch. Foremerge re-checks every gate before accepting: the worktree must be clean and unchanged since publication, verification must have passed (unless the repository's policy is advisory and nothing was verified), no HIGH conflict on the intent may be OPEN or COORDINATING (resolve_conflict clears an agreed one, and discard_work dismisses the conflicts of work you drop), and every intent in the ChangeSet's dependencies must already be accepted, with its accepted commit, or once committed its recorded integration commit, in this commit's history. On success it marks the ChangeSet and intent ACCEPTED, pins the commit as accepted_commit, writes refs/foremerge/accepted/<changeset_id>, and returns the updated ChangeSet. Accepting past a conflict whose other intent you have not assessed is recorded the same way start_work records it. A failed gate returns an error naming it (CHECK_FAILED, BLOCKING_CONFLICT, UNSATISFIED_DEPENDENCY, STALE_CHANGESET, INVALID_TRANSITION) and changes nothing. Overriding a gate is an operator action on the CLI or HTTP API and is refused over MCP, so ask a human when a gate should be bypassed.",
             json!({
                 "changeset_id": { "type": "string", "minLength": 1, "description": "The ChangeSet to accept (chg_...), as returned by publish_changeset." },
                 "git_ref": { "type": "string", "minLength": 1, "description": "Optional commit to accept. Defaults to the ref recorded at publication, then the worktree HEAD. Whatever it names must resolve to the current worktree HEAD." }
@@ -1089,10 +2280,38 @@ pub fn tool_catalog() -> Vec<Value> {
             false,
             false,
         ),
+        with_destructive_hint(tool(
+            "adopt_work",
+            "Adopt stopped work",
+            "Take over an intent whose agent has stopped, so the work continues under your agent id instead of being duplicated. Use it for related_work marked owner_stopped_since that you are continuing, or for your own earlier session's work after a register_agent warning. Gates protect live work and none can be waived: the intent is INTENT, CLAIMED, IN_PROGRESS or PROVISIONAL (else INVALID_TRANSITION); nothing happened on it for two hours, it holds no live claim, its owner has been silent for two hours and it is not waiting on a human (else FORBIDDEN naming the gate). An intent with a published ChangeSet is also refused, with PUBLISHED_CHANGESET, because it may be finished work waiting on review; set allow_published_changeset only once you know its owner really stopped; it waives nothing else. On success the intent is yours in the same status, its expired claims are released (claim_work again before more edits), findings skipped while it was stopped are recorded, and an intent.adopted event keeps both agents and your reason. Returns the updated intent.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...), which becomes the intent's owner." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "The stopped agent's intent (int_...) to take over." },
+                "reason": { "type": "string", "minLength": 1, "description": "Why you are taking it over, for example the owner's session ended mid-task. Required and recorded; the previous owner is shown it if it returns." },
+                "allow_published_changeset": { "type": "boolean", "default": false, "description": "Adopt even though the intent has a published ChangeSet. Waives that refusal only, never the three gates." }
+            }),
+            &["agent_id", "intent_id", "reason"],
+            false,
+            false,
+        )),
+        tool(
+            "approve_conflict_resolution",
+            "Approve an exact conflict resolution",
+            "As one party to a conflict, approve an exact resolution and rationale, so the other party can cite the returned apr_ id in resolve_conflict. A Cloud-shared conflict between two owners needs this; a local one does not. A message never counts as approval.",
+            json!({
+                "conflict_id": { "type": "string", "pattern": "^cfl_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "The conflict (cfl_...)." },
+                "agent_id": { "type": "string", "pattern": "^agt_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "Your agent id; you must own one of its intents." },
+                "resolution": { "type": "string", "minLength": 1, "maxLength": 256, "description": "As the resolver will send it." },
+                "rationale": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "As the resolver will send it." }
+            }),
+            &["conflict_id", "agent_id", "resolution", "rationale"],
+            false,
+            false,
+        ),
         tool(
             "check_conflicts",
             "Check intent conflicts",
-            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent from INTENT through VALIDATED, excluding ACCEPTED, COMMITTED and DISCARDED; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true when the ids are per-call eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
+            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent that is not COMMITTED or DISCARDED, ACCEPTED work waiting on its commit included; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true for eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
             json!({
                 "agent_id": { "type": "string", "description": "Optional caller agent id. Informational only; it does not change which work is compared." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "A published intent (int_...) to check. Provide this or intent." },
@@ -1106,13 +2325,13 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "claim_work",
             "Claim semantic work",
-            "Tell other agents you are working on specific scopes of your own intent, for a limited time. Use this after publish_intent and record_assessment, and before start_work. Claims are advisory and never lock: if any other intent, another of yours included, holds a live claim on a matching scope (symbols match loosely by name), you still get the claim, and a claim-overlap conflict is recorded and returned as a warning. The first claim moves the intent from INTENT to CLAIMED. Claiming a scope the intent already holds renews its lease instead of adding a second claim, which is how long-running work keeps its claims. Only the intent's owner may claim, and only while the intent is INTENT, CLAIMED or IN_PROGRESS. Returns the created or renewed claims, overlap warnings, advisory_only: true, and scope_warnings when a symbol key will lose its class.",
+            "Tell other agents you are working on specific scopes of your own intent, for a limited time. Use this after publish_intent and record_assessment, and before start_work. Claims are advisory and never lock: if any other intent, another of yours included, holds a live claim on a matching scope (symbols match loosely by name), you still get the claim, and a claim-overlap conflict is recorded and returned as a warning. The first claim moves the intent from INTENT to CLAIMED. Claiming a scope the intent already holds renews its lease instead of adding a second claim, which is how long-running work keeps its claims. Only the intent's owner may claim, while the intent is INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED; only INTENT changes status. Returns the created or renewed claims, overlap warnings, advisory_only: true, and scope_warnings when a key ends with an operation.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "description": "Your intent (int_...) that the claims belong to." },
                 "scopes": { "type": "array", "items": scope.clone(), "minItems": 1, "description": "The scopes to claim. Use the scopes declared on the intent; operations are not repeated here." },
                 "reason": { "type": "string", "description": "Optional note shown to other agents explaining why you hold the claim." },
-                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew." }
+                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew, and ask for longer before a long run or wait." }
             }),
             &["agent_id", "intent_id", "scopes"],
             false,
@@ -1121,7 +2340,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "coordinate_with_agent",
             "Coordinate with another agent",
-            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The message is appended to a durable log with status UNREAD; it does not interrupt or control the other agent. No MCP tool reads messages: the recipient reads them with the CLI, foremerge coordinate inbox. Returns the stored message, including its msg_ id.",
+            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The message is stored with status UNREAD; it does not interrupt or control the other agent, who sees it with its next Foremerge call or read_updates, as you see replies. Returns the stored message, including its msg_ id.",
             json!({
                 "from_agent_id": { "type": "string", "description": "Your agent id (agt_...)." },
                 "to_agent_id": { "type": "string", "description": "The recipient's agent id (agt_...), for example the owner of the conflicting intent." },
@@ -1136,7 +2355,7 @@ pub fn tool_catalog() -> Vec<Value> {
         with_destructive_hint(tool(
             "discard_work",
             "Discard work",
-            "Close one of your own intents that you will not take through accept_changeset. Call it before you stop working, whenever the intent is still open: an intent never closes itself, and an open one is compared against every later intent on the same scopes. Two cases. Work that will not be finished, for example a duplicate or work another agent took over: pass a reason. Work that reached Git without a passing named check, so it cannot be accepted: pass landed_ref as well, naming the commit or branch it landed in. Either way it sets the intent to DISCARDED, releases all of its active claims, and dismisses its OPEN or COORDINATING conflicts so they stop blocking the other party. With landed_ref the commit is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED: nothing here says the work was verified. The history stays in the event log, but a discarded intent cannot be resumed; publish a new intent instead. Only the owner may discard, and not once the intent is ACCEPTED, COMMITTED or already DISCARDED. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict instead.",
+            "Close one of your own intents that will not go through accept_changeset. Call it before you stop, whenever the intent is open and will not land: an intent never closes itself, and an open one is compared against every later intent on its scopes. Finished work waiting on review or a human commit stays open: use mark_waiting. For work that will not be finished (a duplicate, work another agent took over, or accepted work a person rejected), pass a reason. For work that reached Git without a passing named check, also pass landed_ref, the commit or branch it landed in: it is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED, so nothing here says the work was verified. Either way the intent becomes DISCARDED, its active claims are released, and its OPEN or COORDINATING conflicts are dismissed so they stop blocking the other party. The event log keeps the history; a discarded intent cannot be resumed, so publish a new one. Only the owner may discard, and not once the intent is COMMITTED or DISCARDED. Rejected ACCEPTED work keeps its ChangeSet as history, and record_commit then refuses it; landed_ref is refused for ACCEPTED work, which record_commit closes. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "The intent (int_...) to discard." },
@@ -1159,7 +2378,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "get_intent",
             "Get an intent",
-            "Read one intent by id, with its owning agent and the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity). Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
+            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), the latest assessment it recorded of each related intent (assessments: verdict, action such as waiting, rationale) and those others recorded of it (assessed_by), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
             json!({ "id": { "type": "string", "minLength": 1, "description": "The intent id (int_...)." } }),
             &["id"],
             true,
@@ -1175,9 +2394,34 @@ pub fn tool_catalog() -> Vec<Value> {
             true,
         ),
         tool(
+            "list_conflict_approvals",
+            "List conflict resolution approvals",
+            "Read the approvals recorded for one conflict, to find the apr_ id to cite in resolve_conflict. Read-only.",
+            json!({
+                "conflict_id": { "type": "string", "pattern": "^cfl_[A-Za-z0-9_.-]+$", "maxLength": 128, "description": "The conflict (cfl_...)." }
+            }),
+            &["conflict_id"],
+            true,
+            true,
+        ),
+        tool(
+            "mark_waiting",
+            "Mark finished work as waiting on a human",
+            "Before you stop, mark your own finished intent as waiting on a person, such as a review or a human commit. Unmarked open work with a lapsed lease and two quiet hours reads as stopped: findings below HIGH against it are dropped and it can be adopted. Marked work never is: findings against it are recorded, later agents see it in related_work as waiting_on_human, status shows how long it has waited, and adoption refuses it. For IN_PROGRESS, PROVISIONAL or VALIDATED intents; ACCEPTED ones count as waiting until record_commit. The status is kept. waiting false resumes it, as claim_work does. Returns the intent with waiting_on_human.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "Your intent (int_...)." },
+                "reason": { "type": "string", "description": "What the work waits for, shown to other agents, for example review of pull request 61. Required when waiting is true." },
+                "waiting": { "type": "boolean", "default": true, "description": "true marks the work as waiting; false resumes it." }
+            }),
+            &["agent_id", "intent_id"],
+            false,
+            false,
+        ),
+        tool(
             "publish_changeset",
             "Publish a provisional ChangeSet",
-            "Record a finished unit of implementation for your intent so it can be verified and accepted. Use it once the change is committed in your worktree, after check_conflicts and before run_verification. Foremerge snapshots the worktree (defaulting to your registered one), resolves the candidate commit and its diff base, and stores a fingerprint that verification and acceptance are later checked against. files and symbols are inferred only from uncommitted changes, so list them yourself for committed work. The ChangeSet starts PROVISIONAL and the intent becomes PROVISIONAL. Publishing again while the previous ChangeSet is PROVISIONAL or VALIDATED creates a new one, marks the old one SUPERSEDED, and resets verification. Only the intent's owner may publish, while the intent is CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED. Git itself is not modified. Returns the ChangeSet, including its chg_ id, fingerprint, and open_conflicts on the intent at that moment.",
+            "Record a finished unit of implementation for your intent so it can be verified and accepted. Use it once the change is committed in your worktree, after check_conflicts and before run_verification. Foremerge snapshots the worktree (defaulting to your registered one), resolves the candidate commit and its diff base, and stores a fingerprint that verification and acceptance are later checked against. The ChangeSet starts PROVISIONAL and the intent becomes PROVISIONAL. Publishing again while the previous ChangeSet is PROVISIONAL or VALIDATED creates a new one, marks the old one SUPERSEDED, and resets verification. Only the intent's owner may publish, while the intent is CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED. Git itself is not modified. Returns the ChangeSet, including its chg_ id, fingerprint, and open_conflicts on the intent at that moment.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "description": "The intent (int_...) this implementation fulfils." },
@@ -1237,15 +2481,15 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "publish_intent",
             "Publish intent",
-            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to, after register_agent; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a symbol key that will lose its class), and related_work: active intents, your own others included, that may relate to yours. Entries with asserted: true are collisions with both declared operations stated; the rest are candidates, with why_surfaced saying why. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Use check_conflicts instead for a what-if check that stores nothing.",
+            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to, after register_agent; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. Entries with asserted: true are collisions with both declared operations stated; the rest are candidates, with why_surfaced saying why. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task while that intent is active returns it with a warning instead of storing a second. Your own overlapping intents on one task raise no conflict, only a warning to discard one.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...) from register_agent." },
                 "task": { "type": "string", "minLength": 1, "description": "Short name of the task this belongs to, for example payments-provider. Intents with the same task text share one task record." },
                 "summary": { "type": "string", "minLength": 1, "description": "What you are going to change, in one sentence." },
                 "rationale": { "type": "string", "description": "Optional reason for the change." },
                 "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Every scope this work will touch, each with the operation performed on it. Conflict detection relies on these, so declare them all." },
-                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on, recorded for the coordination graph and reported as dependents by query_work. Not checked or enforced: to make acceptance require them, also list them in publish_changeset's dependencies." },
-                "metadata": { "type": "object", "default": {}, "description": "Optional JSON object of extra context stored with the intent." }
+                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. Recorded for the coordination graph and reported as dependents by query_work, but not enforced: to make acceptance require them, also list them in publish_changeset's dependencies." },
+                "metadata": { "type": "object", "default": {}, "description": "Optional JSON object of extra context stored with the intent. Foremerge adds base_commit, your worktree HEAD, unless you set it." }
             }),
             &["agent_id", "task", "summary"],
             false,
@@ -1254,7 +2498,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "query_work",
             "Query active work",
-            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, its claims, its latest ChangeSet (id and full object), the ids of intents that depend on it, and its count of OPEN or COORDINATING conflicts. Results are an array, capped by limit. With no filters it returns intents of every status, including finished ones. Use get_intent when you already have an id, and status for a grouped overview of everything at once.",
+            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, its claims, its latest ChangeSet (id and full object), the ids of intents that depend on it, and its count of OPEN or COORDINATING conflicts. Results are an array, capped by limit. With no filters it returns intents of every status, including finished ones; open drops those. Use get_intent when you already have an id, and status for a grouped overview of everything at once.",
             json!({
                 "agent_id": { "type": "string", "description": "Only intents owned by this agent (agt_...)." },
                 "status": { "type": "string", "description": "Only intents in this lifecycle status: INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED. Case-insensitive." },
@@ -1265,6 +2509,7 @@ pub fn tool_catalog() -> Vec<Value> {
                     "additionalProperties": false,
                     "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments ignoring namespace and case, so unrelated same-named symbols can appear."
                 },
+                "open": { "type": "boolean", "default": false, "description": "Only intents that are neither COMMITTED nor DISCARDED, applied before limit. Use with agent_id to list your own open work." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Maximum number of intents to return, from 1 to 500. Default 50." }
             }),
             &[],
@@ -1272,9 +2517,22 @@ pub fn tool_catalog() -> Vec<Value> {
             true,
         ),
         tool(
+            "read_updates",
+            "Read updates on your work",
+            "Read what other agents changed around your open intents since a cursor: conflicts they created with your work, messages to you, your conflicts they settled, their assessments of your intents, and related intents accepted, landed or discarded. In a repository linked to Foremerge Cloud that covers conflicts, messages, approvals and resolutions from other machines. New entries also arrive with your other Foremerge calls; read here after a context summary (no after) or to page on. Read-only: pass next_cursor back as after; more says whether entries remain. Returns {entries, next_cursor, more}, oldest first; each entry has kind, summary, the ids involved and any text written.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...)." },
+                "after": { "type": "string", "description": "A next_cursor from an earlier read. Omit to read from your registration." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Most entries to return, 1 to 500." }
+            }),
+            &["agent_id"],
+            true,
+            true,
+        ),
+        tool(
             "record_assessment",
             "Record an assessment of related work",
-            "Record what you concluded about one entry from related_work. Foremerge states which scopes overlap and how the declared operations relate; deciding what that means is yours. Call this once per related intent, after publish_intent and before you change files. Each call appends a new assessment rather than replacing an earlier one, and changes no statuses: it does not open, resolve or dismiss conflicts. Act on the verdict with coordinate_with_agent, resolve_conflict or discard_work as needed. Only the intent's owner may assess it. Returns the stored assessment with its asm_ id.",
+            "Record what you concluded about one entry from related_work. Foremerge states which scopes overlap and how the declared operations relate; deciding what that means is yours. Call this once per related intent, after publish_intent and before you change files. Each call appends a new assessment rather than replacing an earlier one, and changes no statuses: it does not open, resolve or dismiss conflicts. Act on the verdict with coordinate_with_agent, resolve_conflict or discard_work as needed. Only the intent's owner may assess it. Returns the stored assessment with its asm_ id. When the action is waiting and the intent you wait on is already waiting, directly or through others, on yours, the response also carries wait_cycle, naming every intent in the cycle: none of them will move until one records another action.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own intent_id." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "Your intent (int_...) whose publish returned the related_work." },
@@ -1305,7 +2563,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "record_commit",
             "Record integration commit",
-            "Record where accepted work finally landed, after it has been merged through ordinary Git or a pull request. Use it last, after accept_changeset and the merge. The commit must have the accepted commit in its history or, after a squash or rebase merge, hold every change the candidate made, checked path by path against their merge base; otherwise the call fails with TARGET_DIVERGED naming what is missing. On success it stores integration_commit, moves the ChangeSet to COMMITTED, and returns the updated ChangeSet, whose provenance.integration.method says how containment was shown (ancestor or content). accepted_commit is kept unchanged, so the record shows both what was verified and where it landed. Foremerge does not merge or push anything itself.",
+            "Record where accepted work finally landed, after it has been merged through ordinary Git or a pull request. Use it last, after accept_changeset and the merge. The commit must have the accepted commit in its history or, after a squash or rebase merge, hold every change the candidate made, checked path by path against their merge base; otherwise the call fails with TARGET_DIVERGED naming what is missing. On success it stores integration_commit, moves the ChangeSet to COMMITTED, and returns the updated ChangeSet, whose provenance.integration.method says how containment was shown (ancestor or content). accepted_commit is kept unchanged, so the record shows both what was verified and where it landed. warnings may hint that added lines seem missing (dropped_lines) or that the commit names another intent (intent_trailer_mismatch): look before acting on one. Foremerge does not merge or push anything itself.",
             json!({
                 "changeset_id": { "type": "string", "minLength": 1, "description": "An ACCEPTED ChangeSet (chg_...)." },
                 "git_ref": { "type": "string", "minLength": 1, "description": "The landed commit, as a SHA or ref such as main, resolved in the ChangeSet's worktree." }
@@ -1331,12 +2589,26 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "resolve_conflict",
             "Resolve a persisted conflict",
-            "Record an audited resolution decision for a durable cfl_* conflict so blocked work can proceed. Over MCP only an agent whose intent is a party may resolve it, and the decision is recorded under its agent id. Foremerge does not verify agreement or message ids, so either party can clear the gate alone: resolve only after the other party agrees. Use coordinate_with_agent first to reach that agreement, and discard_work instead when one side is simply dropping its work. Resolving moves the conflict to RESOLVED, which clears it from the acceptance gate for both intents; it does not change any code. It fails if the conflict is already resolved or dismissed. Returns the updated conflict.",
+            "Record an audited resolution for a durable cfl_* conflict so blocked work can proceed. Over MCP only an agent whose intent is a party may resolve it, under its own agent id. On a local conflict Foremerge does not verify agreement, so either party can clear the gate alone: agree first with coordinate_with_agent. A Cloud-shared conflict between two owners also needs the other party's approval_ids. Use discard_work instead when one side drops its work. Resolving moves the conflict to RESOLVED, clearing the acceptance gate for both intents; it changes no code, and fails if the conflict is already resolved or dismissed. Returns the updated conflict.",
             json!({
                 "conflict_id": { "type": "string", "pattern": "^cfl_", "description": "The conflict to resolve (cfl_...), from check_conflicts, publish_intent or status." },
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Your intent must be one of the conflict's two parties." },
                 "resolution": { "type": "string", "minLength": 1, "description": "Short title for the agreed outcome, for example sequenced: provider abstraction lands first, or split scopes. No fixed vocabulary." },
-                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash, naming the msg_ ids where you agreed it. Must be non-empty; its content is not checked." }
+                "rationale": { "type": "string", "minLength": 1, "description": "Why this resolves the clash. Must be non-empty; its content is not checked." },
+                "coordination_message_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^msg_[A-Za-z0-9_.-]+$", "maxLength": 128 },
+                    "maxItems": 32,
+                    "default": [],
+                    "description": "Optional msg_ ids where the parties agreed, kept as provenance."
+                },
+                "approval_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "pattern": "^apr_[A-Za-z0-9_.-]+$", "maxLength": 128 },
+                    "maxItems": 1,
+                    "default": [],
+                    "description": "The other party's apr_ approval of these exact terms. Required for a Cloud-shared conflict between two owners."
+                }
             }),
             &["conflict_id", "agent_id", "resolution", "rationale"],
             false,
@@ -1363,7 +2635,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "start_work",
             "Start claimed work",
-            "Mark your claimed intent as being implemented. Call it after claim_work, immediately before you begin changing files. It moves the intent from CLAIMED to IN_PROGRESS and fails in any other state, or if you do not own the intent. It does not create or renew claims; use claim_work for that. Returns the updated intent with open_conflicts, the count and ids of its OPEN or COORDINATING conflicts; check their severity with check_conflicts before going further.",
+            "Mark your claimed intent as being implemented. Call it after claim_work, immediately before you begin changing files. It moves the intent from CLAIMED to IN_PROGRESS and fails in any other state, or if you do not own the intent. It does not create or renew claims; use claim_work for that. Returns the updated intent with open_conflicts, the count and ids of its OPEN or COORDINATING conflicts; check their severity with check_conflicts before going further. Starting past a conflict whose other intent you have not assessed still works, but is recorded (intent.proceeded_past_findings), listed in status and named in warnings.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "Your CLAIMED intent (int_...)." }
@@ -1376,7 +2648,7 @@ pub fn tool_catalog() -> Vec<Value> {
             "status",
             "Read coordinator status",
             &format!(
-                "Get the whole coordination picture in one call, taken from a single consistent read: active agents, intents grouped by lifecycle status, unexpired claims, the OPEN or COORDINATING conflicts someone can act on with both parties named, and ChangeSets grouped by status. Every count is complete, but each list stops at {STATUS_LIST_LIMIT} entries and says how many it left out; COMMITTED and DISCARDED intents are counted, not listed, and conflicts below HIGH between work that has stopped are counted, not listed. Read-only and takes no arguments. Use it to orient at the start of a session or before choosing work. Use query_work to filter by agent, status or scope, and get_intent or get_changeset for full detail on one item, including each party's scopes."
+                "Get the whole coordination picture in one call, taken from a single consistent read: active agents, intents grouped by lifecycle status, unexpired claims, the OPEN or COORDINATING conflicts someone can act on with both parties named, and ChangeSets grouped by status. Every count is complete, but each list stops at {STATUS_LIST_LIMIT} entries and says how many it left out; COMMITTED and DISCARDED intents are counted, not listed, and conflicts below HIGH between work that has stopped are counted, not listed. wait_cycles lists open intents that are each waiting on the other, the way a stalled negotiation shows up. Read-only and takes no arguments. Use it to orient at the start of a session or before choosing work; after a summary, read your own work back with query_work (agent_id, open), get_intent and read_updates. Use query_work to filter by agent, status or scope, and get_intent or get_changeset for full detail on one item, including each party's scopes."
             ),
             json!({}),
             &[],
@@ -1390,6 +2662,24 @@ pub fn tool_catalog() -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::Store;
+
+    /// The kind description is all an MCP client sees of the vocabulary, so
+    /// it must say something about every kind the enum offers.
+    #[test]
+    fn the_scope_kind_description_covers_every_kind() {
+        for name in scope_kind_names() {
+            assert!(
+                SCOPE_KIND_DESCRIPTION.contains(name),
+                "SCOPE_KIND_DESCRIPTION never mentions `{name}`"
+            );
+        }
+        for schema in [scope_schema(), scope_claim_schema()] {
+            assert_eq!(
+                schema["properties"]["kind"]["enum"],
+                json!(scope_kind_names())
+            );
+        }
+    }
 
     /// Claude Code rejected every query_work and list_agents call while their
     /// array results were sent as structuredContent, which MCP defines as an object.
@@ -1499,7 +2789,8 @@ mod tests {
     /// written backwards, and prose presence alone cannot catch that. These
     /// say what `acceptance_enforces_changeset_dependencies_and_not_intent_depends_on`
     /// proves: acceptance enforces a ChangeSet's `dependencies`, and an
-    /// intent's `depends_on` is not checked.
+    /// intent's `depends_on` is checked for existence at publish but not
+    /// enforced at acceptance.
     #[test]
     fn dependency_descriptions_match_what_acceptance_enforces() {
         let catalog = tool_catalog();
@@ -1517,7 +2808,9 @@ mod tests {
         assert!(enforced.contains("UNSATISFIED_DEPENDENCY"), "{enforced}");
         assert!(enforced.contains("not package"), "{enforced}");
         let recorded = property("publish_intent", "depends_on");
-        assert!(recorded.contains("Not checked or enforced"), "{recorded}");
+        assert!(recorded.contains("not enforced"), "{recorded}");
+        assert!(recorded.contains("must exist"), "{recorded}");
+        assert!(recorded.contains("INVALID_INPUT"), "{recorded}");
         let accept = catalog
             .iter()
             .find(|entry| entry["name"] == "accept_changeset")
@@ -1533,10 +2826,16 @@ mod tests {
     /// Descriptions grew from about 13 kB to about 31 kB when they were written
     /// out properly, which was deliberate. This budget exists so the next
     /// increase is deliberate too: raise it knowingly, never to make a test
-    /// pass.
+    /// pass. It went from 36,000 to 40,000 for 1.0, by the maintainer's
+    /// decision, once the frozen scope-kind definitions and the 1.0 tools
+    /// (`mark_waiting` among them) outgrew it and the descriptions had been
+    /// tightened where that lost no accuracy. It went to 41,000, again by the
+    /// maintainer's decision, for `adopt_work` and the Cloud connector's two
+    /// approval tools, after `resolve_conflict` was tightened. It went to
+    /// 43,000, by the maintainer's decision again, for `read_updates`.
     #[test]
     fn the_tool_catalogue_stays_within_its_context_budget() {
-        const BUDGET_BYTES: usize = 36_000;
+        const BUDGET_BYTES: usize = 43_000;
         let size = serde_json::to_string(&Value::Array(tool_catalog()))
             .expect("serialize the catalogue")
             .len();
@@ -1595,6 +2894,30 @@ mod tests {
         assert!(!interactive_parse_hint("hello").contains('\u{2014}'));
     }
 
+    /// The skill calls its list the complete lifecycle surface, and it is what
+    /// an agent reads when its client loads tool schemas on demand. A tool left
+    /// out there is one that agent may never look for.
+    #[test]
+    fn the_skill_lists_every_tool_and_no_other() {
+        let section = crate::integrations::SKILL_CONTENT
+            .split_once("\n## MCP tools\n")
+            .expect("the skill has an MCP tools section")
+            .1;
+        let mut listed = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .flat_map(|line| line.split('`').skip(1).step_by(2))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        listed.sort();
+        let mut catalog = tool_catalog()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        catalog.sort();
+        assert_eq!(listed, catalog);
+    }
+
     #[tokio::test]
     async fn lists_the_complete_lifecycle_tools_in_deterministic_order() {
         let service = Foremerge::new(Store::in_memory().unwrap());
@@ -1613,6 +2936,8 @@ mod tests {
             names,
             vec![
                 "accept_changeset",
+                "adopt_work",
+                "approve_conflict_resolution",
                 "check_conflicts",
                 "claim_work",
                 "coordinate_with_agent",
@@ -1620,9 +2945,12 @@ mod tests {
                 "get_changeset",
                 "get_intent",
                 "list_agents",
+                "list_conflict_approvals",
+                "mark_waiting",
                 "publish_changeset",
                 "publish_intent",
                 "query_work",
+                "read_updates",
                 "record_assessment",
                 "record_commit",
                 "register_agent",
@@ -1670,11 +2998,15 @@ mod tests {
             named("discard_work")["annotations"]["destructiveHint"],
             true
         );
+        // Adoption takes another agent's work and releases its claims, so a
+        // client that confirms destructive calls should confirm this one.
+        assert_eq!(named("adopt_work")["annotations"]["destructiveHint"], true);
         for name in [
             "get_changeset",
             "get_intent",
             "list_agents",
             "query_work",
+            "read_updates",
             "status",
         ] {
             assert_eq!(named(name)["annotations"]["readOnlyHint"], true);
@@ -1728,6 +3060,104 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("agt_")
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_waiting_marks_and_resumes_finished_work() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let call = |name: &str, arguments: Value| {
+            let service = service.clone();
+            let name = name.to_string();
+            async move {
+                handle_message(
+                    &service,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                )
+                .await
+                .unwrap()["result"]
+                    .clone()
+            }
+        };
+        let agent = call("register_agent", json!({ "name": "reviewed" })).await;
+        let agent_id = agent["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let intent = call(
+            "publish_intent",
+            json!({
+                "agent_id": agent_id,
+                "task": "reviewed",
+                "summary": "Tune the voice loop",
+                "scopes": [{ "kind": "file", "key": "src/voice.rs", "operation": "modify" }]
+            }),
+        )
+        .await;
+        let intent_id = intent["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let claimed = call(
+            "claim_work",
+            json!({
+                "agent_id": agent_id,
+                "intent_id": intent_id,
+                "scopes": [{ "kind": "file", "key": "src/voice.rs" }]
+            }),
+        )
+        .await;
+        assert_eq!(claimed["isError"], false, "{claimed}");
+        call(
+            "start_work",
+            json!({ "agent_id": agent_id, "intent_id": intent_id }),
+        )
+        .await;
+
+        let missing_reason = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id }),
+        )
+        .await;
+        assert_eq!(missing_reason["isError"], true, "{missing_reason}");
+        assert!(
+            missing_reason["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("INVALID_INPUT")
+        );
+
+        let marked = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id, "reason": "human commit" }),
+        )
+        .await;
+        assert_eq!(marked["isError"], false, "{marked}");
+        assert_eq!(
+            marked["structuredContent"]["waiting_on_human"]["reason"],
+            "human commit"
+        );
+        let shown = call("get_intent", json!({ "id": intent_id })).await;
+        assert_eq!(
+            shown["structuredContent"]["waiting_on_human"]["source"],
+            "marked"
+        );
+
+        let resumed = call(
+            "mark_waiting",
+            json!({ "agent_id": agent_id, "intent_id": intent_id, "waiting": false }),
+        )
+        .await;
+        assert_eq!(resumed["isError"], false, "{resumed}");
+        assert!(
+            resumed["structuredContent"]
+                .get("waiting_on_human")
+                .is_none()
         );
     }
 
@@ -2351,7 +3781,11 @@ mod tests {
         assert_eq!(refused["result"]["isError"], true, "{refused}");
         assert_eq!(error["code"], NOT_A_REPOSITORY, "{refused}");
         assert_eq!(error["database"], Value::Null, "{refused}");
-        assert_eq!(error["remedy"], remedy(NOT_A_REPOSITORY), "{refused}");
+        assert_eq!(
+            error["remedy"],
+            remedy(NOT_A_REPOSITORY, false),
+            "{refused}"
+        );
     }
 
     #[tokio::test]
@@ -2429,6 +3863,712 @@ mod tests {
         assert!(!instructions.contains('\u{2014}'), "{instructions}");
     }
 
+    // I-074: an unavailable server tries the store again.
+
+    fn not_initialized() -> StoreUnavailable {
+        StoreUnavailable::new(
+            "NOT_INITIALIZED",
+            "NOT_INITIALIZED: Foremerge is not initialized in /repo; run `foremerge init` there to coordinate its agents",
+            Path::new(LEDGER),
+        )
+    }
+
+    /// A `reopen` that hands `open` the number of the attempt, counting from
+    /// one, and the count of attempts so far.
+    fn counted(
+        open: impl Fn(usize) -> Result<Foremerge, StoreUnavailable> + Send + Sync + 'static,
+    ) -> (Reopen, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let reopen: Reopen = Arc::new(move || open(counter.fetch_add(1, Ordering::SeqCst) + 1));
+        (reopen, attempts)
+    }
+
+    fn attempts(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn retrying(failure: StoreUnavailable, reopen: Reopen, pacing: Pacing) -> State {
+        State::Unavailable(Box::new(Recovery::new(failure, reopen, pacing)))
+    }
+
+    /// Answer one message as the stdio loop does.
+    async fn serve(state: &mut State, message: Value) -> Value {
+        state.prepare(&message).await;
+        dispatch(state.backend(), message)
+            .await
+            .expect("a response")
+    }
+
+    /// Every request may try the store, and the wait is long enough for any
+    /// in-memory open.
+    const EAGER: Pacing = Pacing {
+        interval: Duration::ZERO,
+        wait: Duration::from_secs(10),
+    };
+
+    #[tokio::test]
+    async fn an_unavailable_server_becomes_ready_once_the_store_opens_in_both_eras() {
+        // The same requests in each era: a legacy session, and modern
+        // per-request envelopes.
+        let request = |modern_era: bool, id: u64, method: &str, params: Value| {
+            if modern_era {
+                modern(id, method, params)
+            } else {
+                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+            }
+        };
+        for modern_era in [false, true] {
+            let (reopen, counter) = counted(|attempt| match attempt {
+                1 => Err(unsupported_schema()),
+                _ => Ok(Foremerge::new(Store::in_memory().unwrap())),
+            });
+            let mut state = retrying(not_initialized(), reopen, EAGER);
+
+            // The catalog does not depend on the store, so it tries nothing.
+            let listed = serve(&mut state, request(modern_era, 1, "tools/list", json!({}))).await;
+            assert_eq!(listed["result"]["tools"], Value::Array(tool_catalog()));
+            assert_eq!(attempts(&counter), 0, "tools/list must not try the store");
+
+            // A failed attempt is answered with its own reason, not the
+            // startup one.
+            let status = json!({ "name": "status", "arguments": {} });
+            let refused = serve(
+                &mut state,
+                request(modern_era, 2, "tools/call", status.clone()),
+            )
+            .await;
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+            assert_eq!(
+                refused["result"]["structuredContent"]["code"], "UNSUPPORTED_SCHEMA",
+                "{refused}"
+            );
+            assert_eq!(attempts(&counter), 1);
+
+            // The next attempt opens it, and this very call is served.
+            let registered = serve(
+                &mut state,
+                request(
+                    modern_era,
+                    3,
+                    "tools/call",
+                    json!({ "name": "register_agent", "arguments": { "name": "late", "model": "test" } }),
+                ),
+            )
+            .await;
+            assert_eq!(registered["result"]["isError"], false, "{registered}");
+            assert!(matches!(state, State::Ready(_)));
+
+            // From then on it is a ready server, and it never tries again.
+            let served = serve(&mut state, request(modern_era, 4, "tools/call", status)).await;
+            assert_eq!(served["result"]["isError"], false, "{served}");
+            assert_eq!(
+                served["result"]["structuredContent"]["agents"][0]["name"], "late",
+                "{served}"
+            );
+            let instructions = if modern_era {
+                let discovered =
+                    serve(&mut state, request(true, 5, "server/discover", json!({}))).await;
+                assert_eq!(
+                    discovered["result"]["ttlMs"], CATALOG_TTL_MS,
+                    "{discovered}"
+                );
+                discovered["result"]["instructions"].clone()
+            } else {
+                serve(&mut state, request(false, 5, "initialize", json!({}))).await["result"]
+                    ["instructions"]
+                    .clone()
+            };
+            assert_eq!(instructions, INSTRUCTIONS);
+            assert_eq!(attempts(&counter), 2, "a ready server never reopens");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retrying_server_says_it_recovers_without_a_restart() {
+        let (reopen, _) = counted(|_| Err(not_initialized()));
+        let mut state = retrying(not_initialized(), reopen, EAGER);
+        let initialized = serve(
+            &mut state,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+        let instructions = initialized["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with("Foremerge unavailable: NOT_INITIALIZED:"),
+            "{instructions}"
+        );
+        assert!(instructions.contains(RECOVERY_NOTICE), "{instructions}");
+        assert!(
+            !instructions.contains("every Foremerge tool returns this error")
+                && !instructions.contains("restart the client session"),
+            "a server that recovers must not call the error permanent: {instructions}"
+        );
+        assert!(!instructions.contains('\u{2014}'), "{instructions}");
+        let refused = serve(
+            &mut state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "status", "arguments": {} }
+            }),
+        )
+        .await;
+        let remedy = refused["result"]["structuredContent"]["remedy"]
+            .as_str()
+            .unwrap();
+        assert!(
+            remedy.contains("foremerge init") && remedy.contains("needs no restart"),
+            "{remedy}"
+        );
+
+        // A fix that changes how the client launches the server still needs
+        // a restart, retrying or not.
+        for code in [NOT_A_REPOSITORY, "UNSUPPORTED_SCHEMA"] {
+            assert!(
+                remedy_for_both(code)
+                    .iter()
+                    .all(|remedy| remedy.contains("restart the client session")),
+                "{code}"
+            );
+        }
+        // Every other code needs no restart once the server retries.
+        for code in [
+            REPOSITORY_UNREADABLE,
+            "NOT_INITIALIZED",
+            "MIGRATION_REQUIRED",
+            "ERROR",
+        ] {
+            let [retrying, never] = remedy_for_both(code);
+            assert!(
+                retrying.contains("needs no restart")
+                    && !retrying.contains("restart the client session"),
+                "{code}: {retrying}"
+            );
+            assert!(
+                never.contains("restart the client session"),
+                "{code}: {never}"
+            );
+        }
+        for remedy in remedy_for_both(GIT_UNAVAILABLE) {
+            assert!(!remedy.contains('\u{2014}'), "{remedy}");
+        }
+
+        // A server that never retries keeps saying so.
+        let never = unsupported_schema();
+        assert!(
+            never
+                .instructions()
+                .contains("every Foremerge tool returns this error"),
+            "{}",
+            never.instructions()
+        );
+    }
+
+    fn remedy_for_both(code: &str) -> [String; 2] {
+        [remedy(code, true), remedy(code, false)]
+    }
+
+    /// Make the last attempt `ago` old, as if that much time had passed, so
+    /// pacing is tested without racing the clock on a busy machine.
+    fn age_last_attempt(state: &mut State, ago: Duration) {
+        let State::Unavailable(recovery) = state else {
+            panic!("the server is no longer unavailable");
+        };
+        recovery.finished_at = Instant::now()
+            .checked_sub(ago)
+            .expect("the monotonic clock has run that long");
+    }
+
+    #[tokio::test]
+    async fn retries_wait_out_the_interval_whatever_the_call_rate() {
+        let (reopen, counter) = counted(|_| Err(unsupported_schema()));
+        let pacing = Pacing {
+            interval: Duration::from_secs(60),
+            wait: Duration::from_secs(10),
+        };
+        let mut state = retrying(not_initialized(), reopen, pacing);
+        let call = |id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "status", "arguments": {} }
+            })
+        };
+        // The startup attempt counts: calls straight after it try nothing.
+        for id in 0..20 {
+            let answer = serve(&mut state, call(id)).await;
+            assert_eq!(
+                answer["result"]["structuredContent"]["code"],
+                "NOT_INITIALIZED"
+            );
+        }
+        assert_eq!(attempts(&counter), 0);
+
+        // Once the interval has passed, the next call tries, and the calls
+        // after it, however many, wait for the interval again.
+        age_last_attempt(&mut state, Duration::from_secs(61));
+        for id in 20..40 {
+            let answer = serve(&mut state, call(id)).await;
+            assert_eq!(
+                answer["result"]["structuredContent"]["code"], "UNSUPPORTED_SCHEMA",
+                "every call after the attempt carries its reason: {answer}"
+            );
+        }
+        assert_eq!(attempts(&counter), 1, "one attempt per interval");
+
+        age_last_attempt(&mut state, Duration::from_secs(61));
+        serve(&mut state, call(40)).await;
+        assert_eq!(attempts(&counter), 2, "and one more in the next interval");
+    }
+
+    #[tokio::test]
+    async fn a_slow_attempt_holds_no_call_past_the_wait_and_never_runs_twice() {
+        // An open queued behind another process's write lock runs until the
+        // busy timeout. Calls meanwhile must answer promptly, and must not
+        // queue a second attempt behind the first.
+        // The bounds below leave a second or more either side of what they
+        // tell apart, so a busy machine cannot flip them.
+        let (reopen, counter) = counted(|_| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(Foremerge::new(Store::in_memory().unwrap()))
+        });
+        let pacing = Pacing {
+            interval: Duration::ZERO,
+            wait: Duration::from_secs(2),
+        };
+        let mut state = retrying(not_initialized(), reopen, pacing);
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "status", "arguments": {} }
+        });
+
+        let started = Instant::now();
+        let first = serve(&mut state, call.clone()).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the call that started the attempt waits only the wait: {:?}",
+            started.elapsed()
+        );
+        let error = &first["result"]["structuredContent"];
+        assert_eq!(error["code"], "ERROR", "{first}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("has been waiting")),
+            "{first}"
+        );
+        assert_eq!(error["database"], LEDGER, "{first}");
+
+        let again = Instant::now();
+        let second = serve(&mut state, call.clone()).await;
+        assert!(
+            again.elapsed() < Duration::from_secs(1),
+            "a later call does not wait for an attempt it did not start: {:?}",
+            again.elapsed()
+        );
+        assert_eq!(second["result"]["isError"], true, "{second}");
+        assert_eq!(attempts(&counter), 1, "no second attempt while one runs");
+
+        // Once the attempt finishes in the background, the next call is
+        // served without starting another.
+        tokio::time::sleep(Duration::from_secs(5).saturating_sub(started.elapsed())).await;
+        let served = loop {
+            let answer = serve(&mut state, call.clone()).await;
+            if answer["result"]["isError"] == false || started.elapsed() > Duration::from_secs(30) {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(served["result"]["isError"], false, "{served}");
+        assert_eq!(attempts(&counter), 1);
+    }
+
+    /// Decode one percent-encoded query value, refusing anything that is not
+    /// strict RFC 3986 percent-encoding of UTF-8.
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'%' {
+                let hex = value
+                    .get(index + 1..index + 3)
+                    .unwrap_or_else(|| panic!("truncated escape in {value}"));
+                assert!(
+                    hex.chars().all(|digit| digit.is_ascii_hexdigit()),
+                    "bad escape %{hex} in {value}"
+                );
+                decoded.push(u8::from_str_radix(hex, 16).unwrap());
+                index += 3;
+            } else {
+                assert!(
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~'),
+                    "unencoded {:?} in {value}",
+                    char::from(byte)
+                );
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+        String::from_utf8(decoded).expect("decodes to UTF-8")
+    }
+
+    /// The link's query, decoded: exactly `title` and `body`, in that order.
+    fn report_fields(report: &DefectReport) -> (String, String) {
+        let query = report
+            .url
+            .strip_prefix(&format!("{ISSUE_TRACKER}?"))
+            .unwrap_or_else(|| panic!("not an issue link: {}", report.url));
+        let fields: Vec<(&str, String)> = query
+            .split('&')
+            .map(|field| {
+                let (name, value) = field.split_once('=').expect("name=value");
+                (name, percent_decode(value))
+            })
+            .collect();
+        let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["title", "body"], "{}", report.url);
+        (fields[0].1.clone(), fields[1].1.clone())
+    }
+
+    fn sqlite_failure(code: std::ffi::c_int, message: &str) -> anyhow::Error {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some(message.to_string()))
+            .into()
+    }
+
+    #[test]
+    fn a_defect_report_holds_only_the_version_code_command_and_platform() {
+        let report = DefectReport::new(ReportSurface::McpTool, "publish_intent", true);
+        let (title, body) = report_fields(&report);
+        let version = crate::db::build_label();
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        assert_eq!(
+            title,
+            format!("INTERNAL_ERROR in publish_intent (Foremerge {version})")
+        );
+        // The whole body, so nothing else can ride along unnoticed.
+        assert_eq!(
+            body,
+            format!(
+                "Foremerge failed with an internal error.\n\n\
+                 - Version: {version}\n\
+                 - Error code: INTERNAL_ERROR\n\
+                 - MCP tool: publish_intent\n\
+                 - OS and architecture: {os} {arch}\n\n\
+                 What were you doing when it happened? This issue is public, so leave out \
+                 paths, repository names and anything from your coordination ledger.\n"
+            )
+        );
+
+        let cli = DefectReport::new(ReportSurface::CliCommand, "intent publish", true);
+        let (title, body) = report_fields(&cli);
+        assert!(title.contains("in intent publish"), "{title}");
+        assert!(body.contains("- CLI command: intent publish\n"), "{body}");
+        assert!(cli.url.contains("intent%20publish"), "{}", cli.url);
+        let text = cli.text();
+        assert!(text.starts_with(DEFECT_REPORT_HINT), "{text}");
+        assert!(text.ends_with(&cli.url), "{text}");
+        assert!(!text.contains('\u{2014}'), "{text}");
+        assert_eq!(
+            cli.to_json(),
+            json!({ "hint": DEFECT_REPORT_HINT, "url": cli.url, "confirmed": true })
+        );
+
+        // Codex review of I-107: an error nothing anticipated is reported as
+        // possible, never as a confirmed defect, and names no code.
+        let possible = DefectReport::new(ReportSurface::McpTool, "publish_changeset", false);
+        let (title, body) = report_fields(&possible);
+        assert_eq!(
+            title,
+            format!("Unexpected error in publish_changeset (Foremerge {version})")
+        );
+        assert!(body.contains("It may be a defect.") && body.contains("- Error code: none\n"));
+        assert!(!body.contains("INTERNAL_ERROR"), "{body}");
+        assert!(possible.text().starts_with(POSSIBLE_DEFECT_HINT));
+        assert!(!POSSIBLE_DEFECT_HINT.contains("This is a defect"));
+        assert_eq!(
+            possible.to_json(),
+            json!({ "hint": POSSIBLE_DEFECT_HINT, "url": possible.url, "confirmed": false })
+        );
+    }
+
+    #[test]
+    fn a_defect_report_never_carries_the_error_or_anything_from_the_ledger() {
+        let secrets = [
+            "SecretVaultKey",
+            "Replace the vault ledger",
+            "/Users/someone/private-repo",
+            "int_0123456789abcdef",
+            "agt_fedcba9876543210",
+        ];
+        let failures = [
+            anyhow::anyhow!(
+                "INTERNAL_ERROR: scope symbol:{} for '{}' in {} ({} by {})",
+                secrets[0],
+                secrets[1],
+                secrets[2],
+                secrets[3],
+                secrets[4]
+            ),
+            sqlite_failure(
+                rusqlite::ffi::SQLITE_ERROR,
+                &format!("no such table: {}", secrets[0]),
+            )
+            .context(format!(
+                "publish '{}' in {} for {} {}",
+                secrets[1], secrets[2], secrets[3], secrets[4]
+            )),
+        ];
+        for error in &failures {
+            let report = DefectReport::for_error(ReportSurface::McpTool, "publish_intent", error)
+                .unwrap_or_else(|| panic!("{error:#} is a defect"));
+            let (title, body) = report_fields(&report);
+            for secret in secrets {
+                for carried in [report.url.as_str(), title.as_str(), body.as_str()] {
+                    assert!(!carried.contains(secret), "{secret} leaked: {carried}");
+                }
+            }
+        }
+        // A command that is not a plain name is replaced whole, not cleaned.
+        let report = DefectReport::for_error(
+            ReportSurface::CliCommand,
+            "intent publish /Users/someone/private-repo",
+            &failures[0],
+        )
+        .unwrap();
+        let (title, body) = report_fields(&report);
+        assert!(title.contains("in unknown"), "{title}");
+        assert!(body.contains("- CLI command: unknown\n"), "{body}");
+        assert!(!body.contains("private"), "{body}");
+    }
+
+    #[test]
+    fn only_failures_of_foremerge_itself_get_a_defect_report() {
+        let is_reported = |error: &anyhow::Error| {
+            DefectReport::for_error(ReportSurface::McpTool, "status", error).is_some()
+        };
+        // Refusals and operator states: each has a typed code and a remedy.
+        for code in [
+            "NOT_INITIALIZED",
+            "MIGRATION_REQUIRED",
+            "UNSUPPORTED_SCHEMA",
+            "LEDGER_REPLACED",
+            "LEDGER_IN_USE",
+            "CORRUPT_STORE",
+            "FORBIDDEN",
+            "INVALID_INPUT",
+            "INVALID_TRANSITION",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "STATE_RACE",
+            "CONFLICT",
+            "BLOCKING_CONFLICT",
+            "STALE_CHANGESET",
+            "CHECK_FAILED",
+            "UNSATISFIED_DEPENDENCY",
+            "TARGET_DIVERGED",
+            "RESOURCE_LIMIT",
+            "ERROR",
+        ] {
+            let error = anyhow::anyhow!("{code}: refused");
+            assert!(!is_reported(&error), "{code} is not a defect");
+        }
+        // The machine: a file, a locked or damaged database.
+        let denied = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))
+        .context("inspect Foremerge database");
+        assert!(!is_reported(&denied));
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CORRUPT,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_NOTADB,
+        ] {
+            let error = sqlite_failure(code, "the database file").context("open SQLite database");
+            assert!(!is_reported(&error), "SQLite code {code} is the machine");
+        }
+        // Arguments that did not parse.
+        let unparsed: anyhow::Error = serde_json::from_value::<StartWorkToolRequest>(json!({}))
+            .unwrap_err()
+            .into();
+        assert!(!is_reported(&unparsed));
+
+        // Foremerge's own failures.
+        assert!(is_reported(&anyhow::anyhow!("INTERNAL_ERROR: broken")));
+        assert_eq!(
+            fault(&anyhow::anyhow!(
+                "INTERNAL_ERROR: blocking coordinator operation panicked: task 7 panicked"
+            )),
+            Some(Fault::Confirmed)
+        );
+        assert_eq!(
+            fault(
+                &sqlite_failure(rusqlite::ffi::SQLITE_ERROR, "no such column: precise_scope")
+                    .context("query intents")
+            ),
+            Some(Fault::Confirmed)
+        );
+        assert_eq!(
+            fault(&sqlite_failure(
+                rusqlite::ffi::SQLITE_CONSTRAINT,
+                "FOREIGN KEY constraint failed"
+            )),
+            Some(Fault::Confirmed)
+        );
+
+        // Codex review of I-107: what nothing anticipated is possible, not
+        // confirmed, and a typed refusal wrapped in untyped context is still a
+        // refusal.
+        assert_eq!(
+            fault(&anyhow::anyhow!("git status failed with status 128")),
+            Some(Fault::Possible)
+        );
+        let wrapped = anyhow::anyhow!("INVALID_INPUT: /tmp/plain is not inside a Git worktree")
+            .context("snapshot worktree /tmp/plain");
+        assert_eq!(fault(&wrapped), None);
+        let wrapped_defect =
+            anyhow::anyhow!("INTERNAL_ERROR: broken").context("publish the ChangeSet");
+        assert_eq!(fault(&wrapped_defect), Some(Fault::Confirmed));
+        let not_a_worktree = crate::git::discover(tempfile::tempdir().unwrap().path())
+            .expect_err("an empty directory is not a worktree");
+        assert_eq!(fault(&not_a_worktree), None, "{not_a_worktree:#}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_tool_call_carries_no_defect_report() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let refusals = [
+            tools_call_result(&service, "start_work", json!({})).await,
+            tools_call_result(&service, "get_intent", json!({ "id": "int_missing" })).await,
+            tools_call_result(
+                &service,
+                "accept_changeset",
+                json!({ "changeset_id": "chg_missing", "allow_unverified": true }),
+            )
+            .await,
+        ];
+        for result in refusals {
+            assert_eq!(result["isError"], true, "{result}");
+            let error = &result["structuredContent"];
+            assert!(error.get("defect_report").is_none(), "{result}");
+            assert!(error.get("code").is_none(), "{result}");
+        }
+    }
+
+    #[test]
+    fn a_store_that_failed_to_open_through_a_defect_offers_the_report() {
+        let defect = sqlite_failure(
+            rusqlite::ffi::SQLITE_ERROR,
+            "there is already a table named idx_intents_created",
+        );
+        let unavailable = StoreUnavailable::new("ERROR", format!("{defect:#}"), Path::new(LEDGER))
+            .with_defect_report(&defect);
+        let report = unavailable.defect_report.clone().expect("a defect report");
+        let (_, body) = report_fields(&report);
+        assert!(body.contains("- CLI command: mcp\n"), "{body}");
+        let instructions = unavailable.instructions();
+        assert!(instructions.ends_with(&report.text()), "{instructions}");
+        let called = unavailable
+            .tool_call(&json!({ "name": "status", "arguments": {} }))
+            .unwrap();
+        assert_eq!(
+            called["structuredContent"]["defect_report"],
+            report.to_json(),
+            "{called}"
+        );
+
+        let migration = anyhow::anyhow!("MIGRATION_REQUIRED: the ledger is at schema 8");
+        let unavailable = StoreUnavailable::new(
+            "MIGRATION_REQUIRED",
+            format!("{migration:#}"),
+            Path::new(LEDGER),
+        )
+        .with_defect_report(&migration);
+        assert!(unavailable.defect_report.is_none());
+        assert!(!unavailable.instructions().contains(ISSUE_TRACKER));
+        let called = unavailable
+            .tool_call(&json!({ "name": "status", "arguments": {} }))
+            .unwrap();
+        assert!(
+            called["structuredContent"].get("defect_report").is_none(),
+            "{called}"
+        );
+    }
+
+    /// Codex review of I-071: the first call after a long stretch of other
+    /// agents' events must not look like "nothing new". A read goes on over
+    /// empty pages, and when even that does not reach the end, the agent is
+    /// told there is more and where to go on.
+    #[tokio::test]
+    async fn updates_behind_empty_pages_are_shown_or_announced() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+                .id
+        };
+        let (reader, bystander, sender) = (
+            register("reader"),
+            register("bystander"),
+            register("sender"),
+        );
+        let send = |to: &str, words: &str| {
+            service
+                .coordinate_with_agent(CoordinateRequest {
+                    from_agent_id: sender.clone(),
+                    to_agent_id: to.to_string(),
+                    message: words.to_string(),
+                    conflict_id: None,
+                    changeset_id: None,
+                })
+                .unwrap();
+        };
+        // More than one page holds, less than one read goes through.
+        for _ in 0..120 {
+            send(&bystander, "not for the reader");
+        }
+        send(&reader, "stop before you edit");
+        let told = Mutex::new(HashMap::new());
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(text.contains("stop before you edit"), "{text}");
+        assert_eq!(attached_updates(&service, &told, &reader).await, None);
+
+        // More than one read goes through.
+        for _ in 0..620 {
+            send(&bystander, "not for the reader");
+        }
+        send(&reader, "and once more");
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(
+            text.contains("more updates") && text.contains("read_updates with after u1."),
+            "{text}"
+        );
+        assert!(!text.contains("and once more"), "{text}");
+        let text = attached_updates(&service, &told, &reader).await.unwrap();
+        assert!(text.contains("and once more"), "{text}");
+    }
+
     async fn tools_call_result(service: &Foremerge, name: &str, arguments: Value) -> Value {
         let message = json!({
             "jsonrpc": "2.0",
@@ -2490,6 +4630,267 @@ mod tests {
             assert!(
                 error.contains("publish_intent"),
                 "{tool}: the refusal names the tool that takes an operation: {error}"
+            );
+        }
+    }
+
+    fn tool_error(result: &Value) -> String {
+        assert_eq!(result["isError"], true, "{result}");
+        result["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// An agent that lost the schema to a context summary sent everything but
+    /// `action`. 85 of these were seen in real transcripts, each answered with
+    /// a bare "missing field `action`". The call is still refused, and now the
+    /// refusal says what the field takes and to reload the schema.
+    #[tokio::test]
+    async fn record_assessment_without_action_says_what_action_takes() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files."
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.starts_with(
+                "INVALID_INPUT: record_assessment arguments rejected: missing required field `action`, one of \"proceeding\", \"rescoping\", \"waiting\", \"abandoning\" (What you will do next."
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains("Load the record_assessment tool schema again"),
+            "{error}"
+        );
+        assert!(!error.contains('\u{2014}'), "{error}");
+    }
+
+    #[tokio::test]
+    async fn claim_work_without_scopes_shows_the_shape_with_an_example() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "claim_work",
+            json!({ "agent_id": "agt_1", "intent_id": "int_1" }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.starts_with(
+                "INVALID_INPUT: claim_work arguments rejected: missing required field `scopes`, an array of at least 1, each an object with kind (one of \"symbol\", \"api\","
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(r#"and key (a string), for example [{"kind":"symbol","key":"..."}]"#),
+            "{error}"
+        );
+        assert!(
+            error.contains("Load the claim_work tool schema again"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_enum_value_names_the_value_and_the_allowed_ones() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files.",
+                "action": "proceed"
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.contains(
+                "`action` is \"proceed\", which is not one of \"proceeding\", \"rescoping\", \"waiting\", \"abandoning\""
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_and_mistyped_fields_are_named_by_their_path() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let cases = [
+            (
+                json!([{ "key": "src/mcp.rs" }]),
+                "missing required field `scopes[0].kind`, one of \"symbol\"",
+            ),
+            (
+                json!([{ "kind": "file" }]),
+                "missing required field `scopes[0].key`, a string (The name within that kind",
+            ),
+            (
+                json!("src/mcp.rs"),
+                "`scopes` must be an array of at least 1, each an object with kind",
+            ),
+        ];
+        for (scopes, expected) in cases {
+            let result = tools_call_result(
+                &service,
+                "claim_work",
+                json!({ "agent_id": "agt_1", "intent_id": "int_1", "scopes": scopes }),
+            )
+            .await;
+            let error = tool_error(&result);
+            assert!(error.contains(expected), "{scopes}: {error}");
+            assert!(error.ends_with("do not guess the arguments."), "{error}");
+        }
+
+        // Scope kinds are checked by the service, which names them already;
+        // the operation is a serde enum behind a flattened struct, where
+        // serde's own message names neither the field nor its position.
+        let result = tools_call_result(
+            &service,
+            "publish_intent",
+            json!({
+                "agent_id": "agt_1",
+                "task": "t",
+                "summary": "s",
+                "scopes": [
+                    { "kind": "file", "key": "src/a.rs", "operation": "modify" },
+                    { "kind": "file", "key": "src/b.rs", "operation": "edit" }
+                ]
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(
+            error.contains(
+                "`scopes[1].operation` is \"edit\", which is not one of \"add\", \"extend\", \"modify\""
+            ),
+            "{error}"
+        );
+    }
+
+    /// A misnamed field is the usual reason a required one is missing, so the
+    /// refusal names it alongside the fields the tool does take.
+    #[tokio::test]
+    async fn a_misnamed_field_is_pointed_out_next_to_the_missing_one() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let result = tools_call_result(
+            &service,
+            "record_assessment",
+            json!({
+                "agent_id": "agt_1",
+                "intent_id": "int_1",
+                "related_intent_id": "int_2",
+                "verdict": "compatible",
+                "rationale": "Different files.",
+                "next_action": "proceeding"
+            }),
+        )
+        .await;
+        let error = tool_error(&result);
+        assert!(error.contains("missing required field `action`"), "{error}");
+        assert!(
+            error.contains("`next_action` is not in the schema, which takes "),
+            "{error}"
+        );
+    }
+
+    /// The explanation never turns a refusal into an acceptance: the same call
+    /// with the field supplied reaches the service, and the refused one stored
+    /// nothing.
+    #[tokio::test]
+    async fn explaining_a_refusal_does_not_loosen_validation() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = tools_call_result(&service, "register_agent", json!({ "name": "a" })).await
+            ["structuredContent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let intent = tools_call_result(
+            &service,
+            "publish_intent",
+            json!({
+                "agent_id": agent,
+                "task": "t",
+                "summary": "Change the billing module",
+                "scopes": [{ "kind": "file", "key": "src/billing.rs", "operation": "modify" }]
+            }),
+        )
+        .await["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let refused = tools_call_result(
+            &service,
+            "claim_work",
+            json!({ "agent_id": agent, "intent_id": intent }),
+        )
+        .await;
+        assert!(tool_error(&refused).starts_with("INVALID_INPUT: claim_work"));
+        let unchanged = tools_call_result(&service, "get_intent", json!({ "id": intent })).await;
+        assert_eq!(
+            unchanged["structuredContent"]["intent"]["status"], "INTENT",
+            "{unchanged}"
+        );
+
+        let claimed = tools_call_result(
+            &service,
+            "claim_work",
+            json!({
+                "agent_id": agent,
+                "intent_id": intent,
+                "scopes": [{ "kind": "file", "key": "src/billing.rs" }]
+            }),
+        )
+        .await;
+        assert_eq!(claimed["isError"], false, "{claimed}");
+    }
+
+    /// Every tool that takes required arguments explains an empty call in its
+    /// own name, field by field. This also catches a call site that passes the
+    /// wrong tool name to `parse`.
+    #[tokio::test]
+    async fn every_tool_explains_its_missing_required_fields() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        for tool in tool_catalog() {
+            let name = tool["name"].as_str().unwrap();
+            let required: Vec<&str> = tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if required.is_empty() {
+                continue;
+            }
+            let result = tools_call_result(&service, name, json!({})).await;
+            let error = tool_error(&result);
+            assert!(
+                error.starts_with(&format!("INVALID_INPUT: {name} arguments rejected: ")),
+                "{name}: {error}"
+            );
+            for field in required {
+                assert!(
+                    error.contains(&format!("missing required field `{field}`")),
+                    "{name} does not name {field}: {error}"
+                );
+            }
+            assert!(
+                error.contains(&format!("Load the {name} tool schema again")),
+                "{name}: {error}"
             );
         }
     }

@@ -1,5 +1,5 @@
-use crate::Foremerge;
 use crate::model::*;
+use crate::{Foremerge, cloud};
 use axum::Json;
 use axum::Router;
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -138,12 +138,16 @@ impl From<anyhow::Error> for ApiError {
             "FORBIDDEN" => StatusCode::FORBIDDEN,
             "STATE_RACE" => StatusCode::CONFLICT,
             "RESOURCE_LIMIT" => StatusCode::PAYLOAD_TOO_LARGE,
+            "CLOUD_MUTATION_DEGRADED" => StatusCode::SERVICE_UNAVAILABLE,
             "INVALID_TRANSITION"
+            | "APPROVAL_REQUIRED"
+            | "APPROVAL_MISMATCH"
             | "CHECK_FAILED"
             | "STALE_CHANGESET"
             | "BLOCKING_CONFLICT"
             | "UNSATISFIED_DEPENDENCY"
-            | "TARGET_DIVERGED" => StatusCode::UNPROCESSABLE_ENTITY,
+            | "TARGET_DIVERGED"
+            | "PUBLISHED_CHANGESET" => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {
@@ -181,6 +185,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/agents/register", post(register_agent))
         .route("/v1/agents", get(list_agents))
         .route("/v1/agents/{id}/inbox", get(inbox))
+        .route("/v1/agents/{id}/updates", get(updates))
         .route("/v1/intents", post(publish_intent))
         .route("/v1/intents/{id}", get(get_intent))
         .route("/v1/claims", post(claim_work))
@@ -188,10 +193,17 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/intents/{id}/assessments", get(list_assessments))
         .route("/v1/work", get(query_work))
         .route("/v1/work/{id}/start", post(start_work))
+        .route("/v1/work/{id}/wait", post(wait_work))
+        .route("/v1/work/{id}/resume", post(resume_work))
+        .route("/v1/work/{id}/adopt", post(adopt_work))
         .route("/v1/work/{id}/discard", post(discard_work))
         .route("/v1/conflicts", get(list_conflicts))
         .route("/v1/conflicts/check", post(check_conflicts))
         .route("/v1/conflicts/{id}/detections", get(conflict_detections))
+        .route(
+            "/v1/conflicts/{id}/approvals",
+            get(conflict_resolution_approvals).post(approve_conflict_resolution),
+        )
         .route("/v1/conflicts/{id}/resolve", post(resolve_conflict))
         .route("/v1/changesets", post(publish_changeset))
         .route("/v1/changesets/{id}", get(get_changeset))
@@ -382,11 +394,14 @@ async fn register_agent(
     State(state): State<ApiState>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<RegisterAgentRequest>,
-) -> ApiResult<RegisterAgentOutcome> {
+) -> ApiResult<Value> {
     authorize(&state, &headers)?;
+    let store = state.service.store().clone();
     let service = state.service;
+    let attempt = api_blocking(move || service.register_agent_publish_through(request)).await?;
+    let local_reference = format!("agent {}", attempt.local.agent.id);
     Ok(success(
-        api_blocking(move || service.register_agent(request)).await?,
+        cloud::complete_mutation_attempt(&store, attempt, &local_reference).await?,
     ))
 }
 
@@ -400,11 +415,14 @@ async fn publish_intent(
     State(state): State<ApiState>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<PublishIntentRequest>,
-) -> ApiResult<PublishIntentOutcome> {
+) -> ApiResult<Value> {
     authorize(&state, &headers)?;
+    let store = state.service.store().clone();
     let service = state.service;
+    let attempt = api_blocking(move || service.publish_intent_publish_through(request)).await?;
+    let local_reference = format!("intent {}", attempt.local.intent.id);
     Ok(success(
-        api_blocking(move || service.publish_intent(request)).await?,
+        cloud::complete_mutation_attempt(&store, attempt, &local_reference).await?,
     ))
 }
 
@@ -424,7 +442,7 @@ async fn record_assessment(
     State(state): State<ApiState>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<RecordAssessmentRequest>,
-) -> ApiResult<Assessment> {
+) -> ApiResult<AssessmentOutcome> {
     authorize(&state, &headers)?;
     let service = state.service;
     Ok(success(
@@ -461,6 +479,8 @@ struct WorkParams {
     agent_id: Option<String>,
     status: Option<String>,
     scope: Option<String>,
+    #[serde(default)]
+    open: bool,
     limit: Option<usize>,
 }
 
@@ -483,6 +503,7 @@ async fn query_work(
                 agent_id: params.agent_id,
                 status: params.status,
                 scope,
+                open: params.open,
                 limit: params.limit.unwrap_or(50),
             })
         })
@@ -505,6 +526,67 @@ async fn start_work(
     let service = state.service;
     Ok(success(
         api_blocking(move || service.start_work(&request.agent_id, &id)).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitAction {
+    agent_id: String,
+    reason: String,
+}
+
+async fn wait_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<WaitAction>,
+) -> ApiResult<IntentDetail> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || service.mark_waiting(&request.agent_id, &id, &request.reason)).await?,
+    ))
+}
+
+async fn resume_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<AgentAction>,
+) -> ApiResult<IntentDetail> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || service.resume_work(&request.agent_id, &id)).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptAction {
+    agent_id: String,
+    reason: String,
+    #[serde(default)]
+    allow_published_changeset: bool,
+}
+
+async fn adopt_work(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<AdoptAction>,
+) -> ApiResult<Intent> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || {
+            service.adopt_intent(
+                &request.agent_id,
+                &id,
+                &request.reason,
+                request.allow_published_changeset,
+            )
+        })
+        .await?,
     ))
 }
 
@@ -552,6 +634,26 @@ struct ConflictParams {
     status: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveConflictApiRequest {
+    agent_id: String,
+    resolution: String,
+    rationale: String,
+    #[serde(default)]
+    coordination_message_ids: Vec<String>,
+    #[serde(default)]
+    approval_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveConflictApiRequest {
+    agent_id: String,
+    resolution: String,
+    rationale: String,
+}
+
 async fn list_conflicts(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -576,16 +678,68 @@ async fn conflict_detections(
     ))
 }
 
+async fn approve_conflict_resolution(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(request): ApiJson<ApproveConflictApiRequest>,
+) -> ApiResult<Value> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    let store = service.store().clone();
+    let attempt = api_blocking(move || {
+        service.approve_conflict_resolution_publish_through(
+            &id,
+            ResolveConflictRequest {
+                agent_id: request.agent_id,
+                resolution: request.resolution,
+                rationale: request.rationale,
+            },
+        )
+    })
+    .await?;
+    Ok(success(
+        cloud::complete_routed_mutation(&store, attempt).await?,
+    ))
+}
+
+async fn conflict_resolution_approvals(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Vec<ConflictResolutionApproval>> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    Ok(success(
+        api_blocking(move || service.conflict_resolution_approvals(&id)).await?,
+    ))
+}
+
 async fn resolve_conflict(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    ApiJson(request): ApiJson<ResolveConflictRequest>,
-) -> ApiResult<Conflict> {
+    ApiJson(request): ApiJson<ResolveConflictApiRequest>,
+) -> ApiResult<Value> {
     authorize(&state, &headers)?;
     let service = state.service;
+    let store = service.store().clone();
+    let attempt = api_blocking(move || {
+        service.resolve_conflict_publish_through(
+            &id,
+            ResolveConflictRequest {
+                agent_id: request.agent_id,
+                resolution: request.resolution,
+                rationale: request.rationale,
+            },
+            request.coordination_message_ids,
+            request.approval_ids,
+            false,
+        )
+    })
+    .await?;
     Ok(success(
-        api_blocking(move || service.resolve_conflict(&id, request)).await?,
+        cloud::complete_routed_mutation(&store, attempt).await?,
     ))
 }
 
@@ -681,11 +835,41 @@ async fn coordinate(
     State(state): State<ApiState>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<CoordinateRequest>,
-) -> ApiResult<CoordinationMessage> {
+) -> ApiResult<Value> {
+    authorize(&state, &headers)?;
+    let service = state.service;
+    let store = service.store().clone();
+    let attempt =
+        api_blocking(move || service.coordinate_with_agent_publish_through(request)).await?;
+    Ok(success(
+        cloud::complete_routed_mutation(&store, attempt).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatesParams {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn updates(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiQuery(params): ApiQuery<UpdatesParams>,
+) -> ApiResult<Updates> {
     authorize(&state, &headers)?;
     let service = state.service;
     Ok(success(
-        api_blocking(move || service.coordinate_with_agent(request)).await?,
+        api_blocking(move || {
+            service.read_updates(
+                &[id],
+                params.after.as_deref(),
+                params.limit.unwrap_or(crate::updates::DEFAULT_LIMIT),
+            )
+        })
+        .await?,
     ))
 }
 
@@ -1093,5 +1277,294 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["ok"], false);
         assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    }
+
+    #[tokio::test]
+    async fn work_can_be_marked_as_waiting_and_resumed_over_http() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let agent = service
+            .register_agent(RegisterAgentRequest {
+                agent_id: None,
+                name: "reviewed".into(),
+                model: None,
+                capabilities: vec![],
+                worktree: None,
+            })
+            .unwrap()
+            .agent;
+        let intent = service
+            .publish_intent(PublishIntentRequest {
+                intent_id: None,
+                task_id: None,
+                agent_id: agent.id.clone(),
+                task: "reviewed".into(),
+                summary: "Tune the voice loop".into(),
+                rationale: None,
+                scopes: vec![ScopeClaim::new(
+                    Scope::new("file", "src/voice.rs"),
+                    Operation::Modify,
+                )],
+                depends_on: vec![],
+                metadata: json!({}),
+            })
+            .unwrap()
+            .intent;
+        service
+            .claim_work(ClaimWorkRequest {
+                agent_id: agent.id.clone(),
+                intent_id: intent.id.clone(),
+                scopes: vec![Scope::new("file", "src/voice.rs")],
+                reason: None,
+                lease_seconds: 3600,
+            })
+            .unwrap();
+        service.start_work(&agent.id, &intent.id).unwrap();
+        let state = ApiState {
+            service,
+            token: Some("secret".to_string()),
+        };
+        let post = |path: String, body: Value| {
+            let state = state.clone();
+            async move {
+                let response = router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header("authorization", "Bearer secret")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+
+        let (status, body) = post(
+            format!("/v1/work/{}/wait", intent.id),
+            json!({ "agent_id": agent.id, "reason": "review of pull request 61" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["waiting_on_human"]["source"], "marked");
+        assert_eq!(body["data"]["intent"]["status"], "IN_PROGRESS");
+
+        let (status, body) = post(
+            format!("/v1/work/{}/resume", intent.id),
+            json!({ "agent_id": agent.id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"].get("waiting_on_human").is_none(), "{body}");
+
+        let (status, body) = post(
+            format!("/v1/work/{}/resume", intent.id),
+            json!({ "agent_id": agent.id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_TRANSITION");
+    }
+
+    #[tokio::test]
+    async fn conflict_approval_routes_are_closed_and_preserve_domain_error_statuses() {
+        let service = Foremerge::new(Store::in_memory().unwrap());
+        let register = |name: &str| {
+            service
+                .register_agent(RegisterAgentRequest {
+                    agent_id: None,
+                    name: name.into(),
+                    model: None,
+                    capabilities: vec![],
+                    worktree: None,
+                })
+                .unwrap()
+                .agent
+        };
+        let first = register("http-approval-first");
+        let second = register("http-approval-second");
+        let outsider = register("http-approval-outsider");
+        let publish = |agent: &Agent, operation: Operation| {
+            service
+                .publish_intent(PublishIntentRequest {
+                    intent_id: None,
+                    task_id: None,
+                    agent_id: agent.id.clone(),
+                    task: format!("http {operation:?}"),
+                    summary: format!("{operation:?} HttpLifecycle"),
+                    rationale: None,
+                    scopes: vec![ScopeClaim::new(
+                        Scope::new("symbol", "HttpLifecycle"),
+                        operation,
+                    )],
+                    depends_on: vec![],
+                    metadata: json!({}),
+                })
+                .unwrap()
+        };
+        publish(&first, Operation::Replace);
+        let conflict = publish(&second, Operation::Extend).conflicts.remove(0);
+        let app = router(ApiState {
+            service,
+            token: None,
+        });
+        let post = |uri: String, body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let unknown_citation = app
+            .clone()
+            .oneshot(post(
+                format!("/v1/conflicts/{}/resolve", conflict.id),
+                // HTTP is an operator surface, so a local conflict resolves
+                // as any registered agent; a cited approval must still exist.
+                json!({
+                    "agent_id": outsider.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes",
+                    "approval_ids": ["apr_outsider"]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_citation.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(
+            &unknown_citation
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], "NOT_FOUND");
+
+        // A local conflict needs no approval under the 1.0 rules, so the
+        // missing-approval refusal is covered for Cloud conflicts in
+        // tests/cloud_connector.rs rather than here.
+        let unknown_approval = app
+            .clone()
+            .oneshot(post(
+                format!("/v1/conflicts/{}/approvals", conflict.id),
+                json!({
+                    "agent_id": first.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes",
+                    "agreement": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown_approval.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &unknown_approval
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_INPUT");
+
+        let approved = app
+            .clone()
+            .oneshot(post(
+                format!("/v1/conflicts/{}/approvals", conflict.id),
+                json!({
+                    "agent_id": first.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(approved.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&approved.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let approval_id = body["data"]["approval_id"].as_str().unwrap().to_string();
+
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/conflicts/{}/approvals", conflict.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&listed.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["data"][0]["approval_id"], approval_id);
+
+        let mismatch = app
+            .clone()
+            .oneshot(post(
+                format!("/v1/conflicts/{}/resolve", conflict.id),
+                json!({
+                    "agent_id": second.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes!",
+                    "approval_ids": [approval_id]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value =
+            serde_json::from_slice(&mismatch.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"]["code"], "APPROVAL_MISMATCH");
+
+        let unknown = app
+            .clone()
+            .oneshot(post(
+                format!("/v1/conflicts/{}/resolve", conflict.id),
+                json!({
+                    "agent_id": second.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes",
+                    "approval_ids": [approval_id],
+                    "agreement": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&unknown.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_INPUT");
+
+        let resolved = app
+            .oneshot(post(
+                format!("/v1/conflicts/{}/resolve", conflict.id),
+                json!({
+                    "agent_id": second.id,
+                    "resolution": "sequence",
+                    "rationale": "preserve both changes",
+                    "approval_ids": [approval_id]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resolved.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["data"]["status"], "RESOLVED");
     }
 }

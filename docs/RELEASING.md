@@ -10,11 +10,11 @@ pushing a tag as the release itself rather than as preparation for one.
 
 ## Version policy
 
-Foremerge is pre-1.0. Per `CHANGELOG.md`, a minor version may contain breaking
-changes when the entry calls them out with a migration note. Use a patch version
-for fixes and additions that keep the CLI, the JSON API, the MCP tool surface and
-the ledger schema compatible. Use a minor version for a breaking change to any of
-those, including a ledger migration that an older build will refuse.
+Foremerge follows Semantic Versioning from 1.0.0 for the interfaces listed under
+[Compatibility](protocol.md#compatibility): the CLI, the JSON API and the MCP
+tool surface. Use a patch version for fixes, a minor version for additions, and a
+major version for a breaking change to any of those. A ledger migration that an
+older build will refuse needs at least a minor version and a migration note.
 
 A ledger schema bump deserves extra care. An older binary refuses a ledger a
 newer build has migrated, so shipping a schema change locks anyone still running
@@ -42,7 +42,7 @@ make npm-test
 `make verify` runs fmt, check, clippy, the full test suite, the `query-smoke`
 harness (one 200-row run, not the full `query-benchmark`) and a warning-free doc
 build. `make msrv` repeats clippy and the tests
-on the pinned minimum supported Rust version, currently 1.85.0. Clippy's lint set
+on the pinned minimum supported Rust version, currently 1.89.0. Clippy's lint set
 differs between the MSRV toolchain and stable, so a green `make verify` on a
 newer toolchain does not predict a green CI run.
 
@@ -59,19 +59,45 @@ anything you can run locally.
 
 ## 3. Write the changelog entry
 
-In `CHANGELOG.md`:
+The entries are already written: each feature pull request added a fragment
+under `changelog.d/`, as [`CONTRIBUTING.md`](../CONTRIBUTING.md#changelog-entries)
+describes. Read what they add up to, then fold them into `CHANGELOG.md`:
 
-- Rename `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh
-  empty `## [Unreleased]` above it.
-- Update the compare links at the bottom of the file:
+```console
+make changelog
+make changelog-release VERSION=<version>
+```
+
+`DATE=<YYYY-MM-DD>` dates the section other than today. The fold refuses, and
+changes nothing, when a fragment is malformed, when `CHANGELOG.md` has anything
+under `## [Unreleased]`, when there are no fragments, or when `<version>`
+already has a section. Otherwise it:
+
+- adds `## [<version>] - <date>` directly under an empty `## [Unreleased]`,
+  with a section for each kind of fragment in the order `Added`, `Changed`,
+  `Deprecated`, `Removed`, `Fixed`, `Security`, `Migration`, and within a
+  section the fragments' entries in file-name order;
+- moves the compare links at the bottom of the file forward:
 
   ```
   [Unreleased]: https://github.com/naw103/foremerge/compare/v<version>...HEAD
   [<version>]: https://github.com/naw103/foremerge/compare/v<previous>...v<version>
   ```
 
-Entries describe what changed for someone using Foremerge and why it matters.
-Keep the Keep a Changelog headings (`Added`, `Changed`, `Fixed`, `Removed`).
+- deletes every fragment it folded, keeping `changelog.d/README.md`.
+
+`CHANGELOG.md` is replaced whole or not at all, and no fragment is deleted before
+it. If a fragment cannot be deleted, the command names it and fails: run the same
+command again before you edit the section, and it deletes what is left.
+
+Then finish the section by hand. Write the summary paragraph under the version
+heading, as earlier releases have: what kind of release it is, whether it needs
+a migration, and its headline changes. Reorder entries within a section where
+file-name order does not read well, and tighten wording. Entries describe what
+changed for someone using Foremerge and why it matters.
+
+`git status` should now show `CHANGELOG.md` modified and every fragment
+deleted, and `cargo test --test changelog_fragments` should pass.
 
 ## 4. Bump every file that carries the version
 
@@ -124,10 +150,11 @@ was built against, stays where it is.
 
 ## 5. Commit the bump on its own
 
-The release commit must be mechanical. It contains the version bumps and the
-changelog dating, and no behavior change. A commit titled `Release <version>`
-that also carries source edits means no reader can trust the version bump at a
-glance, and a bisect that lands on it cannot tell which half broke.
+The release commit must be mechanical. It contains the version bumps, the folded
+changelog and the deleted fragments, and no behavior change. A commit titled
+`Release <version>` that also carries source edits means no reader can trust the
+version bump at a glance, and a bisect that lands on it cannot tell which half
+broke.
 
 If a fix is still needed, land it as its own commit first, then bump.
 
@@ -146,8 +173,9 @@ Merge with rebase so `main` stays linear; it has no merge commits and should kee
 it that way.
 
 Changelog entries themselves are not written here. They land in the feature pull
-requests under `Unreleased`, per
-[`CONTRIBUTING.md`](../CONTRIBUTING.md); step 3 only dates them.
+requests as fragments under `changelog.d/`, per
+[`CONTRIBUTING.md`](../CONTRIBUTING.md#changelog-entries); step 3 only folds
+and dates them.
 
 ## 7. Tag
 
@@ -185,10 +213,6 @@ git switch main && git pull
 cargo publish -p foremerge --locked --dry-run
 cargo publish -p foremerge --locked
 ```
-
-`-p foremerge` is redundant while the manifest is a single package, and becomes
-load-bearing the moment the workspace gains members that must not be published.
-Naming the package costs nothing and removes the question.
 
 Publish only after the GitHub release exists, so the two never disagree. A
 crates.io version cannot be replaced, only yanked, so the dry run is not

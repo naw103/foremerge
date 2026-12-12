@@ -49,7 +49,7 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 
 ## Stack
 
-- Rust, edition 2024, minimum supported version 1.85 (pinned in `Cargo.toml`,
+- Rust, edition 2024, minimum supported version 1.89 (pinned in `Cargo.toml`,
   the `Makefile` and CI). One crate, `foremerge`: a library and two binaries,
   `foremerge` and `fmg`, which are thin wrappers over `foremerge::cli::run`.
 - SQLite through bundled `rusqlite`. Tokio, Axum for the loopback JSON API,
@@ -63,7 +63,8 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 | `src/service.rs` | the lifecycle: intents, claims, ChangeSets, the acceptance gate |
 | `src/db.rs` | schema, migrations, the append-only event chain |
 | `src/ledger.rs` | `ledger reset` and restore |
-| `src/conflict.rs` | conflict detection |
+| `src/engine.rs`, `src/engine/` | the conflict rules, as pure functions; `src/conflict.rs` is the ledger's view of them |
+| `src/protocol.rs`, `src/protocol/` | the domain and wire types, shared with a Cloud coordinator |
 | `src/checks.rs` | named verification checks, which run commands |
 | `src/mcp.rs`, `src/api.rs` | the MCP tool surface and the JSON API with its bearer token |
 | `src/integrations.rs` | `foremerge setup`: writes agent client configuration, embeds the skill |
@@ -73,7 +74,7 @@ agent and intent: work that is never declared cannot be seen by anyone else's.
 
 ```console
 make verify      # fmt-check, check, clippy, test, query-smoke, doc: the local gate
-make msrv        # clippy and tests again on Rust 1.85.0, as CI does
+make msrv        # clippy and tests again on Rust 1.89.0, as CI does
 make npm-test    # npm launcher and package builder (Node 18+, tar, zip)
 make benchmarks  # the five committed benchmark scenarios
 ```
@@ -101,7 +102,7 @@ cargo test --lib <module>::
 ## Conventions an agent gets wrong
 
 - **A green `make verify` does not predict a green CI run.** Clippy's lint set
-  differs between 1.85 and stable, in both directions. Run `make msrv` too.
+  differs between 1.89 and stable, in both directions. Run `make msrv` too.
 - **`cargo test` only compiles the query example.** `make verify` runs it
   (`query-smoke`). A schema change can break its seed while every test passes.
 - **A shared `target/` gives phantom failures.** Two sessions building at once
@@ -111,8 +112,14 @@ cargo test --lib <module>::
   canonical and the other four are byte-for-byte copies.
   `tests/skill_parity.rs` fails on drift. See `CONTRIBUTING.md`.
 - **The version string lives in seven files plus the lockfile.** Do not bump
-  it outside a release commit. User-visible changes go under `Unreleased` in
-  `CHANGELOG.md`, in the same pull request as the change.
+  it outside a release commit.
+- **A changelog entry is a new file, not an edit to `CHANGELOG.md`.** A
+  user-visible change adds its own file under `changelog.d/` in the same pull
+  request. `cargo run --quiet --example changelog -- new <section> <words>`
+  creates one under a name no other change has. `Unreleased` in `CHANGELOG.md`
+  stays empty until the release commit folds the fragments in.
+  `tests/changelog_fragments.rs` fails on a malformed fragment or an entry
+  under `Unreleased`. See `CONTRIBUTING.md`.
 - **A ledger schema bump is a breaking change.** An older binary refuses a
   migrated ledger. It needs a minor version and a migration note, and it is
   worth an issue before the implementation.

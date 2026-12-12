@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Foremerge local JSON API
-  version: 0.7.0
+  version: 1.0.0
   description: >-
     Local-first semantic coordination API above Git. Successful responses use
     an ok/data envelope. All versioned routes require bearer authentication when
@@ -95,7 +95,14 @@ paths:
       summary: Read one consistent coordinator status snapshot
       description: >-
         The snapshot carries as_of_event, the ledger's latest event seq read
-        in the same transaction as every section.
+        in the same transaction as every section. wait_cycles lists open
+        intents that are each waiting on the other, through waiting
+        assessments, with wait_cycles_omitted past the limit; see
+        docs/conflict-detection.md#wait-cycles. proceeded_past_findings lists
+        open work that started or was accepted past a finding with no
+        assessment recorded of the other intent, with
+        proceeded_past_findings_omitted past the limit; see
+        docs/protocol.md#notices.
       responses:
         "200":
           $ref: "#/components/responses/Success"
@@ -121,6 +128,14 @@ paths:
           description: A KIND:KEY semantic scope
           schema:
             type: string
+        - name: open
+          in: query
+          description: >-
+            Only intents that are neither COMMITTED nor DISCARDED, applied
+            before limit.
+          schema:
+            type: boolean
+            default: false
         - name: limit
           in: query
           schema:
@@ -143,7 +158,9 @@ paths:
         The response data is the updated intent and includes an
         open_conflicts snapshot (count and ids of OPEN or COORDINATING
         conflicts touching it, and as_of_event, the ledger event seq they
-        were read at) captured at the transition.
+        were read at) captured at the transition. warnings, omitted when
+        empty, names each open finding whose other intent has no recorded
+        assessment. It never refuses the transition.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       requestBody:
@@ -152,6 +169,84 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/AgentAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/work/{id}/wait:
+    post:
+      operationId: markWaiting
+      summary: Mark your own finished work as waiting on a human
+      description: >-
+        Allowed in IN_PROGRESS, PROVISIONAL and VALIDATED; the intent keeps
+        its status. Waiting work is never treated as stopped work: findings
+        against it are recorded and adoption refuses it. The wait ends when
+        the owner resumes the work (POST /v1/work/{id}/resume, or a claim on
+        it) or the intent is committed or discarded. The response data is
+        the intent view GET /v1/intents/{id} returns.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WaitAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/work/{id}/resume:
+    post:
+      operationId: resumeWork
+      summary: End a wait marked on your own work
+      description: >-
+        Refused with INVALID_TRANSITION when the intent is not marked as
+        waiting, or is ACCEPTED, whose wait ends when its landing commit is
+        recorded. The response data is the intent view GET /v1/intents/{id}
+        returns.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentAction"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+  /v1/work/{id}/adopt:
+    post:
+      operationId: adoptWork
+      summary: Take over an intent whose agent has stopped
+      description: >-
+        Refused with 422 INVALID_TRANSITION unless the intent is INTENT,
+        CLAIMED, IN_PROGRESS or PROVISIONAL, and with 403 FORBIDDEN unless it
+        holds no live claim, nothing has happened on it for two hours, its
+        owner has been silent for two hours and it is not marked as waiting
+        on a human. An intent with a published ChangeSet is
+        then refused with 422 PUBLISHED_CHANGESET unless
+        allow_published_changeset is true. The response data is the updated
+        intent, owned by the caller; its expired claims are released.
+      parameters:
+        - $ref: "#/components/parameters/IntentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdoptAction"
       responses:
         "200":
           $ref: "#/components/responses/Success"
@@ -219,15 +314,55 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/agents/{id}/updates:
+    get:
+      operationId: getAgentUpdates
+      summary: Read what other agents changed around an agent's open work
+      description: >-
+        Read-only. Entries come from the event log after the cursor, oldest
+        first, for the agent's intents that are neither COMMITTED nor
+        DISCARDED, leaving out what the agent did itself, and from what the
+        last Cloud sync brought when the repository is linked. Each read uses
+        the intents and log as they are then, so one cursor can return
+        different entries later. The data is an Updates object. Unknown query parameters are refused.
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+        - name: after
+          in: query
+          description: >-
+            A next_cursor from an earlier read for this agent in this ledger.
+            Omit to read from the agent's registration.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/intents:
     post:
       operationId: publishIntent
       summary: Publish intent and return pre-code conflicts plus related work to assess
       description: >-
         The response data may carry warnings, advisory strings about the
-        intent itself: no scopes declared, or a symbol key such as
-        CheckoutController.checkout whose class the matching alias drops. They
-        never refuse the publish.
+        intent itself: no scopes declared, a key that ends with an operation
+        such as file:src/app.rs:modify, a depends_on naming a DISCARDED
+        intent, or an overlapping intent this agent already published on the
+        same task. They never refuse the publish. A depends_on naming an
+        intent that does not exist is refused with INVALID_INPUT. Publishing
+        the same summary, scopes and depends_on again on a task while this
+        agent's earlier intent is active returns that intent with a warning
+        and stores nothing new. The publishing agent's worktree HEAD is stored
+        as metadata.base_commit unless the request sets it.
       requestBody:
         required: true
         content:
@@ -244,10 +379,20 @@ paths:
   /v1/intents/{id}:
     get:
       operationId: getIntent
-      summary: Read one intent, its agent, and current open conflicts
+      summary: Read one intent, its agent, current open conflicts, and assessments
       description: >-
         open_conflicts carries count, ids and as_of_event, the ledger event
-        seq the ids were read at.
+        seq the ids were read at. waiting_on_human (a WaitingOnHuman) is set
+        for finished work waiting on a person, and owner_stopped_since for
+        stopped work, with the time it was last active.
+        base, when the intent has a recorded
+        base_commit and its owner a worktree, carries base_commit, head,
+        moved, commits_since_base and, when the intent declares file scopes,
+        commits_touching_scopes. It is absent for ACCEPTED, COMMITTED and
+        DISCARDED work.
+        assessments holds the latest Assessment this intent recorded of
+        each related intent, and assessed_by the latest each other intent
+        recorded of it; each is omitted when empty.
       parameters:
         - $ref: "#/components/parameters/IntentId"
       responses:
@@ -265,6 +410,9 @@ paths:
         Foremerge states which scopes overlap and how the declared operations
         relate. Whether that is a conflict, a duplicate or a dependency is a
         judgement about intent, which the agent doing the work records here.
+        When the assessment's action is waiting and the intent it waits on is
+        already waiting on this one, the response carries wait_cycle beside
+        the assessment's own fields. It is advice and changes no state.
       requestBody:
         required: true
         content:
@@ -297,8 +445,8 @@ paths:
       summary: Create leased advisory semantic claims
       description: >-
         The response data carries claims, warnings (overlap conflicts) and
-        advisory_only, plus scope_warnings when a claimed symbol key loses
-        its class to canonicalization.
+        advisory_only, plus scope_warnings when a claimed key ends with an
+        operation.
       requestBody:
         required: true
         content:
@@ -366,6 +514,42 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         default:
           $ref: "#/components/responses/Error"
+  /v1/conflicts/{id}/approvals:
+    get:
+      operationId: listConflictApprovals
+      summary: Read the resolution approvals recorded for a conflict
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: approveConflictResolution
+      summary: Approve an exact resolution and rationale as one of the conflict's parties
+      description: >-
+        The approval is immutable and bound to the conflict and the normalized
+        terms. The other party cites its apr_ id in approval_ids when it
+        resolves. A conflict shared through Foremerge Cloud whose two intents
+        have different owners can only be resolved with one.
+      parameters:
+        - $ref: "#/components/parameters/ConflictId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveConflictResolutionRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/Success"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/Error"
   /v1/conflicts/{id}/resolve:
     post:
       operationId: resolveConflict
@@ -397,6 +581,11 @@ paths:
         patch bytes. The response also carries an open_conflicts snapshot
         (count and ids of OPEN or COORDINATING conflicts touching the intent
         at that moment, and the as_of_event they were read at).
+        provenance.scope_check is an advisory comparison of the files the
+        ChangeSet changed, derived from Git, with the intent's declared file:
+        scopes (changed_files, empty_changeset, scope_drift, scope_unmet and
+        not_checked). It never refuses the publish or gates acceptance, and
+        later reads return the same object.
       requestBody:
         required: true
         content:
@@ -459,6 +648,10 @@ paths:
     post:
       operationId: acceptChangeSet
       summary: Apply validation, freshness, dependency, conflict, and Git gates
+      description: >-
+        The response data is the accepted ChangeSet. warnings, omitted when
+        empty, names each finding that was open with no recorded assessment of
+        the other intent. It changes no gate.
       parameters:
         - $ref: "#/components/parameters/ChangeSetId"
       requestBody:
@@ -483,7 +676,13 @@ paths:
         squash or rebase merge, hold every change the candidate made;
         otherwise the call fails with TARGET_DIVERGED. The response data is
         the committed ChangeSet, whose provenance.integration.method is
-        ancestor or content.
+        ancestor or content. Two advisory checks follow and never refuse the
+        record: provenance.integration.added_lines counts, as a hint, whether
+        the lines the ChangeSet added are still in the commit, and
+        provenance.integration.intent_trailers lists its Foremerge-Intent
+        trailers. When either finds something, the ChangeSet carries a
+        warnings array (dropped_lines, intent_trailer_mismatch) on this
+        response only.
       parameters:
         - $ref: "#/components/parameters/ChangeSetId"
       requestBody:
@@ -596,6 +795,10 @@ components:
       properties:
         kind:
           type: string
+          description: >
+            What sort of thing the scope names; docs/protocol.md#scope-kinds
+            defines each kind. A kind may be added in a minor release, so a
+            client reading scopes should accept a kind it does not know.
           enum: [symbol, api, schema, config, infra, test, migration, env, file, component, contract, domain]
         key:
           type: string
@@ -615,6 +818,10 @@ components:
       properties:
         kind:
           type: string
+          description: >
+            What sort of thing the scope names; docs/protocol.md#scope-kinds
+            defines each kind. A kind may be added in a minor release, so a
+            client reading scopes should accept a kind it does not know.
           enum: [symbol, api, schema, config, infra, test, migration, env, file, component, contract, domain]
         key:
           type: string
@@ -637,6 +844,10 @@ components:
       properties:
         scope:
           $ref: '#/components/schemas/Scope'
+          description: >
+            Your declared scope. For a containment match it is the scope
+            inside the container (the class member, or the file), whichever
+            intent declared it.
         your_operation:
           $ref: '#/components/schemas/Operation'
         their_operation:
@@ -645,6 +856,15 @@ components:
           $ref: '#/components/schemas/Interaction'
         asserted:
           type: boolean
+          description: >
+            False when either operation was inferred from prose, when the
+            scopes matched only loosely, or when a containment match's
+            container is not being destroyed.
+        contained_in:
+          $ref: '#/components/schemas/Scope'
+          description: >
+            Present only for a containment match: the declared class or
+            directory that contains scope. Either intent may have declared it.
     RelatedWork:
       type: object
       description: >
@@ -667,6 +887,37 @@ components:
           type: string
         asserted:
           type: boolean
+        owner_stopped_since:
+          type: string
+          description: >-
+            Set for stopped work: no live claim, not waiting on a human, and
+            nothing done on the intent for two hours. The time it was last
+            active. Findings below HIGH against it are not recorded.
+        waiting_on_human:
+          $ref: '#/components/schemas/WaitingOnHuman'
+    WaitingOnHuman:
+      type: object
+      description: >-
+        Finished work waiting on a person, never treated as stopped work.
+      required: [source, since, waited_seconds, reason]
+      properties:
+        source:
+          type: string
+          enum: [marked, accepted]
+          description: >-
+            marked when its owner marked it; accepted when its ChangeSet was
+            accepted and no landing commit has been recorded yet.
+        since:
+          type: string
+          description: When the wait began.
+        waited_seconds:
+          type: integer
+          description: Whole seconds from since to the read.
+        reason:
+          type: string
+        changeset_id:
+          type: string
+          description: The intent's current ChangeSet, when it has one.
     RecordAssessmentRequest:
       type: object
       required: [agent_id, intent_id, related_intent_id, verdict, rationale, action]
@@ -699,6 +950,65 @@ components:
           type: string
           enum: [proceeding, rescoping, waiting, abandoning]
         created_at: { type: string }
+    Updates:
+      type: object
+      required: [entries, next_cursor, more]
+      properties:
+        entries:
+          type: array
+          items: { $ref: "#/components/schemas/UpdateEntry" }
+        next_cursor:
+          type: string
+          description: >-
+            Opaque. Pass back as after to read on. It is a place in this ledger
+            for this agent; anywhere else it is refused with INVALID_INPUT.
+        more:
+          type: boolean
+          description: >-
+            True when the read stopped before the end, even if entries is
+            empty. Read on from next_cursor.
+    UpdateEntry:
+      type: object
+      required: [kind, at, event_id, agent_id, summary]
+      properties:
+        kind:
+          type: string
+          enum: [conflict, conflict_settled, conflict_approved, message, assessed, related_accepted, related_landed, related_discarded, adopted]
+        at: { type: string }
+        event_id: { type: string }
+        agent_id:
+          type: string
+          description: The agent the entry is for.
+        intent_id: { type: string }
+        other_intent_id: { type: string }
+        other_agent_id: { type: string }
+        conflict_id: { type: string }
+        changeset_id: { type: string }
+        message_id: { type: string }
+        severity: { type: string }
+        conflict_kind: { type: string }
+        scope: { $ref: "#/components/schemas/Scope" }
+        status:
+          type: string
+          enum: [RESOLVED, DISMISSED, OVERRIDDEN]
+          description: >-
+            How a conflict was settled. On a conflict entry it is set when a
+            settled conflict was seen again, and that decision still stands.
+        text:
+          type: string
+          description: Words someone wrote, such as a message or a rationale.
+        verdict:
+          type: string
+          enum: [conflicts, compatible, duplicate, depends_on]
+        action:
+          type: string
+          enum: [proceeding, rescoping, waiting, abandoning]
+        commit:
+          type: string
+          description: >-
+            For related_accepted the accepted commit, which has not landed yet;
+            for related_landed the commit the work landed in.
+        summary: { type: string }
     RegisterAgentRequest:
       type: object
       required: [name]
@@ -739,9 +1049,16 @@ components:
           items:
             type: string
           default: []
+          description: >-
+            Intent ids this work relies on. Each must exist, or the publish is
+            refused with INVALID_INPUT naming every unknown id. Not enforced at
+            acceptance; list ids in a ChangeSet's dependencies for that.
         metadata:
           type: object
           default: {}
+          description: >-
+            Extra context stored with the intent. Foremerge adds base_commit,
+            the publishing agent's worktree HEAD, unless it is already set.
     ClaimWorkRequest:
       type: object
       required: [agent_id, intent_id, scopes]
@@ -803,6 +1120,41 @@ components:
         rationale:
           type: string
           minLength: 1
+        coordination_message_ids:
+          type: array
+          maxItems: 32
+          default: []
+          description: >-
+            msg_ ids linked to this conflict where the parties agreed, kept as
+            provenance. On a local conflict they never change who may resolve.
+          items:
+            type: string
+            pattern: "^msg_"
+        approval_ids:
+          type: array
+          maxItems: 1
+          default: []
+          description: >-
+            The other party's apr_ approval of these exact terms. Required for
+            a conflict shared through Foremerge Cloud whose two intents have
+            different owners; optional evidence on a local conflict.
+          items:
+            type: string
+            pattern: "^apr_"
+    ApproveConflictResolutionRequest:
+      type: object
+      required: [agent_id, resolution, rationale]
+      properties:
+        agent_id:
+          type: string
+        resolution:
+          type: string
+          minLength: 1
+          maxLength: 256
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 4096
     TestEvidence:
       type: object
       required: [command, status]
@@ -946,6 +1298,39 @@ components:
       properties:
         agent_id:
           type: string
+    WaitAction:
+      type: object
+      required: [agent_id, reason]
+      properties:
+        agent_id:
+          type: string
+        reason:
+          type: string
+          minLength: 1
+          description: >-
+            What the work waits for, shown to other agents. An empty or
+            whitespace-only reason is rejected with INVALID_INPUT.
+    AdoptAction:
+      type: object
+      required: [agent_id, reason]
+      properties:
+        agent_id:
+          type: string
+          description: The adopting agent, which becomes the intent's owner.
+        reason:
+          type: string
+          minLength: 1
+          description: >-
+            Why the work is being taken over. Recorded on the intent.adopted
+            event and shown to the previous owner if it returns; an empty or
+            whitespace-only reason is rejected with INVALID_INPUT.
+        allow_published_changeset:
+          type: boolean
+          default: false
+          description: >-
+            Adopt even though the intent has a published ChangeSet, which may
+            be finished work waiting on review. Waives the
+            PUBLISHED_CHANGESET refusal only, never the other gates.
     DiscardAction:
       type: object
       required: [agent_id, reason]

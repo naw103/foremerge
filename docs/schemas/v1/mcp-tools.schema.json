@@ -1,0 +1,3222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/naw103/foremerge/main/docs/schemas/v1/mcp-tools.schema.json",
+  "title": "Foremerge MCP tools",
+  "description": "For each MCP tool, <tool>.input is the input schema tools/list advertises and <tool>.result is the JSON a successful call returns, as the first text block and, when it is an object, as structuredContent. A failed call returns ToolError with isError set. Within 1.x a release may add a field, and a value to a field that lists x-known-values, so accept ones you do not know.",
+  "$defs": {
+    "accept_changeset.input": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The ChangeSet to accept (chg_...), as returned by publish_changeset."
+        },
+        "git_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional commit to accept. Defaults to the ref recorded at publication, then the worktree HEAD. Whatever it names must resolve to the current worktree HEAD."
+        }
+      },
+      "required": [
+        "changeset_id"
+      ],
+      "additionalProperties": false
+    },
+    "accept_changeset.result": {
+      "$ref": "#/$defs/ChangeSet"
+    },
+    "adopt_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...), which becomes the intent's owner."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The stopped agent's intent (int_...) to take over."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why you are taking it over, for example the owner's session ended mid-task. Required and recorded; the previous owner is shown it if it returns."
+        },
+        "allow_published_changeset": {
+          "type": "boolean",
+          "default": false,
+          "description": "Adopt even though the intent has a published ChangeSet. Waives that refusal only, never the three gates."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "adopt_work.result": {
+      "$ref": "#/$defs/Intent"
+    },
+    "approve_conflict_resolution.input": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string",
+          "pattern": "^cfl_[A-Za-z0-9_.-]+$",
+          "maxLength": 128,
+          "description": "The conflict (cfl_...)."
+        },
+        "agent_id": {
+          "type": "string",
+          "pattern": "^agt_[A-Za-z0-9_.-]+$",
+          "maxLength": 128,
+          "description": "Your agent id; you must own one of its intents."
+        },
+        "resolution": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "As the resolver will send it."
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "As the resolver will send it."
+        }
+      },
+      "required": [
+        "conflict_id",
+        "agent_id",
+        "resolution",
+        "rationale"
+      ],
+      "additionalProperties": false
+    },
+    "approve_conflict_resolution.result": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConflictResolutionApproval"
+        },
+        {
+          "$ref": "#/$defs/CloudAuthoritativeMutationOutcome"
+        }
+      ]
+    },
+    "check_conflicts.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Optional caller agent id. Informational only; it does not change which work is compared."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A published intent (int_...) to check. Provide this or intent."
+        },
+        "intent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id. Passing an intent id here is rejected; use intent_id."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "symbol",
+                  "api",
+                  "schema",
+                  "config",
+                  "infra",
+                  "test",
+                  "migration",
+                  "env",
+                  "file",
+                  "component",
+                  "contract",
+                  "domain"
+                ],
+                "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive."
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "add",
+                  "extend",
+                  "modify",
+                  "replace",
+                  "remove",
+                  "rename",
+                  "migrate"
+                ],
+                "description": "What this intent does to this scope. add/extend/modify preserve what other work depends on; replace/remove/rename/migrate do not."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "operation"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Scopes to compare, each with the operation you would perform. With intent text, these are the proposed scopes. With intent_id, non-empty scopes replace the intent's own for this check only."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "check_conflicts.result": {
+      "$ref": "#/$defs/ConflictReport"
+    },
+    "claim_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Your agent id (agt_...). Must own the intent."
+        },
+        "intent_id": {
+          "type": "string",
+          "description": "Your intent (int_...) that the claims belong to."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "symbol",
+                  "api",
+                  "schema",
+                  "config",
+                  "infra",
+                  "test",
+                  "migration",
+                  "env",
+                  "file",
+                  "component",
+                  "contract",
+                  "domain"
+                ],
+                "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive."
+              }
+            },
+            "required": [
+              "kind",
+              "key"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "description": "The scopes to claim. Use the scopes declared on the intent; operations are not repeated here."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Optional note shown to other agents explaining why you hold the claim."
+        },
+        "lease_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 3600,
+          "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew, and ask for longer before a long run or wait."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "scopes"
+      ],
+      "additionalProperties": false
+    },
+    "claim_work.result": {
+      "$ref": "#/$defs/ClaimOutcome"
+    },
+    "coordinate_with_agent.input": {
+      "type": "object",
+      "properties": {
+        "from_agent_id": {
+          "type": "string",
+          "description": "Your agent id (agt_...)."
+        },
+        "to_agent_id": {
+          "type": "string",
+          "description": "The recipient's agent id (agt_...), for example the owner of the conflicting intent."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What you propose or need, in plain language."
+        },
+        "conflict_id": {
+          "type": "string",
+          "description": "Optional stored conflict (cfl_...) this message is about. An eph_ id from a what-if check_conflicts is rejected with NOT_FOUND. May be combined with changeset_id."
+        },
+        "changeset_id": {
+          "type": "string",
+          "description": "Optional ChangeSet (chg_...) this message is about. Must exist."
+        }
+      },
+      "required": [
+        "from_agent_id",
+        "to_agent_id",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "coordinate_with_agent.result": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CoordinationMessage"
+        },
+        {
+          "$ref": "#/$defs/CloudAuthoritativeMutationOutcome"
+        }
+      ]
+    },
+    "discard_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...). Must own the intent."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The intent (int_...) to discard."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the work is being closed: why it was abandoned, or how it landed. Required and recorded in the event log."
+        },
+        "landed_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "discard_work.result": {
+      "$ref": "#/$defs/Intent"
+    },
+    "get_changeset.input": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The ChangeSet id (chg_...)."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "get_changeset.result": {
+      "$ref": "#/$defs/ChangeSet"
+    },
+    "get_intent.input": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The intent id (int_...)."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "get_intent.result": {
+      "$ref": "#/$defs/IntentDetail"
+    },
+    "list_agents.input": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "list_agents.result": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Agent"
+      }
+    },
+    "list_conflict_approvals.input": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string",
+          "pattern": "^cfl_[A-Za-z0-9_.-]+$",
+          "maxLength": 128,
+          "description": "The conflict (cfl_...)."
+        }
+      },
+      "required": [
+        "conflict_id"
+      ],
+      "additionalProperties": false
+    },
+    "list_conflict_approvals.result": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ConflictResolutionApproval"
+      }
+    },
+    "mark_waiting.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...). Must own the intent."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your intent (int_...)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "What the work waits for, shown to other agents, for example review of pull request 61. Required when waiting is true."
+        },
+        "waiting": {
+          "type": "boolean",
+          "default": true,
+          "description": "true marks the work as waiting; false resumes it."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id"
+      ],
+      "additionalProperties": false
+    },
+    "mark_waiting.result": {
+      "$ref": "#/$defs/IntentDetail"
+    },
+    "publish_changeset.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Your agent id (agt_...). Must own the intent."
+        },
+        "intent_id": {
+          "type": "string",
+          "description": "The intent (int_...) this implementation fulfils."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the change does, in one or two sentences."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Changed file paths. Left empty, they are inferred from uncommitted changes only, so list them for committed work."
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Code symbols added or changed. Left empty, they are inferred from uncommitted changes only, so list them for committed work."
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Named interfaces or agreements this change affects, for example payment-provider."
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Intent ids (int_...) this change builds on, and the dependency list acceptance enforces. accept_changeset refuses with UNSATISFIED_DEPENDENCY unless each is ACCEPTED or COMMITTED and its accepted commit (or, once COMMITTED, its integration commit) is in this change's Git history. Intent ids only: not package or library names."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "string",
+                "description": "The command you ran, for example cargo test."
+              },
+              "status": {
+                "type": "string",
+                "description": "Its outcome as you observed it, for example passed or failed."
+              },
+              "summary": {
+                "type": "string",
+                "description": "Optional short note on what ran or failed."
+              }
+            },
+            "required": [
+              "command",
+              "status"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Tests you ran yourself. Recorded as history only; acceptance relies on run_verification, not on this list."
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "The decision, for example Use a provider trait."
+              },
+              "rationale": {
+                "type": "string",
+                "description": "Why you chose it."
+              },
+              "alternatives": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "Options you considered and rejected."
+              }
+            },
+            "required": [
+              "title",
+              "rationale"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Design decisions a reviewer or later agent should know about."
+        },
+        "provenance": {
+          "type": "object",
+          "default": {},
+          "description": "Optional JSON object of your own context, such as a prompt or task reference. Foremerge adds Git provenance under provenance.git."
+        },
+        "git_ref": {
+          "type": "string",
+          "description": "Candidate commit. Omit it: it defaults to the worktree's HEAD, and acceptance rejects any other commit with STALE_CHANGESET."
+        },
+        "base_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "True diff base when known (for example the fork point of this agent branch); defaults to the candidate commit's first parent."
+        },
+        "worktree": {
+          "type": "string",
+          "description": "Path of the Git worktree holding the change. Defaults to your registered worktree, then the server's working directory. Must belong to your registered repository."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "publish_changeset.result": {
+      "$ref": "#/$defs/ChangeSet"
+    },
+    "publish_intent.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Your agent id (agt_...) from register_agent."
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short name of the task this belongs to, for example payments-provider. Intents with the same task text share one task record."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What you are going to change, in one sentence."
+        },
+        "rationale": {
+          "type": "string",
+          "description": "Optional reason for the change."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "symbol",
+                  "api",
+                  "schema",
+                  "config",
+                  "infra",
+                  "test",
+                  "migration",
+                  "env",
+                  "file",
+                  "component",
+                  "contract",
+                  "domain"
+                ],
+                "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive."
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "add",
+                  "extend",
+                  "modify",
+                  "replace",
+                  "remove",
+                  "rename",
+                  "migrate"
+                ],
+                "description": "What this intent does to this scope. add/extend/modify preserve what other work depends on; replace/remove/rename/migrate do not."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "operation"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Every scope this work will touch, each with the operation performed on it. Conflict detection relies on these, so declare them all."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. Recorded for the coordination graph and reported as dependents by query_work, but not enforced: to make acceptance require them, also list them in publish_changeset's dependencies."
+        },
+        "metadata": {
+          "type": "object",
+          "default": {},
+          "description": "Optional JSON object of extra context stored with the intent. Foremerge adds base_commit, your worktree HEAD, unless you set it."
+        }
+      },
+      "required": [
+        "agent_id",
+        "task",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "publish_intent.result": {
+      "$ref": "#/$defs/PublishIntentOutcome"
+    },
+    "query_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Only intents owned by this agent (agt_...)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Only intents in this lifecycle status: INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED. Case-insensitive."
+        },
+        "scope": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "symbol",
+                "api",
+                "schema",
+                "config",
+                "infra",
+                "test",
+                "migration",
+                "env",
+                "file",
+                "component",
+                "contract",
+                "domain"
+              ],
+              "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive."
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "additionalProperties": false,
+          "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments ignoring namespace and case, so unrelated same-named symbols can appear."
+        },
+        "open": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only intents that are neither COMMITTED nor DISCARDED, applied before limit. Use with agent_id to list your own open work."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 50,
+          "description": "Maximum number of intents to return, from 1 to 500. Default 50."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "query_work.result": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/WorkItem"
+      }
+    },
+    "read_updates.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...)."
+        },
+        "after": {
+          "type": "string",
+          "description": "A next_cursor from an earlier read. Omit to read from your registration."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 50,
+          "description": "Most entries to return, 1 to 500."
+        }
+      },
+      "required": [
+        "agent_id"
+      ],
+      "additionalProperties": false
+    },
+    "read_updates.result": {
+      "$ref": "#/$defs/Updates"
+    },
+    "record_assessment.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...). Must own intent_id."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your intent (int_...) whose publish returned the related_work."
+        },
+        "related_intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The other intent (int_...) from the related_work entry you are assessing. It may belong to another agent or be one of your own."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "conflicts",
+            "compatible",
+            "duplicate",
+            "depends_on"
+          ],
+          "description": "conflicts: the two plans cannot both land as written. compatible: they can. duplicate: the same work twice. depends_on: yours needs theirs to land first."
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why you reached that verdict, specific enough for a later reader to check."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "proceeding",
+            "rescoping",
+            "waiting",
+            "abandoning"
+          ],
+          "description": "What you will do next. proceeding: continue as planned. rescoping: change your scopes first. waiting: hold until the other work lands. abandoning: drop your intent (then call discard_work)."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "related_intent_id",
+        "verdict",
+        "rationale",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "record_assessment.result": {
+      "$ref": "#/$defs/AssessmentOutcome"
+    },
+    "record_commit.input": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An ACCEPTED ChangeSet (chg_...)."
+        },
+        "git_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The landed commit, as a SHA or ref such as main, resolved in the ChangeSet's worktree."
+        }
+      },
+      "required": [
+        "changeset_id",
+        "git_ref"
+      ],
+      "additionalProperties": false
+    },
+    "record_commit.result": {
+      "$ref": "#/$defs/ChangeSet"
+    },
+    "register_agent.input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A readable name for this agent, for example payments-stripe."
+        },
+        "model": {
+          "type": "string",
+          "description": "Optional model identifier, for example the LLM you are running as."
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional skills or areas, for example rust or payments, shown to other agents."
+        },
+        "worktree": {
+          "type": "string",
+          "description": "Path to your Git worktree, inside the repository this server is bound to. Recommended."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "register_agent.result": {
+      "$ref": "#/$defs/RegisterAgentOutcome"
+    },
+    "resolve_conflict.input": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string",
+          "pattern": "^cfl_",
+          "description": "The conflict to resolve (cfl_...), from check_conflicts, publish_intent or status."
+        },
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...). Your intent must be one of the conflict's two parties."
+        },
+        "resolution": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short title for the agreed outcome, for example sequenced: provider abstraction lands first, or split scopes. No fixed vocabulary."
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this resolves the clash. Must be non-empty; its content is not checked."
+        },
+        "coordination_message_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^msg_[A-Za-z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "maxItems": 32,
+          "default": [],
+          "description": "Optional msg_ ids where the parties agreed, kept as provenance."
+        },
+        "approval_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^apr_[A-Za-z0-9_.-]+$",
+            "maxLength": 128
+          },
+          "maxItems": 1,
+          "default": [],
+          "description": "The other party's apr_ approval of these exact terms. Required for a Cloud-shared conflict between two owners."
+        }
+      },
+      "required": [
+        "conflict_id",
+        "agent_id",
+        "resolution",
+        "rationale"
+      ],
+      "additionalProperties": false
+    },
+    "resolve_conflict.result": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Conflict"
+        },
+        {
+          "$ref": "#/$defs/CloudAuthoritativeMutationOutcome"
+        }
+      ]
+    },
+    "run_verification.input": {
+      "type": "object",
+      "properties": {
+        "changeset_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The ChangeSet (chg_...) to verify. Must be PROVISIONAL or VALIDATED."
+        },
+        "check": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "Name of a check an operator registered with foremerge checks set, for example test. Unknown names are rejected."
+        }
+      },
+      "required": [
+        "changeset_id",
+        "check"
+      ],
+      "additionalProperties": false
+    },
+    "run_verification.result": {
+      "$ref": "#/$defs/Validation"
+    },
+    "start_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...). Must own the intent."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your CLAIMED intent (int_...)."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id"
+      ],
+      "additionalProperties": false
+    },
+    "start_work.result": {
+      "$ref": "#/$defs/Intent"
+    },
+    "status.input": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "status.result": {
+      "$ref": "#/$defs/StatusReport"
+    },
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "ACTIVE"
+          ]
+        },
+        "registered_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "model",
+        "capabilities",
+        "worktree",
+        "git_branch",
+        "git_head",
+        "status",
+        "registered_at"
+      ]
+    },
+    "Assessment": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "related_intent_id": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/AssessmentVerdict"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/AssessmentAction"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "intent_id",
+        "related_intent_id",
+        "verdict",
+        "rationale",
+        "action",
+        "created_at"
+      ]
+    },
+    "AssessmentAction": {
+      "type": "string",
+      "x-known-values": [
+        "proceeding",
+        "rescoping",
+        "waiting",
+        "abandoning"
+      ]
+    },
+    "AssessmentOutcome": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "related_intent_id": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/AssessmentVerdict"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/$defs/AssessmentAction"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "wait_cycle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitCycle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when this assessment's action is `waiting` and the intent it waits\non is already waiting, directly or through other intents, on this one."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "intent_id",
+        "related_intent_id",
+        "verdict",
+        "rationale",
+        "action",
+        "created_at"
+      ],
+      "description": "What `record_assessment` returns: the stored assessment, plus the wait\ncycle it closed, if it closed one.\n\nIt dereferences to the `Assessment`, and serializes as the assessment's\nown fields with `wait_cycle` beside them only when there is one, so a\ncaller that reads the assessment sees no difference."
+    },
+    "AssessmentVerdict": {
+      "type": "string",
+      "x-known-values": [
+        "conflicts",
+        "compatible",
+        "duplicate",
+        "depends_on"
+      ]
+    },
+    "BaseDrift": {
+      "type": "object",
+      "properties": {
+        "base_commit": {
+          "type": "string",
+          "description": "The commit the intent was planned against: its `metadata.base_commit`."
+        },
+        "head": {
+          "type": "string",
+          "description": "The owning agent's worktree `HEAD` at the time of this read."
+        },
+        "moved": {
+          "type": "boolean",
+          "description": "True when `head` is no longer `base_commit`."
+        },
+        "commits_since_base": {
+          "type": "integer",
+          "description": "Commits reachable from `head` and not from `base_commit`.",
+          "minimum": 0
+        },
+        "commits_touching_scopes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Of those, the commits that change a declared `file:` scope. Absent\nwhen the intent declares no `file:` scope.",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "base_commit",
+        "head",
+        "moved",
+        "commits_since_base"
+      ],
+      "description": "An intent's recorded base commit against its owner's worktree `HEAD` now.\n\nAdvisory and cheap: two `git rev-list --count` calls at most. The agent's\nown commits count as well as anyone else's, because Git cannot tell them\napart; what it answers is whether the tree the plan was made against has\nchanged under the scopes the plan declared."
+    },
+    "ChangeSet": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TestEvidence"
+          }
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DecisionInput"
+          }
+        },
+        "provenance": {
+          "description": "The publisher's own JSON, to which Foremerge adds git, scope_check and, once the work has landed, integration. docs/protocol.md describes them, and entities.schema.json defines ScopeCheck and IntegrationEvidence."
+        },
+        "base_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accepted_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "integration_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "supersedes_changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "SUPERSEDED"
+          ]
+        },
+        "acceptance_verification": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What Foremerge actually knew about this work when it was accepted:\n`VERIFIED`, `FAILED` or `UNVERIFIED`. `None` until acceptance.",
+          "default": null,
+          "x-known-values": [
+            "VERIFIED",
+            "FAILED",
+            "UNVERIFIED"
+          ]
+        },
+        "acceptance_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why unverified or failing work was accepted anyway. Recorded so the\naudit trail never has to imply a check ran when none did.",
+          "default": null
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "open_conflicts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenConflicts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Open or coordinating conflicts touching this ChangeSet's intent at the\nmoment the response was produced. Populated on `publish_changeset`\nresponses so an earlier publisher learns about conflicts created by\nlater publishes; absent on stored records and other reads."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the call that returned this ChangeSet. On\n`accept_changeset`, set when the intent was accepted past an OPEN or\nCOORDINATING finding it has not assessed. On `record_commit`, entries\nstarting `dropped_lines` when the commit seems to lack lines the\naccepted ChangeSet added, and `intent_trailer_mismatch` when its\n`Foremerge-Intent` trailers name only other intents; the evidence\nbehind them stays in `provenance.integration`. Never a refusal: the\ngates decide exactly as they would without it. Absent on stored records\nand other reads."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "task_id",
+        "intent_id",
+        "summary",
+        "files",
+        "symbols",
+        "contracts",
+        "dependencies",
+        "tests",
+        "decisions",
+        "provenance",
+        "base_ref",
+        "git_ref",
+        "accepted_commit",
+        "integration_commit",
+        "supersedes_changeset_id",
+        "fingerprint",
+        "status",
+        "acceptance_verification",
+        "acceptance_reason",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "Claim": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "ACTIVE",
+            "RELEASED"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "intent_id",
+        "scope",
+        "status",
+        "reason",
+        "lease_expires_at",
+        "created_at"
+      ]
+    },
+    "ClaimOutcome": {
+      "type": "object",
+      "properties": {
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Claim"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Conflict"
+          }
+        },
+        "advisory_only": {
+          "type": "boolean"
+        },
+        "scope_warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the claimed scopes themselves, as opposed to\noverlaps with other claims, such as a key that ends with an operation\n(`file:src/app.rs:modify`). `warnings` holds conflicts, so these live\napart."
+        }
+      },
+      "required": [
+        "claims",
+        "warnings",
+        "advisory_only"
+      ]
+    },
+    "CloudAuthoritativeMutationOutcome": {
+      "type": "object",
+      "properties": {
+        "local_projection_state": {
+          "type": "string"
+        },
+        "cloud": {
+          "$ref": "#/$defs/CloudMutationDelivery"
+        }
+      },
+      "required": [
+        "local_projection_state",
+        "cloud"
+      ]
+    },
+    "CloudMutationDelivery": {
+      "type": "object",
+      "properties": {
+        "delivery_state": {
+          "type": "string"
+        },
+        "canonical": {
+          "type": "boolean"
+        },
+        "link_id": {
+          "type": "string"
+        },
+        "tenant_id": {
+          "type": "string"
+        },
+        "command_id": {
+          "type": "string"
+        },
+        "origin_id": {
+          "type": "string"
+        },
+        "origin_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "project_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "first_event_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "last_event_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "replayed": {
+          "type": "boolean"
+        },
+        "result": {
+          "description": "The coordinator's own answer to the command."
+        }
+      },
+      "required": [
+        "delivery_state",
+        "canonical",
+        "link_id",
+        "tenant_id",
+        "command_id",
+        "origin_id",
+        "origin_seq",
+        "project_id",
+        "project_version",
+        "first_event_seq",
+        "last_event_seq",
+        "replayed",
+        "result"
+      ],
+      "description": "Evidence returned by the delivery barrier after the coordinator has\ndurably accepted the exact immutable command."
+    },
+    "Conflict": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "destructive_vs_additive",
+            "divergent_rewrite",
+            "shared_contract",
+            "duplicate_work",
+            "overlapping_claim"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "score": {
+          "type": "number"
+        },
+        "source_intent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_intent_id": {
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "suggestion": {
+          "type": "string"
+        },
+        "evidence": {
+          "description": "What the rule saw, as an object. Its members depend on the rule; docs/conflict-detection.md describes them."
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "OPEN",
+            "COORDINATING",
+            "RESOLVED",
+            "DISMISSED",
+            "OVERRIDDEN"
+          ]
+        },
+        "detected_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "previously_settled": {
+          "type": "boolean",
+          "description": "True when this response came from a new detection of an identity whose\nlifecycle was already settled. Redetection never silently reopens a\nresolved, dismissed, or operator-overridden conflict."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "severity",
+        "score",
+        "source_intent_id",
+        "target_intent_id",
+        "scope",
+        "explanation",
+        "suggestion",
+        "evidence",
+        "status",
+        "detected_at"
+      ]
+    },
+    "ConflictReport": {
+      "type": "object",
+      "properties": {
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Conflict"
+          }
+        },
+        "checked_intents": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocking": {
+          "type": "boolean"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "ephemeral": {
+          "type": "boolean",
+          "description": "True when the findings came from an in-memory what-if comparison\nrather than the stored conflicts: their `eph_` ids are new on every\ncall, are not recorded, and are refused by `coordinate_with_agent`\nand `resolve_conflict`. False for the persisted read of an intent's\nOPEN or COORDINATING conflicts, whose `cfl_` ids are stable.",
+          "default": false
+        },
+        "as_of_event": {
+          "type": "integer",
+          "default": 0,
+          "description": "The ledger's latest event sequence number, read in the same\ntransaction as the findings, so two reports can be compared: equal\nvalues saw the same conflict state."
+        },
+        "stopped_work": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Intents whose owner has stopped and whose findings below HIGH were\ntherefore left out of `conflicts`. Present only on a what-if check."
+        }
+      },
+      "required": [
+        "conflicts",
+        "checked_intents",
+        "blocking",
+        "policy",
+        "ephemeral",
+        "as_of_event"
+      ]
+    },
+    "ConflictResolutionApproval": {
+      "type": "object",
+      "properties": {
+        "approval_id": {
+          "type": "string"
+        },
+        "conflict_id": {
+          "type": "string"
+        },
+        "approver_agent_id": {
+          "type": "string"
+        },
+        "resolution": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "proposal_digest": {
+          "type": "string"
+        },
+        "approved_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "approval_id",
+        "conflict_id",
+        "approver_agent_id",
+        "resolution",
+        "rationale",
+        "proposal_digest",
+        "approved_at"
+      ],
+      "description": "A materialized canonical approval bound to one exact proposal digest."
+    },
+    "CoordinationMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "from_agent_id": {
+          "type": "string"
+        },
+        "to_agent_id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "conflict_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "UNREAD"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "from_agent_id",
+        "to_agent_id",
+        "message",
+        "conflict_id",
+        "changeset_id",
+        "status",
+        "created_at"
+      ]
+    },
+    "DecisionInput": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "title",
+        "rationale",
+        "alternatives"
+      ]
+    },
+    "Intent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScopeClaim"
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "metadata": {
+          "description": "The publisher's own JSON. Foremerge adds base_commit, the commit the plan was made against, unless the publisher set it."
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "When something last happened on this intent: a lifecycle change, a\nclaim or a lease renewal, a ChangeSet, a validation run (pass or fail,\nwhoever ran it), a waiting mark, or an adoption. Assessments are kept\nin their own table and count too. Liveness is measured from this, per\nintent, rather than from the owning agent's last call.",
+          "format": "date-time"
+        },
+        "open_conflicts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenConflicts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Open or coordinating conflicts touching this intent at the moment the\nresponse was produced. Populated on `start_work` responses; absent on\nstored records and other reads."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the call that returned this intent. On\n`start_work`, set when work started past an OPEN or COORDINATING\nfinding whose other intent this intent has not assessed. Never a\nrefusal, and absent on stored records and other reads."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "task_id",
+        "task",
+        "summary",
+        "rationale",
+        "scopes",
+        "depends_on",
+        "metadata",
+        "status",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "IntentDetail": {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "agent": {
+          "$ref": "#/$defs/Agent"
+        },
+        "open_conflicts": {
+          "$ref": "#/$defs/OpenConflicts"
+        },
+        "waiting_on_human": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitingOnHuman"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when the intent is finished work waiting on a person."
+        },
+        "owner_stopped_since": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set when the intent is stopped work, as on a `related_work` entry: the\ntime it was last active.",
+          "format": "date-time"
+        },
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseDrift"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How far the owning agent's worktree has moved since the intent was\npublished. Absent when the intent has no recorded base commit, its\nowner has no worktree, either commit cannot be read, or the intent is\nalready ACCEPTED, COMMITTED or DISCARDED."
+        },
+        "assessments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Assessment"
+          },
+          "description": "The latest assessment this intent recorded of each related intent,\nwith its verdict, action and rationale: what its owner decided, for\nexample `waiting`, read back after a context summary."
+        },
+        "assessed_by": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Assessment"
+          },
+          "description": "The latest assessment each other intent recorded of this one."
+        }
+      },
+      "required": [
+        "intent",
+        "agent",
+        "open_conflicts"
+      ],
+      "description": "Full read view of one intent for the CLI `intent show` convenience."
+    },
+    "Interaction": {
+      "description": "How two declared operations on the same scope relate.",
+      "type": "string",
+      "x-known-values": [
+        "destructive_vs_additive",
+        "divergent_rewrite",
+        "shared_contract"
+      ]
+    },
+    "OpenConflicts": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "as_of_event": {
+          "type": "integer",
+          "default": 0,
+          "description": "The ledger's latest event sequence number, read in the same\ntransaction as `ids`. On a write response it includes that write's\nown events."
+        }
+      },
+      "required": [
+        "count",
+        "ids",
+        "as_of_event"
+      ],
+      "description": "A snapshot of the OPEN or COORDINATING conflicts touching one intent."
+    },
+    "Operation": {
+      "description": "What an intent will do to one semantic scope.\n\nDeclared by the agent rather than inferred from its prose. The agent\nalready knows which it means, and English paraphrase is not recoverable by\nkeyword matching: \"consolidate onto Stripe\", \"cut over to Stripe\" and\n\"replace with Stripe\" are one operation written three ways, and a fixed\nvocabulary will always be one phrasing behind.",
+      "type": "string",
+      "x-known-values": [
+        "add",
+        "extend",
+        "modify",
+        "replace",
+        "remove",
+        "rename",
+        "migrate"
+      ]
+    },
+    "PublishIntentOutcome": {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Conflict"
+          }
+        },
+        "related_work": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RelatedWork"
+          },
+          "description": "Other active intents that touch this one, with the overlap stated as\nfact. The caller is expected to assess each and record what it decided."
+        },
+        "assessment_required": {
+          "type": "boolean",
+          "description": "True while any surfaced item has not yet been assessed by this agent.",
+          "default": false
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the intent itself, as opposed to conflicts with\nother agents: no scopes declared, a `symbol:` key whose class the\nmatching alias drops, and, when a repository opts in, a symbol that\nappears nowhere in the worktree. Never a refusal."
+        },
+        "cloud": {
+          "$ref": "#/$defs/CloudMutationDelivery",
+          "description": "Set only in a repository linked to Foremerge Cloud: the coordinator's receipt."
+        }
+      },
+      "required": [
+        "intent",
+        "conflicts",
+        "assessment_required"
+      ]
+    },
+    "RegisterAgentOutcome": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "registered_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Advisory notes about the registration itself. Empty in the normal case."
+        },
+        "cloud": {
+          "$ref": "#/$defs/CloudMutationDelivery",
+          "description": "Set only in a repository linked to Foremerge Cloud: the coordinator's receipt."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "model",
+        "capabilities",
+        "worktree",
+        "git_branch",
+        "git_head",
+        "status",
+        "registered_at"
+      ],
+      "description": "A registration, plus anything the caller should know about it.\n\nThe agent is flattened, so the response keeps the shape callers already\ndepend on and gains `warnings` only when there is something to say."
+    },
+    "RelatedWork": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "overlap": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScopeOverlapView"
+          }
+        },
+        "why_surfaced": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why this intent was surfaced when no operation pair asserts a conflict,\nfor example similar wording that may indicate duplicated work."
+        },
+        "asserted": {
+          "type": "boolean",
+          "description": "True when at least one overlap is a declared operation pair, so\nForemerge is stating a conflict rather than offering a candidate."
+        },
+        "owner_stopped_since": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set when nobody is doing this work any more: it is in INTENT, CLAIMED,\nIN_PROGRESS or PROVISIONAL, holds no live claim, is not waiting on a\nhuman, and nothing has happened on it for longer than\n`AGENT_STALE_AFTER_SECONDS`. The value is when it was last active (see\n`updated_at`). Findings below HIGH against such an intent are\nnot recorded as conflicts, and unless a HIGH one was recorded it needs\nno assessment; it is listed so that an agent continuing the same work\nadopts it instead of duplicating it.",
+          "format": "date-time"
+        },
+        "waiting_on_human": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitingOnHuman"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when this is finished work waiting on a person: a review, or a\ncommit that is not in Git yet. It is never stopped work, so findings\nagainst it are recorded and it asks for an assessment like live work."
+        }
+      },
+      "required": [
+        "intent_id",
+        "agent_id",
+        "agent",
+        "task",
+        "summary",
+        "status",
+        "overlap",
+        "asserted"
+      ],
+      "description": "Another agent's active intent surfaced for the caller to assess.\n\nForemerge retrieves candidates and states what overlaps; the calling agent\ndecides what it means and records that decision."
+    },
+    "Scope": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "symbol",
+            "api",
+            "schema",
+            "config",
+            "infra",
+            "test",
+            "migration",
+            "env",
+            "file",
+            "component",
+            "contract",
+            "domain"
+          ]
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "key"
+      ]
+    },
+    "ScopeClaim": {
+      "type": "object",
+      "description": "A semantic scope together with what the declaring intent will do to it.\n\nAn intent commonly treats its scopes differently, replacing one while\nadding another, so the operation belongs here rather than on the intent.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "symbol",
+            "api",
+            "schema",
+            "config",
+            "infra",
+            "test",
+            "migration",
+            "env",
+            "file",
+            "component",
+            "contract",
+            "domain"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/Operation"
+        },
+        "inferred": {
+          "type": "boolean",
+          "description": "True when the operation was inferred from prose instead of declared,\nwhich happens only for CLI callers who write a `--scope` without the\n`=OPERATION` suffix. An inferred operation never produces an asserted\nconflict."
+        }
+      },
+      "required": [
+        "kind",
+        "key",
+        "operation"
+      ]
+    },
+    "ScopeOverlapView": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/Scope",
+          "description": "Your declared scope, or for a containment match the scope inside the\ncontainer (the member, the file), whichever side declared it."
+        },
+        "your_operation": {
+          "$ref": "#/$defs/Operation"
+        },
+        "their_operation": {
+          "$ref": "#/$defs/Operation"
+        },
+        "interaction": {
+          "$ref": "#/$defs/Interaction"
+        },
+        "asserted": {
+          "type": "boolean",
+          "description": "False when either side's operation was inferred from prose, when the\nscopes matched loosely, or when a containment match's container is\nnot being destroyed."
+        },
+        "contained_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set for a containment match: the declared class or directory that\ncontains `scope`. Either side may have declared it."
+        }
+      },
+      "required": [
+        "scope",
+        "your_operation",
+        "their_operation",
+        "interaction",
+        "asserted"
+      ],
+      "description": "One overlapping scope between two intents, stated as fact."
+    },
+    "StatusAgent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_seen_at": {
+          "type": "string",
+          "description": "When this agent last called Foremerge.",
+          "default": "",
+          "format": "date-time"
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "Whether it has been silent for longer than `AGENT_STALE_AFTER_SECONDS`.\nRegistration status alone never expires, so without this a fleet that\ndied hours ago still reports as fully active.",
+          "default": false
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "model",
+        "worktree",
+        "last_seen_at",
+        "stale"
+      ]
+    },
+    "StatusChangeSetGroup": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "SUPERSEDED"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Populated for non-terminal statuses (PROVISIONAL, VALIDATED, and\nACCEPTED), newest first; terminal groups carry the count only."
+        },
+        "omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Ids left out of `ids` by the limit. Zero for terminal groups."
+        }
+      },
+      "required": [
+        "status",
+        "count",
+        "ids",
+        "omitted"
+      ]
+    },
+    "StatusClaim": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "agent_name": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "lease_expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "agent_name",
+        "intent_id",
+        "scope",
+        "lease_expires_at"
+      ]
+    },
+    "StatusConflict": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The overlapping scope recorded on the conflict, when one exists."
+        },
+        "source_intent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Absent when the conflict has no recorded source intent."
+        },
+        "source_agent_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_intent_id": {
+          "type": "string"
+        },
+        "target_agent_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "severity",
+        "status",
+        "scope",
+        "source_intent_id",
+        "source_agent_name",
+        "target_intent_id",
+        "target_agent_name"
+      ],
+      "description": "A durable conflict that still needs coordination, with both parties named\nso a human can act without further lookups.\n\nEach party's full scope list is not repeated here: an intent in many\nconflicts would carry it into every one of them, which is how most of a\n5.5 MB status answer was made. `scope` is the overlap; `get_intent` has the\nrest."
+    },
+    "StatusIntent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "agent_name": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "stranded": {
+          "type": "boolean",
+          "description": "Set when this intent is open but nothing is holding it: it is in a\nstate `foremerge work adopt` accepts, every claim has lapsed, nothing\nhas happened on it for two hours, it is not waiting on a human, and its\nagent has gone silent. The work is not progressing and can be taken\nover. It is the same test adoption applies.",
+          "default": false
+        },
+        "waiting_on_human": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitingOnHuman"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set when this intent is finished work waiting on a person, with how\nlong it has waited. Listed for as long as the wait lasts."
+        }
+      },
+      "required": [
+        "id",
+        "agent_id",
+        "agent_name",
+        "summary",
+        "stranded"
+      ]
+    },
+    "StatusIntentGroup": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "INTENT",
+            "CLAIMED",
+            "IN_PROGRESS",
+            "PROVISIONAL",
+            "VALIDATED",
+            "ACCEPTED",
+            "COMMITTED",
+            "DISCARDED"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "description": "Every intent in this status, listed or not.",
+          "minimum": 0
+        },
+        "stranded": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "How many of them are stranded."
+        },
+        "waiting_on_human": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "How many of them are finished work waiting on a person."
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusIntent"
+          },
+          "description": "At most `STATUS_LIST_LIMIT` across all groups together, chosen with\nattended work first (active within two hours, a live claim, or waiting\non a human), in lifecycle order and oldest first, then the rest newest\nfirst.\nEmpty for COMMITTED and DISCARDED, which are history rather than work."
+        },
+        "omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Intents left out of `intents` by the limit. Zero for COMMITTED and\nDISCARDED, whose members are never listed."
+        }
+      },
+      "required": [
+        "status",
+        "count",
+        "stranded",
+        "waiting_on_human",
+        "intents",
+        "omitted"
+      ]
+    },
+    "StatusProceededPastFindings": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "agent_name": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "description": "The call that went ahead: `start_work` or `accept_changeset`."
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The ChangeSet accepted, for `accept_changeset`."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnassessedFinding"
+          },
+          "description": "The findings the event named that are still OPEN or COORDINATING and\nunassessed, with their current severity and status."
+        },
+        "event_seq": {
+          "type": "integer",
+          "description": "The event's sequence number and time."
+        },
+        "recorded_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "intent_id",
+        "agent_id",
+        "agent_name",
+        "action",
+        "findings",
+        "event_seq",
+        "recorded_at"
+      ],
+      "description": "One `intent.proceeded_past_findings` event whose findings are still\nunassessed."
+    },
+    "StatusReport": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusAgent"
+          },
+          "description": "Registered agents whose status is ACTIVE: those still calling\nForemerge first, oldest first, then silent ones, most recently seen\nfirst."
+        },
+        "agents_omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "ACTIVE agents left out of `agents` by the limit."
+        },
+        "stale_agents": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "ACTIVE agents silent for longer than `AGENT_STALE_AFTER_SECONDS`,\nlisted or not."
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusIntentGroup"
+          },
+          "description": "All intents grouped by lifecycle status in lifecycle order; empty\ngroups are omitted. COMMITTED and DISCARDED groups carry the count only."
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusClaim"
+          },
+          "description": "ACTIVE claims whose lease has not expired, oldest first."
+        },
+        "claims_omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Live claims left out of `claims` by the limit."
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusConflict"
+          },
+          "description": "OPEN or COORDINATING conflicts that someone can act on: HIGH ones,\nwhich gate acceptance, and any with an attended unfinished party: work\nactive within two hours, holding a live claim, or waiting on a human.\nHIGH first, then most recently detected first."
+        },
+        "conflicts_on_stopped_work": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "OPEN or COORDINATING conflicts below HIGH where no party is attended:\nnothing has happened on each one's intent for two hours and it holds no\nlive claim and is not waiting on a human, or its work is finished.\nNobody is there to act on them, so they are counted, not listed. They\nclear when that work is closed with `discard_work`, and come back into\nthe list when there is activity on it again or someone adopts it."
+        },
+        "conflicts_omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Actionable conflicts left out of `conflicts` by the limit, HIGH ones\nincluded when there are more of them than the limit."
+        },
+        "wait_cycles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitCycle"
+          },
+          "description": "Open intents waiting on one another, each a stalled negotiation that\nwill not move until one of them records another action. Listed\nwhether or not their agents are still calling Foremerge, sorted by\ntheir first intent id.",
+          "default": []
+        },
+        "wait_cycles_omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Wait cycles left out of `wait_cycles` by the limit."
+        },
+        "changesets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusChangeSetGroup"
+          },
+          "description": "All ChangeSets grouped by status in lifecycle order; empty groups are\nomitted."
+        },
+        "as_of_event": {
+          "type": "integer",
+          "default": 0,
+          "description": "The ledger's latest event sequence number, read in the same\ntransaction as every section above."
+        },
+        "proceeded_past_findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StatusProceededPastFindings"
+          },
+          "description": "Each time an intent still open (not COMMITTED or DISCARDED) started\nwork or was accepted past findings it had not assessed, newest first,\nlisted while at least one of those findings is still OPEN or\nCOORDINATING with no assessment. Assessing the other intent, or\nsettling the conflict, takes an entry off the list; the event stays in\nthe log.",
+          "default": []
+        },
+        "proceeded_past_findings_omitted": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "description": "Entries left out of `proceeded_past_findings` by the limit."
+        }
+      },
+      "required": [
+        "agents",
+        "agents_omitted",
+        "stale_agents",
+        "intents",
+        "claims",
+        "claims_omitted",
+        "conflicts",
+        "conflicts_on_stopped_work",
+        "conflicts_omitted",
+        "wait_cycles",
+        "wait_cycles_omitted",
+        "changesets",
+        "as_of_event",
+        "proceeded_past_findings",
+        "proceeded_past_findings_omitted"
+      ],
+      "description": "One consistent snapshot answering \"what are my agents doing right now\".\nProduced by `foremerge status`; every section comes from the same read\ntransaction so the sections cannot disagree with each other. Each list is\ncapped at `STATUS_LIST_LIMIT`; `query_work`, `list_agents` and the\nconflict list give the rest."
+    },
+    "TestEvidence": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "command",
+        "status",
+        "summary"
+      ]
+    },
+    "ToolError": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string",
+          "description": "The code, a colon and what to do, such as `INVALID_INPUT: ...`."
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Set to `INTERNAL_ERROR` for a confirmed Foremerge defect."
+        },
+        "defect_report": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "How to report a failure that is or may be Foremerge's own."
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "description": "A tool call Foremerge refused or could not complete."
+    },
+    "UnassessedFinding": {
+      "type": "object",
+      "properties": {
+        "conflict_id": {
+          "type": "string"
+        },
+        "related_intent_id": {
+          "type": "string",
+          "description": "The other party to the conflict: the intent an assessment would name."
+        },
+        "kind": {
+          "type": "string",
+          "x-known-values": [
+            "destructive_vs_additive",
+            "divergent_rewrite",
+            "shared_contract",
+            "duplicate_work",
+            "overlapping_claim"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "x-known-values": [
+            "HIGH",
+            "MEDIUM",
+            "LOW"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "x-known-values": [
+            "OPEN",
+            "COORDINATING",
+            "RESOLVED",
+            "DISMISSED",
+            "OVERRIDDEN"
+          ]
+        }
+      },
+      "required": [
+        "conflict_id",
+        "related_intent_id",
+        "kind",
+        "severity",
+        "status"
+      ],
+      "description": "An OPEN or COORDINATING conflict on an intent whose other intent it has\nrecorded no assessment of. `start_work` and `accept_changeset` name these\nin an `intent.proceeded_past_findings` event when they go ahead anyway."
+    },
+    "UpdateEntry": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "`conflict`, `conflict_settled`, `conflict_approved`, `message`,\n`assessed`,\n`related_accepted`, `related_landed`, `related_discarded` or `adopted`.",
+          "x-known-values": [
+            "conflict",
+            "conflict_settled",
+            "conflict_approved",
+            "message",
+            "assessed",
+            "related_accepted",
+            "related_landed",
+            "related_discarded",
+            "adopted"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "event_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "The agent this entry is for."
+        },
+        "intent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "That agent's intent it concerns, when it concerns one."
+        },
+        "other_intent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The other intent involved: the other party, the landed or discarded\nintent, or the intent whose owner assessed this one."
+        },
+        "other_agent_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who made the change, when one agent did."
+        },
+        "conflict_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a conflict: its severity as detected."
+        },
+        "conflict_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a conflict: its kind, such as `shared_contract`."
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For `conflict_settled`: RESOLVED, DISMISSED or OVERRIDDEN. For a\n`conflict` seen again after it was settled: that same decision, which\nstill stands."
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The words someone wrote: a message, an assessment's or resolution's\nrationale, or a discard reason."
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssessmentVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For `assessed`: the verdict and action the other owner recorded."
+        },
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssessmentAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For `related_accepted`, the accepted commit, which has not landed; for\n`related_landed`, the commit it landed in."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One sentence saying what changed, for a person or a context window."
+        }
+      },
+      "required": [
+        "kind",
+        "at",
+        "event_id",
+        "agent_id",
+        "summary"
+      ],
+      "description": "One change that touches an agent's open work, made by someone else."
+    },
+    "Updates": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UpdateEntry"
+          },
+          "description": "Oldest first."
+        },
+        "next_cursor": {
+          "type": "string",
+          "description": "Pass back as `after` to read on from here. Opaque: compare it only for\nequality."
+        },
+        "more": {
+          "type": "boolean",
+          "description": "True when the read stopped at `limit` or its scan bound before reaching\nthe end of the log; read again from `next_cursor`."
+        }
+      },
+      "required": [
+        "entries",
+        "next_cursor",
+        "more"
+      ],
+      "description": "What changed for an agent's open work since a cursor: `read_updates`."
+    },
+    "Validation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "changeset_id": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "run_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "changeset_id",
+        "command",
+        "passed",
+        "exit_code",
+        "stdout",
+        "stderr",
+        "duration_ms",
+        "fingerprint",
+        "run_at"
+      ]
+    },
+    "WaitCycle": {
+      "type": "object",
+      "properties": {
+        "intent_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The intents in the cycle, sorted by id."
+        },
+        "waits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WaitEdge"
+          },
+          "description": "The `waiting` assessments between them that make the cycle."
+        },
+        "message": {
+          "type": "string",
+          "description": "One sentence naming the intents and what breaks the cycle."
+        }
+      },
+      "required": [
+        "intent_ids",
+        "waits",
+        "message"
+      ],
+      "description": "Open intents that are waiting on one another, so that none of them will\nmove on its own.\n\nAn intent waits on another when the latest assessment its owner recorded\nabout that intent has action `waiting`. Every intent here waits, directly\nor through the others, on every other one. Two intents each waiting on the\nother is the common case; longer cycles are reported the same way. Nothing\nexpires a `waiting` assessment, so this is how a negotiation that stalled\nshows up. It is advisory: it changes no status and blocks nothing."
+    },
+    "WaitEdge": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "The intent that is waiting."
+        },
+        "agent_id": {
+          "type": "string",
+          "description": "The agent that recorded the assessment."
+        },
+        "waiting_on": {
+          "type": "string",
+          "description": "The intent it is waiting on."
+        },
+        "assessment_id": {
+          "type": "string",
+          "description": "The `asm_` id of the latest assessment between the two."
+        },
+        "recorded_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "intent_id",
+        "agent_id",
+        "waiting_on",
+        "assessment_id",
+        "recorded_at"
+      ],
+      "description": "One `waiting` assessment inside a `WaitCycle`."
+    },
+    "WaitingOnHuman": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/WaitingSource"
+        },
+        "since": {
+          "type": "string",
+          "description": "When the wait began: when the owner marked the intent, or when its\nChangeSet was accepted."
+        },
+        "waited_seconds": {
+          "type": "integer",
+          "description": "Whole seconds from `since` to when this view was read."
+        },
+        "reason": {
+          "type": "string",
+          "description": "What it waits for: the owner's reason, or for accepted work, the\nlanding commit."
+        },
+        "changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The intent's current ChangeSet, when it has one."
+        }
+      },
+      "required": [
+        "source",
+        "since",
+        "waited_seconds",
+        "reason"
+      ],
+      "description": "Finished work that waits on a person: a review, or a commit.\n\nWork in this state is never treated as stopped, whatever its agent is\ndoing, and adoption refuses it. It ends when the intent is committed or\ndiscarded, or when its owner resumes it."
+    },
+    "WaitingSource": {
+      "description": "Why a piece of finished work counts as waiting on a person.",
+      "type": "string",
+      "x-known-values": [
+        "marked",
+        "accepted"
+      ]
+    },
+    "WorkItem": {
+      "type": "object",
+      "properties": {
+        "intent": {
+          "$ref": "#/$defs/Intent"
+        },
+        "agent": {
+          "$ref": "#/$defs/Agent"
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Claim"
+          }
+        },
+        "latest_changeset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latest_changeset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChangeSet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dependents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "open_conflicts": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "intent",
+        "agent",
+        "claims",
+        "latest_changeset_id",
+        "latest_changeset",
+        "dependents",
+        "open_conflicts"
+      ]
+    }
+  }
+}

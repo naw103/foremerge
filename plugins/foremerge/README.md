@@ -14,6 +14,10 @@ merge. Local-first, deterministic, no cloud account and no API key.
   `register_agent`, `publish_intent`, `claim_work`, `check_conflicts`,
   `publish_changeset`, `run_verification`, `accept_changeset`, `record_commit`,
   and the read tools.
+- An edit hook: before an edit it reminds each session and subagent once to
+  declare its own work, and shows what other agents changed around this
+  worktree's open work since the last edit. It never blocks the edit. See
+  [Edit hook](#edit-hook).
 
 ## Installing
 
@@ -81,6 +85,39 @@ means the repository cannot coordinate: `database_error` says why, and its code
 is `NOT_INITIALIZED` when the repository has simply never run `foremerge init`.
 The MCP server starts either way and reports the same reason, so a plugin that
 connects is not by itself proof that coordination is active.
+
+## Edit hook
+
+Before every `Edit`, `Write`, `MultiEdit` or `NotebookEdit`, the plugin's
+`hooks/edit-reminder.sh` hands the hook input to `foremerge hooks edit`, which
+reads the ledger read-only and adds to the agent's context, only when there is
+something to say:
+
+- once per session and once per subagent, a reminder to register its own
+  agent and publish its own intent with `register_agent` and `publish_intent`;
+- what changed around the open work of each agent in this worktree since the
+  last edit, such as a HIGH conflict, a message, or related work that landed,
+  read at most once every 15 seconds. Each line names the agent it is for.
+
+When `foremerge` is not on `PATH`, the MCP server cannot start either. In a
+repository that has run `foremerge init`, the hook then tells the agent and you,
+once per session and per subagent, that the plugin cannot coordinate the
+session. It does not notice a server that fails for another reason.
+
+It never blocks or fails an edit. It stays silent when the installed release has
+no `hooks edit`, when the repository has not run `foremerge init`, and when
+anything else goes wrong.
+
+To turn a part off, set `FOREMERGE_EDIT_REMINDER=off` (the reminder and that
+warning) or `FOREMERGE_UPDATES=off` in the environment Claude Code runs hooks with, for
+example:
+
+```json
+{ "env": { "FOREMERGE_UPDATES": "off" } }
+```
+
+in `.claude/settings.json`. `FOREMERGE_UPDATES_INTERVAL` sets the seconds
+between update reads. Disabling the plugin also removes it.
 
 ## Links
 

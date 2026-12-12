@@ -109,7 +109,7 @@ prerequisite for MCP when both are configured for the same database.
 
 ## Tool inventory
 
-The complete MVP MCP tool surface is:
+The complete MCP tool surface is:
 
 | Tool | Purpose |
 | --- | --- |
@@ -121,14 +121,19 @@ The complete MVP MCP tool surface is:
 | `check_conflicts` | Preflight or re-evaluate semantic conflicts |
 | `publish_changeset` | Record implementation, tests, decisions, and Git provenance |
 | `coordinate_with_agent` | Store a durable message for another agent |
+| `read_updates` | Read what other agents changed around your open work |
 | `start_work` | Advance a claimed intent to `IN_PROGRESS` |
 | `resolve_conflict` | Record an audited decision for a durable `cfl_*` finding |
+| `approve_conflict_resolution` | Approve an exact resolution, as one party, for the other to cite |
+| `list_conflict_approvals` | Read the approvals recorded for one conflict |
 | `run_verification` | Execute a trusted repository check by name |
 | `accept_changeset` | Apply the final conflict, dependency, validation, and Git gates |
 | `record_commit` | Record the actual post-integration Git commit |
+| `adopt_work` | Take over an intent whose agent has stopped, under the same gates as `foremerge work adopt` |
 | `discard_work` | Close abandoned work, or work that landed without acceptance, releasing claims and linked blockers |
+| `mark_waiting` | Mark finished work as waiting on a human (a review or a commit), or resume it |
 | `list_agents` | Read registered agent provenance |
-| `get_intent` | Read one intent, its agent, and current conflicts |
+| `get_intent` | Read one intent, its agent, current conflicts, and assessments |
 | `get_changeset` | Read one ChangeSet and its commit/provenance state |
 | `status` | Read one consistent current coordinator snapshot |
 
@@ -167,13 +172,11 @@ At the start of a coding session:
    restarted agent is a new participant and cannot claim its previous intents.
    If an ACTIVE agent with the same name already exists for that worktree, the
    response carries a `warnings` entry naming it; treat that as a signal to
-   adopt the earlier work with `foremerge work adopt` rather than starting
-   again.
+   adopt the earlier work with `adopt_work` rather than starting again.
 2. Call `query_work` for the task or scopes you expect to touch.
 3. Call `publish_intent` before editing files. Read any `warnings`: an intent
-   with no scopes can be matched only by its summary, and a key such as
-   `symbol:CheckoutController.checkout` matches only as `symbol:checkout`; if
-   it names a class method, write `symbol:CheckoutController::checkout`.
+   with no scopes can be matched only by its summary. Write a method as
+   `symbol:CheckoutController::checkout`.
 4. Inspect the returned conflicts or call `check_conflicts` for a provisional
    preflight.
 5. Call `claim_work` with semantic scopes.
@@ -189,7 +192,8 @@ At a useful implementation boundary:
    dependencies, reported tests, decisions, and provenance.
 3. Re-run `check_conflicts`, then call `run_verification` with a trusted check
    name configured by a maintainer.
-4. Re-coordinate high conflicts with `coordinate_with_agent`, then call
+4. Re-coordinate high conflicts with `coordinate_with_agent`; the reply
+   arrives with your next Foremerge call or `read_updates`. Then call
    `resolve_conflict` for the durable decision. Over MCP only a party to the
    conflict may resolve it, after real agreement; name the coordination
    message in the rationale.
@@ -203,7 +207,35 @@ cannot be accepted, call `discard_work` with `landed_ref`. Either way, close
 the intent before the session ends: an open intent is compared against every
 later one.
 
+If the work is finished but waits on a person, such as a review or a commit a
+human will make, leave it open and call `mark_waiting` with the reason before
+the session ends. Without the mark, open work whose claims have lapsed and that
+has seen no activity for two hours reads as stopped: findings below HIGH against
+it are not recorded and another agent can adopt it. Accepted work counts as
+waiting without a mark until `record_commit`.
+
+Liveness is measured per intent. Claims and renewals, assessments, ChangeSets
+and validation runs on an intent keep it live; calls about other work, messages
+and reads do not. Before a long test run or wait, renew your claims with a
+longer `lease_seconds`, up to 24 hours.
+
 Do not call tools for every keystroke. Foremerge events are semantic boundaries.
+
+What other agents do around your work reaches you without polling: every
+successful call you make with your `agent_id` carries, in a second text block,
+the [updates](protocol.md#updates) you have not been shown yet in this
+session, such as a HIGH conflict another agent's publish created with your
+intent, a message, or a conflict of yours the other party resolved. The
+Claude Code plugin's edit hook also shows them before your next edit.
+
+After a context summary or a resumed session you may no longer remember what
+you declared, assessed or agreed, but the ledger does. Before editing again,
+read it back: `query_work` with your `agent_id` and `open: true` for your open
+intents, `get_intent` for each (its `assessments` hold what you decided, for
+example `waiting`, and `assessed_by` what others decided about it), and
+`read_updates` with no cursor for everything others did since you registered.
+A restarted agent that registered again has a new id and cannot claim its
+earlier intents; use `foremerge work adopt` for those.
 
 ## Example tool inputs
 
@@ -273,8 +305,17 @@ operation on both sides can produce a HIGH finding.
 ```
 
 `get_intent` and `get_changeset` both accept the relevant domain `id`.
-`list_agents` and `status` accept `{}`. All four are marked read-only and
-idempotent in MCP annotations and return the same domain shapes as HTTP/CLI.
+`list_agents` and `status` accept `{}`. `read_updates` takes your agent id
+and, to read on, the `next_cursor` of the previous read:
+
+```json
+{"agent_id":"agt_...","after":"u1.2401.5b0e8c41d7f2","limit":50}
+```
+
+It returns `{entries, next_cursor, more}`, the same object as
+`foremerge updates --agent` and `GET /v1/agents/{id}/updates`, and refuses
+arguments it does not take. All five are marked read-only and idempotent in
+MCP annotations and return the same domain shapes as HTTP/CLI.
 
 ### `check_conflicts`
 
@@ -367,6 +408,29 @@ hash in provenance (`provenance.git.base_resolution` says which one happened).
 target intent); other agents are rejected. Resolve only after real agreement,
 and name the agreeing coordination message in the rationale.
 
+Two optional fields carry evidence: `coordination_message_ids` (up to 32
+`msg_*` ids linked to this conflict) and `approval_ids` (one `apr_*` approval
+of these exact terms by the other party). On a local conflict they are
+recorded as provenance and never required. On a conflict shared through
+Foremerge Cloud whose intents have different owners, the other owner's
+approval is required.
+
+### `approve_conflict_resolution`
+
+```json
+{
+  "conflict_id": "cfl_...",
+  "agent_id": "agt_...",
+  "resolution": "Introduce PaymentProvider first",
+  "rationale": "Both provider changes can depend on the stable contract"
+}
+```
+
+The approver must own one of the conflict's intents. The approval is
+immutable and bound to the resolution and rationale after normalization, so the
+resolving party must send the same terms. `list_conflict_approvals` takes a
+`conflict_id` and returns the approvals recorded for it.
+
 ### `run_verification`
 
 Configure trusted argv outside the MCP request:
@@ -416,6 +480,29 @@ commit must have the accepted commit in its history or hold every change the
 candidate made. The result's `provenance.integration.method` says which
 (`ancestor` or `content`).
 
+Two advisory checks follow, and neither can refuse the record or change what
+it does. One counts the lines the ChangeSet added in the recorded commit, as a
+hint (`provenance.integration.added_lines`); the other reads the commit's
+`Foremerge-Intent` trailers (`provenance.integration.intent_trailers`). A
+finding comes back in the result's `warnings`, as `dropped_lines` or
+`intent_trailer_mismatch`. See
+[Git integration](git-integration.md#after-the-record-dropped-lines-and-intent-trailers).
+
+### `mark_waiting`
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "reason": "Review of pull request 61"
+}
+```
+
+Allowed for your own intent in `IN_PROGRESS`, `PROVISIONAL` or `VALIDATED`;
+the intent keeps its status. Pass `"waiting": false` to resume the work, which
+a claim on it also does. The result is the intent view `get_intent` returns,
+with `waiting_on_human`.
+
 ### `discard_work`
 
 ```json
@@ -447,6 +534,39 @@ changes, or before the repository's first commit, is refused with
 `STALE_CHANGESET`: commit the work and publish a revision first. The intent
 ends `DISCARDED` in both forms. `landed_ref` records where the work went. It does not say the work was
 verified, and it never moves a ChangeSet to `ACCEPTED` or `COMMITTED`.
+
+### `adopt_work`
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "reason": "The owning session ended mid-task; continuing its work"
+}
+```
+
+Adoption hands a stopped agent's intent to you, so its work continues
+instead of being duplicated. It calls the same service as
+`foremerge work adopt` and applies the same three gates, none of which can be
+waived: the intent is `INTENT`, `CLAIMED`, `IN_PROGRESS` or `PROVISIONAL`, it
+holds no live claim, and its owner has made no Foremerge call for two hours.
+A failed gate returns `FORBIDDEN` and changes nothing. `reason` is required
+and recorded on the `intent.adopted` event.
+
+An intent with a published ChangeSet is refused with `PUBLISHED_CHANGESET`
+even when all three gates pass. Publishing moves an intent to `PROVISIONAL`,
+where its owner can no longer renew a claim, so finished work waiting on a
+person to review or commit it looks exactly like abandoned work. The refusal
+names the ChangeSet. If you know its owner really stopped, adopt again with
+`"allow_published_changeset": true`; that waives this refusal alone, and the
+event records the ChangeSet you took over.
+
+On success the intent is yours in the status it had, its expired claims are
+released, so call `claim_work` before you edit, and findings that were not
+recorded while it was stopped are recorded now. The previous owner's later
+writes on it, such as `claim_work`, `start_work`, `publish_changeset`,
+`record_assessment` and `discard_work`, are refused with `FORBIDDEN`, and the
+refusal says who adopted it, when, and the reason you gave.
 
 ## Transport smoke test
 
@@ -528,7 +648,11 @@ repository and so has none, it still answers both revisions: `initialize`,
 `initialize` and `server/discover` results start with `Foremerge unavailable:`
 and give the reason, and every
 tool call returns `isError: true` with `code`, `message`, `guidance` for the
-agent, and `remedy` for the operator in `structuredContent`. See
+agent, and `remedy` for the operator in `structuredContent`. While it is
+unavailable, the server tries the store again before answering a tool call,
+`initialize` or `server/discover`, at most once a second, in either revision.
+Once the store opens, that request and every later one are served as by a
+server that started ready. See
 [Tools answer "Foremerge unavailable"](#tools-answer-foremerge-unavailable).
 
 Do not use pretty-printed multi-line JSON on stdin because newline framing is
@@ -553,6 +677,25 @@ clients, because that erases ownership and model provenance.
 - Ensure global flags such as `--database` appear before the `mcp` subcommand.
 - Check the MCP client's stderr log for Git discovery errors.
 
+### The tools are missing and nothing says why
+
+If the client cannot start the server at all, for example because the
+configured binary was moved or removed, Foremerge never runs and cannot report
+anything. What you see then depends on the client. Claude Code tells its agent
+that the server failed, but the agent may edit without mentioning it. Codex CLI
+0.165.0 starts the session without the tools and tells neither you nor its
+agent.
+
+A rule in the repository that says to stop depends on neither the client nor
+the cause. See [Make coordination a rule of the
+repository](agent-clients.md#make-coordination-a-rule-of-the-repository). The
+Claude Code plugin's [edit hook](agent-clients.md#the-claude-code-edit-hook)
+also says so, only for the plugin, and only when `foremerge` is not on `PATH`.
+
+To fix it, run `foremerge doctor --client all`, check the binary path it reports
+for that client, run `foremerge setup` again if it is wrong, and restart the
+session.
+
 ### Tools answer "Foremerge unavailable"
 
 The server started but could not open the coordination ledger, or there was
@@ -562,6 +705,26 @@ result carry the error code, the message, and a remedy, and the error is also
 written to the server's stderr log. The instructions ask the agent to tell you
 and to leave the ledger and the client configuration alone. Until it is fixed,
 the session is not coordinated with other agents.
+
+Most fixes need no restart. While the store is unavailable, the server tries it
+again when a Foremerge tool is called, at most once a second, the same way it
+tried at startup, and the first eligible call that finds it open is served
+normally, as is every call after it; a call within a second of the last attempt
+still gets that attempt's answer. The stderr log records the recovery. A retry
+never migrates the store, and never creates the repository's default ledger: it
+is opened only if it exists, so one moved or deleted while the server looks at
+it is refused, never recreated empty, and the server only finds what
+`foremerge init` or `foremerge ledger migrate --yes` has left there. A server
+started with an explicit `--database` opens that path as other commands do. Each refusal carries
+the reason from the newest attempt, so the code can change as the cause does.
+An attempt queued behind another process's write lock can wait up to ten
+seconds; a call waits for it at most two, then answers `ERROR` with a message
+saying the attempt is still waiting, and calls after that answer at once while
+the attempt carries on. Only one attempt runs at a time.
+
+A fix that changes how the client launches the server, such as a new binary,
+another `--cwd`, or a different `PATH`, still needs the client session
+restarted.
 
 - `NOT_A_REPOSITORY` means the client started the server outside a Git
   repository, so there is nothing to coordinate. Start the client inside the
@@ -573,7 +736,9 @@ the session is not coordinated with other agents.
 - `GIT_UNAVAILABLE` means the server could not run `git`. Clients started from
   a desktop launcher do not inherit your shell's `PATH`, so Git can be
   installed and still missing for them. Make it available on the client's
-  `PATH`, then restart the client.
+  `PATH`, then restart the client. The server looks for Git again on each
+  retry, but with the `PATH` it started with, so Git installed into a
+  directory already on that `PATH` is found without a restart.
 - `REPOSITORY_UNREADABLE` means there is a repository but Git refused to open
   it. The message carries Git's own error. Run `git status` there as the user
   the client runs as: common causes are `safe.directory` ownership protection,
@@ -583,7 +748,9 @@ the session is not coordinated with other agents.
   uses, and this build will not migrate it on its own. Follow
   [Upgrading Foremerge](#upgrading-foremerge): upgrade every client, close the
   sessions, run `foremerge ledger migrate` to see what it will do, then
-  `foremerge ledger migrate --yes`, and restart them.
+  `foremerge ledger migrate --yes`, and restart them. A session whose server
+  already runs this build and is still open opens the migrated ledger on its
+  next tool call.
 - `UNSUPPORTED_SCHEMA` means a newer Foremerge build has already migrated the
   ledger. From 0.4.3 the message names that build's version when the ledger
   recorded it. Upgrade the binary the client launches to that version or newer,
@@ -594,14 +761,17 @@ the session is not coordinated with other agents.
   [Recovering a ledger](#recovering-a-ledger).
 - For any other code, run `foremerge doctor` in the repository. Its
   `database_error` field reports why the store cannot be used. A transient
-  cause, such as another process holding the database lock, clears when the
-  client session restarts.
+  cause, such as another process holding the database lock, clears on its
+  own: the first tool call after it clears is served.
 
 ### Tools answer `UNSUPPORTED_SCHEMA` or `LEDGER_REPLACED` mid-session
 
 The server opened the ledger normally, and the ledger changed afterwards. Every
 call rechecks, so the server stops rather than writing into a ledger it no
-longer understands.
+longer understands. Unlike a server that has not opened its ledger yet, it does
+not try again: a server that has opened one ledger never opens another, so a
+session cannot move onto a different ledger without a restart. That holds for
+a server that recovered from an unavailable start, too.
 
 - `UNSUPPORTED_SCHEMA` means another Foremerge build migrated the ledger while
   this server was running, typically `foremerge ledger migrate` run by a newer
@@ -611,6 +781,40 @@ longer understands.
 - `LEDGER_REPLACED` means the ledger file was moved or replaced, for example by
   `foremerge ledger reset`. Restart the session so the server opens the
   current ledger.
+
+### An error carries `defect_report`
+
+Foremerge failed, or may have. A tool result carries `defect_report`, a
+`--json` CLI error carries it in `error`, and a server that could not open its
+store for such a reason adds it to every tool result and its report to its
+instructions. `defect_report` holds a `hint`, a `url` and `confirmed`; the CLI
+also prints the hint and link to stderr.
+
+- `confirmed: true` is Foremerge's own failure: an `INTERNAL_ERROR`, a panic,
+  or a SQL statement SQLite refused for a reason that is not the database file
+  or the machine. Its code is `INTERNAL_ERROR` in the tool result, the CLI
+  error and the unavailable server alike.
+- `confirmed: false` is an error with no typed code that does not trace back
+  to the machine (a file or permission, a locked, read-only or damaged
+  database, an unreachable daemon) or to arguments that did not parse. Nothing
+  anticipated it, which does not prove it is Foremerge's, so check the input
+  and the machine first.
+
+A refusal with a typed code, such as `INVALID_INPUT` for a path that is not
+inside a Git worktree, never carries a report.
+
+The `url` opens a prefilled `naw103/foremerge` issue whose title and body name
+only the Foremerge version, the code (none for an unconfirmed report), the MCP
+tool or CLI command name, and the OS and architecture. The error message,
+paths, repository names, ids, scope keys, summaries and everything else from
+the ledger stay out of it. Opening the link sends those fields to GitHub in
+its address, and submitting the issue publishes it; the skill tells agents to
+offer you the link rather than file it. The error text itself is not cleaned
+and can name paths and ledger content, so read it before pasting any of it
+into a public issue.
+
+HTTP API errors (`500` with `INTERNAL_ERROR`), findings `doctor` returns as
+data, and a panic outside a coordinator task do not carry a report.
 
 ### Agents cannot see each other's work
 
@@ -644,7 +848,7 @@ longer understands.
 ### The HTTP daemon is not running
 
 That does not prevent the stdio MCP mode from using its configured SQLite
-database. The MVP has no daemon autostart or automatic endpoint discovery.
+database. There is no daemon autostart or automatic endpoint discovery.
 
 ## Upgrading Foremerge
 
@@ -665,8 +869,11 @@ your shell on the new one and your clients on the old one.
 
 To upgrade:
 
-1. Upgrade with the method you installed with. If you have used both, remove
-   one copy. `foremerge doctor` lists every installation it finds in
+1. Upgrade with the method you installed with. `foremerge upgrade` does this
+   for a binary from install.sh or a release archive on macOS and Linux, and
+   prints the command for any other install; `foremerge upgrade --check` says
+   which and replaces nothing. If you have used both, remove one copy.
+   `foremerge doctor` lists every installation it finds in
    `installations` and warns about each one besides the running binary. The
    npm launcher on `PATH` (`foremerge.cmd` on Windows) is listed with
    `npm_launcher: true` and no warning,
@@ -685,6 +892,36 @@ To upgrade:
    has the ledger open, and copies the ledger into
    `backups/<timestamp>-schema<N>-before-migration/` before migrating.
 5. Restart the client sessions.
+
+### What `foremerge upgrade` does and where it looks
+
+- It replaces files only for an install from install.sh or a release archive on
+  macOS and Linux, and only after the archive matches its published SHA-256.
+  `fmg` beside `foremerge` is replaced when it is Foremerge's own. One that does
+  not say so, which includes an `fmg` from before 1.0, is left alone and named in
+  `left_alone` and a warning.
+- Each file is replaced in one step, so a path never holds half a binary. The
+  two files are two steps: if the second cannot be replaced, the first already
+  has been, and the error names it. Nothing is rolled back, so unpack the release
+  archive over both once the cause is fixed.
+- It asks for the latest release, with `--check` too, and keeps the answer for a
+  day in `foremerge/latest-release.json` in your user cache directory:
+  `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere on Unix,
+  and `%LOCALAPPDATA%` on Windows. It never opens a ledger.
+
+`foremerge doctor` and `foremerge status` ask only with `--check-updates`, or
+when `FOREMERGE_CHECK_UPDATES` is set to `1` or `true`, which turns the check on
+for every run that sees it.
+
+`FOREMERGE_RELEASES_URL` points all three at a mirror instead of GitHub.
+`{url}/latest` must answer as GitHub's latest-release endpoint does, and
+`{url}/download/{tag}/{file}` must serve the archives and their `.sha256` files.
+Use an `https` or `file` URL. `http` works only for a server on the same machine:
+the checksum comes from the same place as the archive, so over plain HTTP it
+proves nothing. The URL appears in reports and errors, so one with a user name,
+password, query or fragment is refused.
+
+### Roll back
 
 To roll back after migrating, install the previous release (0.4.3 or later) and
 restore the backup `ledger migrate` printed with

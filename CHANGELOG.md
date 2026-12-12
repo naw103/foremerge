@@ -3,19 +3,712 @@
 All notable changes to Foremerge will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
-the project intends to follow [Semantic Versioning](https://semver.org/) once its
-public protocol begins releasing. Before 1.0, minor versions may contain breaking
-changes when they are called out here with a migration note.
+from 1.0.0 the project follows [Semantic Versioning](https://semver.org/) for the
+interfaces listed under
+[Compatibility](docs/protocol.md#compatibility). Releases before 1.0 could
+contain breaking changes in a minor version, called out here with a migration
+note.
+
+Unreleased changes are not listed here. Each is a fragment in
+[`changelog.d/`](changelog.d/) until the release that ships it folds them into a
+dated section below, so `Unreleased` stays empty; `make changelog` prints what
+that section would say.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-12
+
+This is the first stable release. From here the project follows Semantic
+Versioning: within 1.x, the MCP tools, the JSON API, the CLI and the event
+types gain things but do not break, as
+[Compatibility](docs/protocol.md#compatibility) sets out. It needs a ledger
+migration from every earlier release; see Migration, and upgrade every
+installation that shares a repository together.
+
+Detection now matches a class with its members and a directory with its files,
+keeps the class of a method written with a dot, and no longer confuses files
+that only share a directory. Agents hear what later work did around theirs
+without re-running a check, finished work can wait on a person without being
+taken for abandoned, and a ChangeSet reports where it strayed from what was
+declared. `foremerge demo`, `upgrade`, `export`, `watch` and
+`changeset validate-pair` are new, setup covers four more clients, and the
+Foremerge Cloud connector is in the ordinary binary, where it sends nothing
+until a repository is linked. Claude Code can call `check_conflicts` again.
+
+### Added
+
+- JSON Schemas for the event log, the stored records, and the input and result
+  of every MCP tool, under [`docs/schemas/v1`](docs/schemas/v1). They are
+  generated from the code, and the tests hold every event and result to them.
+  They name known values without closing the list, because a 1.x release may add
+  one. [Published schemas](docs/protocol.md#published-schemas) says how to use
+  them.
+- An event now carries `schema_version`, the version of its payload format, in
+  `foremerge events list` and `GET /v1/events`. It was stored and hashed but
+  never shown.
+- The Claude Code plugin's edit hook says when the plugin cannot coordinate a
+  session because `foremerge` is not on `PATH`. It used to stay silent there,
+  although the plugin's MCP server cannot start then either, so an agent could
+  edit a coordinated repository with nobody told. It speaks once per session and
+  per subagent, to the agent and the user, only in a repository that has a
+  Foremerge ledger, and still never blocks an edit.
+- `foremerge setup claude` warns when neither `AGENTS.md` nor `CLAUDE.md`
+  mentions Foremerge, with a rule to paste. Setup installs nothing that would
+  notice a server that later fails to start.
+- The docs now state what 1.x promises about three things. `HIGH` is the only
+  conflict severity that blocks acceptance, and a future confidence value will
+  not gate by itself. A ChangeSet's `git_ref` moves with its lifecycle, while
+  `provenance.git.candidate` never changes, and the docs say what it, `head` and
+  `dirty` do and do not show. Adapters that extract scopes canonicalize and
+  never adjudicate.
+- `foremerge export` writes the coordination record of a branch as Markdown
+  that a reviewer can read without installing Foremerge, for example in the
+  branch's pull request: its intents and scopes, every finding with its
+  severity and how it was assessed and settled, the coordination messages about
+  those findings and ChangeSets, each ChangeSet with the checks Foremerge ran,
+  and the commits recorded. It covers the current worktree's branch unless
+  `--branch`, `--task` or `--intent` names something else, and prints to
+  standard output or writes `--output <file>`, replacing a file that is there
+  in one step. An unchanged record exports byte for byte. Absolute paths are
+  made relative to the repository or withheld, and nothing else is, so read the
+  record before you publish it. An adopted intent stays in the record of the
+  branch it was published on.
+- `foremerge watch` keeps the `status` screen on a terminal, redrawn every two
+  seconds or every `--interval` seconds, until Ctrl-C. `--once` prints one
+  frame, and `--json` prints each frame as the `status` envelope on its own
+  line.
+- Both commands only read. They open this machine's ledger read-only and never
+  create or migrate one, and `watch` closes it between frames. Neither asks
+  Foremerge Cloud for work recorded elsewhere.
+- `foremerge upgrade` upgrades the running installation to the latest release,
+  or says how. It first works out how the binary was installed. On macOS and
+  Linux, a binary from install.sh or a release archive is replaced in place:
+  upgrade downloads the platform archive and the `.sha256` file published beside
+  it, refuses a mismatch before writing anything, checks that the new binary
+  reports the new version, and renames it over the old one. `fmg` beside it is
+  replaced too when it is Foremerge's. When nothing in it says so, it is left
+  alone and reported in `left_alone`. A `cargo install`, `cargo binstall` or npm
+  install gets the command that upgrades it instead, so that tool's own record
+  of the install stays right, and Windows gets the download links and steps. A
+  development build in a Cargo build directory is refused. Upgrade then reads
+  each agent client's MCP entry in the repository it runs in and says which
+  clients to restart, and whether `foremerge setup` must run again because an
+  entry pins a path that is gone or that the upgrade moves. Before replacing
+  anything it also names each process that has the repository's ledger open, in
+  `ledger_holders` and a next step, and says to restart every agent client that
+  uses the installation, since a running session keeps the version it loaded. It
+  checks only that repository's ledger, and does not claim to know what a listed
+  process runs. It warns and goes ahead: replacing the binary does not disturb
+  those processes, and `foremerge ledger migrate` already refuses while the
+  ledger is held. `--check` reports all of this and replaces nothing. Upgrade
+  never opens a ledger.
+- `foremerge doctor --check-updates`, or `FOREMERGE_CHECK_UPDATES=1`, asks
+  GitHub's releases API whether a newer release exists, reports the answer in
+  `update_check` and prints one line about it. It is off by default: without it,
+  doctor makes no network request. The answer is cached for a day in the user
+  cache directory (`~/Library/Caches/foremerge` on macOS,
+  `$XDG_CACHE_HOME/foremerge` or `~/.cache/foremerge` elsewhere on Unix,
+  `%LOCALAPPDATA%\foremerge` on Windows), never in a ledger. A check that fails
+  prints one line, and doctor reports everything else as before. `foremerge
+  status --check-updates`, or the same variable, adds the same answer to
+  `status`: an `update_check` field with `--json`, and an Update line on the
+  screen. The HTTP and MCP status answers do not change.
+- `FOREMERGE_RELEASES_URL` points both at a mirror, or a test server, instead of
+  GitHub: `{url}/latest` answers as GitHub's latest-release endpoint does, and
+  `{url}/download/{tag}/{file}` serves the archives and their checksums. It must
+  be an `https` or `file` URL, or `http` for a server on the same machine, and
+  may not hold a user name, password, query or fragment.
+- `publish_intent` and `claim_work` (CLI, MCP and HTTP) warn when a scope key
+  ends with an operation, such as `file:src/app.rs:modify`. Such a key never
+  meets `file:src/app.rs`, and the ChangeSet scope check then reports the path
+  as drift and the key as unmet. The warning names the key and the operation
+  to declare instead. It reads an operation name, or `create` or `delete`,
+  after `=` on any kind or after a single `:` on any kind but `symbol` and
+  `api`, so `symbol:Cart::remove` and `api:POST /v1/jobs/{id}:cancel` stay
+  silent. Nothing is refused or rewritten.
+- The Foremerge Cloud connector is now part of the open-source binary, so a
+  Cloud user installs the same `foremerge` as everyone else. `foremerge cloud
+  login` links a repository to a Foremerge Cloud project through a browser
+  device code and keeps the credential in the operating system keyring; `cloud
+  status`, `sync`, `flush`, `watch`, `logout`, `unlink` and `abandon-origin`
+  manage the link. Once linked, new agent registrations, intent publications
+  and conflict coordination, approval and resolution go to Cloud through a
+  durable local outbox, and other machines' agents and intents come back as a
+  verified local projection. An MCP server in a linked repository keeps syncing
+  while it runs. Every `cloud` command needs a Foremerge Cloud account; an
+  unlinked repository sends nothing anywhere and coordinates on this machine
+  as before.
+- Two MCP tools, `approve_conflict_resolution` and `list_conflict_approvals`,
+  and `resolve_conflict` gains optional `approval_ids` and
+  `coordination_message_ids`. One party records an immutable approval of an
+  exact resolution and rationale, and the other cites it when resolving. A
+  conflict shared through Cloud whose two intents have different owners can
+  only be resolved that way. A local conflict keeps the 1.0 rules: a party may
+  resolve it over MCP and a human operator from the CLI, with no approval, and
+  any registered agent may message about it. Cited evidence on a local
+  conflict is checked and recorded but never changes who may resolve. A
+  conflict between two Cloud-shared intents that was detected here before
+  Cloud's copy arrived refuses local messages, approvals and resolutions with
+  `CLOUD_SYNC_PENDING` until `foremerge cloud sync` brings that copy, and so
+  do discarding or overriding work over it. An intent shared through Cloud
+  cannot be adopted by another agent yet (`CLOUD_SHARED_INTENT`).
+- `publish_changeset` (CLI, MCP and `POST /v1/changesets`) now compares what
+  the ChangeSet changed with the `file:` scopes its intent declared, and
+  records the result as `provenance.scope_check`, which the publish response,
+  later reads and the `changeset.published` event all carry. `scope_drift`
+  names changed files that no declared `file:` scope covers, where a scope
+  covers its own path and everything under it as a directory. `scope_unmet`
+  names declared `file:` scopes that nothing changed, the sign of work that
+  stopped halfway. `empty_changeset` says the ChangeSet changed no files at
+  all. The changed files come from Git, not from the request's `files`: the
+  candidate commit's diff against the base `diff_hash` measures, plus
+  uncommitted changes, so a ChangeSet published from a clean worktree is
+  measured by what it committed, and each path is compared exactly as Git
+  reports it, so ` a.txt` is not `a.txt`. All three are findings only. They
+  never refuse a publish and never gate acceptance. Symbol and other non-file
+  scopes are not compared, since they cannot be mapped to files without a
+  language adapter; `not_checked` lists each one, and an intent that declares
+  no `file:` scope gets drift reported as not computed rather than every file
+  flagged. No schema change.
+- Conflict detection now matches by containment. A class contains its members:
+  `symbol:X` contains `symbol:X::m` when `X` is a strict prefix on a `::`
+  boundary. A directory contains its files: `file:src/billing/` contains
+  `file:src/billing/ledger.rs` on a `/` boundary, while `file:src/a` does not
+  contain `file:src/ab.rs`. Before, an agent deleting `CheckoutController`
+  and another changing `CheckoutController::checkout` met only when their
+  names happened to share enough tokens, as a MEDIUM candidate, and a
+  directory never met a file inside it. The finding's `scope` names the inner
+  scope, the member or the file, and its evidence carries `containment` with
+  the container; a `related_work` overlap names it as `contained_in`. Severity
+  follows the two declared operations as for a direct overlap and never
+  exceeds what they would get on one identical scope. It asserts, so it can
+  reach HIGH and gate acceptance, only when both operations were declared, the
+  full scopes nest, and the container's operation is destructive: deleting a
+  class while another agent modifies one of its methods is an asserted HIGH.
+  An additive operation on the container, and a class matched only by its
+  name without its namespace, give a MEDIUM candidate. A file does not contain
+  the symbols in it, and nothing follows dependencies or calls. Findings on
+  one identical scope keep their kind, severity and conflict identity.
+  Existing conflicts are not rewritten: a class-and-member pair recorded
+  before this change through the token match keeps its old conflict, keyed on
+  the publishing side's scope, and a new conflict for the pair is keyed on the
+  member.
+- Finished work waiting on a person, such as a review or a commit a human will
+  make, now has a state of its own, `waiting_on_human`, and is never treated as
+  stopped work. Left open, it used to read as stopped once its lease lapsed and
+  nothing happened on it for two hours: findings below HIGH against it were
+  dropped and another agent could adopt it. In one repository's history 43% of
+  the findings dropped this way were against work with a published ChangeSet.
+  Its owner marks it with `mark_waiting` (CLI: `foremerge work wait`; HTTP:
+  `POST /v1/work/{id}/wait`), with a reason, in IN_PROGRESS, PROVISIONAL or
+  VALIDATED. The intent keeps its status; the mark is an `intent.waiting`
+  event, so the ledger schema is unchanged. An ACCEPTED intent counts as
+  waiting with no call, until its landing commit is recorded. Findings against
+  waiting work are recorded and it asks for an assessment like live work.
+  `related_work`, `get_intent` and `status` show it with where the wait comes
+  from, when it began, how long it has waited, the reason and the current
+  ChangeSet, and `status` lists it for as long as it lasts. Adoption refuses
+  it. The wait ends when the intent is committed or discarded, or when its
+  owner resumes it (`mark_waiting` with `waiting: false`; CLI:
+  `foremerge work resume`; HTTP: `POST /v1/work/{id}/resume`; or a claim on
+  it). Nothing ends it on a timer. A person
+  can end a wait whose owner will not return with
+  `foremerge work resume INTENT_ID --human`; that records no activity, so
+  untouched work then reads as stopped. Every running Foremerge process on a
+  ledger, MCP servers and `serve` included, has to be upgraded and restarted
+  before relying on this: an older binary does not know the mark and can still
+  adopt marked work.
+- Accepted work that a person rejects can now be closed. It never lands, so it
+  used to wait on its commit for good and block every later candidate that
+  conflicted with it. `discard_work` (CLI: `foremerge work discard`; HTTP:
+  `POST /v1/work/{id}/discard`) now accepts an ACCEPTED intent with a reason,
+  from its owner, or from a person with `foremerge work discard INTENT_ID
+  --human --reason TEXT`. The intent becomes DISCARDED with the disposition
+  `rejected_after_acceptance` in its `work.discarded` event, its ChangeSet
+  keeps its ACCEPTED status and verification as history, and `record_commit`
+  refuses that ChangeSet from then on. `--landed` is refused for ACCEPTED work,
+  whose landing `record_commit` records.
+- A validation run now counts as activity on its intent when it starts, not
+  only when it finishes, so work under a running check is never stopped work
+  and cannot be adopted mid-run. The validation timeout cap (an hour) stays
+  below the two-hour stopped-work threshold.
+- An intent now records the commit its plan was made against. Publishing
+  stores the publishing agent's worktree `HEAD` as `metadata.base_commit`,
+  unless the caller set that key itself, and records nothing when the agent
+  has no worktree or no commit yet. `get_intent`, `foremerge intent show` and
+  `GET /v1/intents/{id}` then return `base`: that commit, the owner's `HEAD`
+  now, whether it `moved`, `commits_since_base`, and
+  `commits_touching_scopes`, the commits since the base that change one of the
+  intent's declared `file:` scopes. It is advisory and costs two
+  `git rev-list --count` calls at most. It counts the agent's own commits too,
+  and it is left out for ACCEPTED, COMMITTED and DISCARDED work.
+- Wait cycles. When two open intents are each waiting on the other, because the
+  latest assessment each owner recorded about the other has action `waiting`,
+  neither will move, and nothing in the record said so. The
+  `record_assessment` answer that closes such a loop now carries `wait_cycle`,
+  naming both intents and the two assessments, and `status` (CLI, MCP and
+  `GET /v1/status`) lists every open cycle in `wait_cycles`. Longer loops, such
+  as three intents each waiting on the next, are found the same way. A cycle
+  ends when either owner records another action or either intent is closed.
+  It is advisory: it changes no status, and a `waiting` assessment still never
+  expires. `Foremerge::record_assessment` now returns an `AssessmentOutcome`,
+  which dereferences to the `Assessment` and serializes as the same fields.
+- For library users, `foremerge::mcp::run_stdio_recovering` serves MCP without
+  a store while retrying it through a function the caller supplies, and
+  `StoreUnavailable` has `code()` and `message()`. `run_stdio_unavailable` is
+  unchanged: it never retries.
+- `adopt_work` over MCP and `POST /v1/work/{id}/adopt` over the JSON API take
+  over an intent whose agent has stopped. Adoption was reachable only from the
+  CLI, although the MCP setup guide told MCP agents to adopt stopped work
+  rather than duplicate it. Both call the same service as
+  `foremerge work adopt`, with the same gates (an adoptable state, no live
+  claim, two quiet hours on the intent and its owner, and no waiting mark) and
+  the same required reason. A state outside the adoptable ones is refused with
+  `INVALID_TRANSITION`, the others with `FORBIDDEN` naming the gate.
+- `claim_work` now also renews leases on PROVISIONAL and VALIDATED intents,
+  without changing their status, so an agent that adopted published work, or
+  is revising its own, can claim its scopes before editing. It used to refuse
+  them with `INVALID_TRANSITION`, which left adopted published work with no way
+  to follow the claim-before-editing step.
+- `foremerge demo` shows a finding before anything is set up. It creates a
+  sandbox under the system temporary directory, with a Git repository, two
+  worktrees and a store of its own, and has two agents publish the README's
+  colliding PaymentService plans. It prints the HIGH finding, the
+  related_work the second agent receives, the assessment it records, and the
+  acceptance gate refusing the unresolved finding. The sandbox has no test
+  suite, so it uses the advisory verification policy and says so. The sandbox
+  is removed at the end of a normal run and when the demo fails with an
+  error; an interrupted run can leave it behind. `--keep` leaves it and prints
+  commands to explore it, with the path quoted when the shell needs it.
+  `--json` returns a short summary: the sandbox and database paths, the
+  verification policy, the finding (id, kind, severity, scope, explanation and
+  the agent it was raised against), the assessment's verdict and action, and
+  the acceptance gate's answer. It never reads or writes the repository it is
+  run from: the global `--cwd` and `--database` options and `FOREMERGE_DB` are
+  ignored, it refuses to run while `GIT_DIR` or another variable points Git at
+  a repository or when the temporary directory is inside one, and every Git
+  command it runs, the service's included, ignores your global and system Git
+  configuration and hooks.
+- `doctor --client <client>` in a worktree with no configuration for that
+  client, while the repository has other worktrees, now says that setup
+  configures only the checkout it runs in, names the setup command to run in
+  this worktree, and names any other worktree that is configured. Before, a
+  worktree created after setup reported the same plain step as a repository
+  that had never been set up, though the operator had just run setup in
+  another worktree.
+- `doctor --client claude` and `--client cursor` warn, in the client's new
+  `mcp_config_warnings` and in the top-level `warnings`, when the project MCP
+  file's `--cwd` names another checkout. A different repository is reported as
+  one whose ledger the server would read and write instead of this one's;
+  another worktree of this repository, which shares the ledger, is reported in
+  milder terms. They also warn when that file is tracked by Git while its
+  entry pins an absolute path, because committing it is how one checkout's
+  paths reach every clone and worktree: a pinned `--cwd` binds every copy to
+  one checkout's ledger, while a pinned binary alone only fails, or runs
+  another build, on a machine where that path differs. The portable templates
+  in this repository pin no path and are not reported. Doctor never runs the
+  command the file names. These are warnings: setup still writes absolute
+  paths and does not stop the file being committed.
+- Each client in the `setup` report now names the binary its MCP entry
+  launches as `mcp_command`. Setup warns when `foremerge` on `PATH` resolves to
+  a different file than a configured client launches, and names both, so an
+  upgrade that put a newer binary on `PATH` while an existing entry kept the
+  older one is no longer silent. It does not assume either is the right one,
+  since either may be a different build installed on purpose: it gives the
+  step that keeps each, with paths quoted when a shell needs it. That installation is no longer reported a
+  second time in the generic warning about other installations. The paths are
+  compared; neither binary is run.
+- `docs/agent-clients.md` has a worktree section: run setup in each worktree,
+  do not commit the generated files, and what doctor reports.
+- A failure of Foremerge itself now says how to report it. The error carries a
+  `defect_report` with a hint, a prefilled GitHub issue link and `confirmed`,
+  in MCP tool results, in `--json` CLI errors (the CLI also prints it to
+  stderr), and in the instructions and tool results of a server that could not
+  open its store. A confirmed defect (an `INTERNAL_ERROR`, a panic, or a SQL
+  statement SQLite refused for a reason that is not the file or the machine)
+  has `confirmed: true` and the code `INTERNAL_ERROR` on every one of those
+  surfaces. Any other error with no typed code that does not come from the
+  machine (a file or permission, a locked, read-only or damaged database) or
+  from arguments that did not parse has `confirmed: false`, and its hint says
+  it may be a defect rather than asserting one. Refusals and operator states,
+  such as `INVALID_INPUT`, `NOT_FOUND` or `MIGRATION_REQUIRED`, get none,
+  including when other context wraps them. The link names only the Foremerge
+  version, the code, the tool or command, and the OS and architecture, never
+  the error message or anything from the ledger. Opening it sends those fields
+  to GitHub; submitting the issue publishes it. HTTP API errors, findings
+  `doctor` returns as data, and a panic outside a coordinator task do not
+  carry a report. Agents met these failures, worked around them or stopped,
+  and the defect never reached the issue tracker.
+- The skill tells agents to offer their user that link, and not to file the
+  issue themselves.
+- Agents now hear what other agents change around their work without
+  polling. `read_updates` (MCP), `GET /v1/agents/{id}/updates` and
+  `foremerge updates` read, from the event log after a cursor, what others
+  did around an agent's open intents: a conflict their publish or claim
+  created with it, a message, a conflict of its own they resolved or
+  dismissed (either party can resolve alone over MCP), a settled conflict
+  seen again, an open one that rises to HIGH, their assessment of it, related
+  work accepted, landed or discarded, and adoption of its intent. Related
+  covers a recorded conflict, a `depends_on` either way, and overlapping
+  declared scopes, which below HIGH are not recorded against stopped work.
+  "Accepted" and "landed" are separate entries, because accepted work has not
+  reached the trunk. In a repository linked to Foremerge Cloud it also covers
+  conflicts, messages, approvals and resolutions from other machines, as of
+  the last sync. It leaves out the agent's own actions but not what a
+  person did to one of its intents, and it writes nothing. A page never holds
+  more than its limit, and its opaque `next_cursor` is refused in another
+  ledger, in one that was reset or restored, and for another agent, instead
+  of skipping what came before. Over MCP the entries an agent has not yet
+  been shown in the session also arrive as a second text block on every
+  successful call it makes with its `agent_id`; the result's own block and
+  `structuredContent` are unchanged. No schema change.
+- The Claude Code plugin ships a `PreToolUse` hook on `Edit`, `Write`,
+  `MultiEdit` and `NotebookEdit`, which also runs for subagents, through the
+  new `foremerge hooks edit`. It reminds each session and each subagent once
+  to register its own agent and publish its own intent, worded for whether
+  the worktree already has declared work, since another agent's intent never
+  covers yours: a session that skips declaring hides its own work and its
+  subagents' from everyone else. It also shows what changed around the open
+  work of each agent in the worktree since the last edit, naming the agent
+  each line is for, at most once every 15 seconds. It keeps its place for
+  each agent, so a session that moves between repositories misses and repeats
+  nothing. It reads the
+  hook input as JSON, so paths with quotes, backslashes or `\u` escapes are
+  read exactly. It never blocks the edit: it makes no permission decision,
+  exits 0 on every path, and stays silent without `foremerge` on `PATH`, in a
+  repository without a ledger, or on any error. `FOREMERGE_EDIT_REMINDER=off`
+  and `FOREMERGE_UPDATES=off` turn the two parts off. `foremerge setup`
+  installs no hooks, so only the plugin carries it.
+- `foremerge intent active [PATH]` says whether an agent registered with the
+  worktree holding `PATH` (default `--cwd`) has an intent that is not
+  ACCEPTED, COMMITTED or DISCARDED, and lists those intents and the
+  worktree's agents. `PATH` may name a file that does not exist yet. It reads
+  the ledger read-only, never creates or migrates one, and always exits 0 with
+  JSON: when it cannot answer, `active` is null and `unavailable` gives the
+  code and reason, such as `NOT_INITIALIZED`, `NOT_A_REPOSITORY` or
+  `UNSUPPORTED_SCHEMA`.
+- Work that goes ahead past a finding it never assessed is now on record.
+  When `start_work` or `accept_changeset` proceeds while an OPEN or
+  COORDINATING conflict on the intent names another intent it has recorded no
+  assessment of, Foremerge appends an `intent.proceeded_past_findings` event
+  naming each finding, says so in a new `warnings` field on the response, and
+  lists the work in `status` under `proceeded_past_findings` until the other
+  intent is assessed or the conflict is settled. Until now only HIGH
+  conflicts gated acceptance, so an agent that saw a MEDIUM overlap, skipped
+  the assessment and accepted its work left no trace of that. Nothing is
+  refused: every gate decides exactly as before, and a refused call records
+  nothing. One assessment of the other intent covers every finding between
+  the two, so an entry means no assessment was recorded, not that each
+  finding was weighed.
+- If that record cannot be written, the transition still goes ahead and
+  the response's `warnings` says what was not recorded.
+- `record_commit` now gives a hint when lines the accepted ChangeSet added seem
+  to be missing from the recorded commit. A merge whose conflict resolution quietly
+  dropped one of them still contains the accepted commit, so the record used
+  to succeed with nothing said. It still succeeds, and nothing about what it
+  stores or which state it moves to changes, but the response now carries a
+  `dropped_lines` warning naming each file and how many of its added lines are
+  missing, and `provenance.integration.added_lines` keeps the detail. Lines
+  are compared per file as a multiset from the ChangeSet's recorded base;
+  whitespace-only differences and blank lines do not count. Lines can change
+  for good reasons between acceptance and integration, so this is a warning
+  and not a refusal, and because it only counts lines, no warning does not
+  prove that all of the work survived.
+- `foremerge hooks install` installs an opt-in `prepare-commit-msg` hook that
+  adds a `Foremerge-Intent: <intent id>` trailer for each intent under way in
+  the committing worktree, so `git log` shows which intent a commit belongs
+  to without Foremerge. The trailer is provenance, not attestation: anyone can
+  write one. The hook never blocks a commit, reads the ledger read-only, does
+  nothing in a repository without one, and leaves merge commits, templates,
+  empty messages and messages that already name an intent alone. It writes the
+  trailer by Git's own rules, so a `---` line, a configured separator and a
+  subject that starts with `#` are all handled as Git handles them. It reads
+  the repository's own ledger: `install` refuses a custom one. It goes where
+  Git runs hooks from, `core.hooksPath` included, and never replaces a hook it
+  did not write: `install` refuses and prints the line to add to that hook
+  instead. `foremerge hooks status`, which also finds a hook Git would ignore
+  because it is not executable, and `foremerge hooks uninstall` complete it; `setup` never installs it. `record_commit` keeps the recorded commit's
+  trailers in `provenance.integration.intent_trailers` and warns with
+  `intent_trailer_mismatch` when they name only other intents.
+- `foremerge setup` and `foremerge doctor --client` now cover Gemini CLI
+  (`gemini`), GitHub Copilot CLI (`copilot`), OpenCode (`opencode`) and Goose
+  (`goose`), each with its own MCP format and skill directory:
+  `.gemini/settings.json` and `.gemini/skills/`, `.github/mcp.json` and
+  `.github/skills/`, `opencode.json` and `.opencode/skills/`, and Goose's
+  user-level `config.yaml` with `.agents/skills/`. Setup writes only the
+  `foremerge` entry and keeps everything else, leaves a current entry alone,
+  replaces a differing one only with `--force`, and never rewrites a file it
+  cannot parse. These clients read JSON with comments; setup reads such a file
+  but will not rewrite it, and prints the entry to add by hand instead. It
+  never edits Goose's configuration: it prints the entry, and doctor confirms
+  it once you have added it. Setup and doctor judge the entry the client
+  launches, following each client's order of preference from the directory
+  they are run in, and name the file it is in. `setup all` still means Codex,
+  Claude Code and Cursor. See [Agent client setup](docs/agent-clients.md).
+- `foremerge changeset validate-pair <A> <B> --check <name>` runs a registered
+  check on Git's merge of two ChangeSets' candidate commits and records the
+  result as evidence naming both. Two pieces of work can each pass their own
+  check and still be wrong together, for example when one renames something
+  the other has just started to call, and neither one's own validation can see
+  that. The outcome is `PASSED` or `FAILED` on a clean merge, `MERGE_CONFLICT`
+  when the two do not merge, in which case the check does not run, or `STALE`
+  when the check changed the tree it ran on. `FAILED` says that the check failed
+  on the merged tree, not that the two caused it between them: work already
+  broken alone fails there too. The check runs under the same rules as
+  `run_verification`, in a throwaway checkout of the merge that is removed
+  afterwards, and no agent's worktree is touched. The result changes neither
+  ChangeSet and does not gate acceptance. It is recorded as a
+  `pair_validation.completed` event and in the graph, and
+  `foremerge changeset pairs <ID>` lists a ChangeSet's results. It needs Git
+  2.38 or newer, and is on the CLI only for now. See
+  [Pair validation](docs/protocol.md#pair-validation).
+
+### Changed
+
+- A path that is not inside a Git worktree, such as a ChangeSet's
+  `worktree`, is refused with `INVALID_INPUT` naming the path. Before, the CLI
+  reported it as `ERROR` and MCP without a code.
+- A `--json` CLI error for a confirmed Foremerge defect has the code
+  `INTERNAL_ERROR`, as MCP and the JSON API already report it, instead of
+  `ERROR`. So does a server that could not open its store because of one.
+- `query_work` (MCP, `foremerge work query --open`, `GET /v1/work?open=true`)
+  takes `open`, which keeps only intents that are neither COMMITTED nor
+  DISCARDED and applies before the limit. Without it, an agent with fifty
+  newer finished intents got only those back and could not find the one it
+  was still working on.
+- `get_intent` (and `foremerge intent show`, `GET /v1/intents/{id}`) carries
+  `assessments`, the latest assessment the intent recorded of each related
+  intent, and `assessed_by`, the latest each other intent recorded of it,
+  each omitted when empty. An agent resuming after a context summary could
+  not see over MCP that it had recorded `waiting`.
+- Each of the twelve scope kinds now has a published definition, fixed from
+  1.0: a table in `docs/protocol.md` under "Scope kinds", the MCP `kind`
+  description, the OpenAPI spec and the skill. A path is always `file`, test
+  and configuration files included, because only `file` scopes are compared
+  with what a ChangeSet changed; `test` and `config` name a test or a setting.
+  `api` is an entry point that is called and `contract` is what is sent or
+  emitted across a boundary; `schema` is stored data. No kind was added,
+  removed or renamed, and no stored scope or matching rule changed. A kind may
+  be added in a minor release, so a client reading scopes should accept one
+  it does not know.
+- A `symbol:` key that writes a class member with a dot, such as
+  `CheckoutController.checkout`, now keeps its class: it is read as
+  `CheckoutController::checkout`, so the two spellings are one scope, a
+  replace against an extend on them is an asserted HIGH finding, and claims
+  on the two overlap. Before, the dot read as a namespace separator, so the
+  key matched as plain `checkout`: it met every other `checkout`, such as
+  `Cart.checkout`, and only fuzzily met `CheckoutController::checkout`. The
+  dot still reads as a namespace separator everywhere else: in
+  `App.Services.Report`, `com.example.Report`, an all-lowercase module path,
+  a file name such as `Checkout.ts`, and a member that starts with a capital
+  letter, as in `CheckoutController.Checkout`. The key is stored as written.
+  The warning that 0.6.0 added for these keys is gone with the defect;
+  `claim_work`'s `scope_warnings` now carries only the warning for a key that
+  ends with an operation.
+- An MCP tool call with a missing required field, a value outside an enum or a
+  value of the wrong type is still refused, and the refusal now says what to
+  send: an `INVALID_INPUT` error that names the tool, each field by its path
+  (`scopes[1].operation`), what the field takes (its allowed values, or its
+  shape with a short example) and a hint to load the tool schema again. It was
+  serde's bare message, such as ``missing field `action` ``, which left agents
+  that had lost the schema to a context summary guessing again.
+- The skill now tells agents to load Foremerge's tool schemas before the first
+  call and again after a context summary, instead of rebuilding arguments from
+  memory.
+- `docs/limitations.md` now says what acceptance does not check about scope
+  conformance: the scope check reports drift and unmet scopes without gating
+  anything, and symbols, routes and other non-file scopes are not compared.
+- Accepted work is compared against new work again. It was left out of every
+  comparison, so an intent published while accepted work waited to land got
+  no `related_work` entry and no finding for it, not even a HIGH one, although
+  its code was not on the trunk yet. A HIGH finding against accepted work now
+  gates the later intent's acceptance like any other. A what-if
+  `check_conflicts` compares against it too.
+- Whether work has stopped is now measured per intent, not per agent, and
+  counts more than an agent's own writes. Claims and lease renewals,
+  assessments, ChangeSets, and validation runs on an intent keep it live; a
+  validation run counts whoever ran it and whether it passed. An agent busy on
+  another intent, or one that only sends messages or reads, no longer keeps an
+  untouched intent live, and a long check loop no longer reads as stopped. The
+  two-hour threshold is unchanged. An intent's `updated_at` now moves with this
+  activity, and `owner_stopped_since` is the time the intent was last active
+  rather than its agent's last call. Findings skipped against a stopped intent
+  are recorded by the next activity on that intent, or an adoption; an agent's
+  call about other work no longer records them. `work adopt` applies the same
+  test, refuses work active within two hours or waiting on a human, and still
+  requires the owning agent itself to be silent. `stranded` in `status` follows
+  it.
+- `publish_intent` refuses a `depends_on` that names an intent that does not
+  exist, with `INVALID_INPUT` naming every unknown id. It used to store any
+  string without a word, so an intent could depend on a typo or a package
+  name. A `depends_on` naming a DISCARDED intent is kept, with a warning that
+  the work will not land. Repeated ids are stored once. Acceptance still does
+  not enforce `depends_on`; list an id in the ChangeSet's `dependencies` for
+  that.
+- Publishing the same intent again is idempotent. When an agent publishes on a
+  task with the same summary, scopes and `depends_on` as an intent of its own
+  that is still active, the response returns that intent, with a warning, and
+  stores nothing new; its findings and `related_work` are returned again for a
+  caller whose first response was lost. Whether each operation was declared or
+  inferred is compared too, so republishing with `=replace` written out is new
+  work, compared afresh, and can assert HIGH. Rationale and metadata are not
+  compared. A `depends_on` naming that intent itself is refused with
+  `INVALID_INPUT`, because an intent cannot depend on itself. Matching is by
+  content while the earlier intent is active, not by a retry key.
+- One agent's overlapping intents on one task are no longer compared as a
+  pair. Publishing a revised plan used to flag it against the agent's own
+  earlier one, as `duplicate_work` MEDIUM and `divergent_rewrite` HIGH in the
+  case that was reproduced, and the HIGH finding refused that agent's own
+  acceptance. Now nothing is recorded between them, on publish, on a what-if
+  `check_conflicts` or when the agent returns from silence, and the publish
+  warns that the agent already published that intent on this task and should
+  discard one of the two. Different agents on one task, and one agent on two
+  tasks, are compared exactly as before. Conflicts an earlier version
+  recorded between one agent's own intents stay until one of the intents is
+  discarded.
+- The token-similarity tier no longer matches different files by where they
+  sit. Compared whole, files side by side in one deep directory share most of
+  their tokens, so `resources/js/views/Knowledge.vue` surfaced against
+  `resources/js/views/Conversation.vue`. Two paths are now compared on their
+  file names, and the same file name in two directories does not match at all.
+  A path inside a declared directory, a section of a declared file, and the
+  same path written two ways, including a Windows path written with `\` and
+  with `/`, are still compared whole. Keys of the `file` kind are paths,
+  and so is a key of any other kind written with `/`, except a symbol or an
+  API route. On one repository whose agents declare deep
+  paths, replaying the rule over the stored findings removes 5,269 of 7,387
+  token matches, about 46% of all its findings. Conflicts already stored stay
+  as they are, and an older binary on the same ledger still records the
+  matches this rule drops.
+- Two keys of the `env` kind, or two of the `migration` kind, no longer match
+  through the token tier: `BILLING_STRIPE_SECRET_KEY_LIVE` and
+  `BILLING_STRIPE_SECRET_KEY_TEST` are two variables, however alike they read.
+  They still meet through an exact match, and a key of another kind can still
+  meet them by its tokens, so a migration named after a column still meets
+  that column.
+- `foremerge mcp` started without a usable coordination store now recovers
+  without a restart. Since 0.4.1 such a server has stayed up and answered every
+  tool call with `Foremerge unavailable:` and the reason, but it captured that
+  reason once at startup, so a cause that cleared never cleared for the
+  session. Another process holding the ledger's write lock past the ten second
+  busy timeout at startup left the whole session degraded while
+  `foremerge doctor` called the ledger healthy, and `foremerge init` or
+  `foremerge ledger migrate --yes` took effect only once the client relaunched
+  the server. While unavailable, the server now tries the store again before a
+  tool call, `initialize` or `server/discover`, in either MCP revision, at most
+  once a second, and the first success serves that request and every later one
+  as a server that started ready would. A failed attempt is answered with its
+  own code and message, not the startup ones. A retry runs the same steps as
+  startup, so it never migrates a ledger and never creates the default
+  repository store: that ledger is opened only if it exists, so one moved or
+  deleted while the server looks at it is refused with `NOT_INITIALIZED`
+  rather than recreated empty. The skill now tells agents to call a Foremerge
+  tool again once the user says the ledger is fixed. An attempt queued behind
+  another process's lock keeps running in the background, but a call waits for
+  it at most two seconds and then answers `ERROR`, saying the attempt is still
+  waiting; later calls answer at once, and only one attempt runs at a time. The
+  `initialize` instructions and the remedies now say the server recovers on
+  the next tool call, except where the fix changes how the client launches it:
+  another binary, `--cwd` or `PATH`. A server that has opened its ledger still
+  stops with `LEDGER_REPLACED` or `UNSUPPORTED_SCHEMA` when the ledger changes
+  under it, and never opens another one.
+- Adoption now refuses an intent that has a published ChangeSet, with
+  `PUBLISHED_CHANGESET` (HTTP `422`) naming the ChangeSet. Such an intent
+  passes the three gates once its lease lapses and its agent goes quiet, which
+  is also what finished work waiting on review looks like, because publishing
+  ends the owner's ability to renew a claim. Pass `--allow-published-changeset`
+  on the CLI, or `allow_published_changeset` over MCP and HTTP, to adopt it
+  anyway. The flag waives this refusal alone, and the `intent.adopted` event
+  then records the ChangeSet as `published_changeset_id`. A script that adopts
+  PROVISIONAL work with `foremerge work adopt` needs the flag now.
+- When an intent has been adopted, its previous owner's writes on it (claim,
+  start, assess, publish a ChangeSet, discard, and resolving its conflicts over
+  MCP) are still refused with `FORBIDDEN`, but the refusal now names the agent
+  that adopted it, when, and the reason it gave. The claim refusal used to tell
+  the previous owner to adopt the intent, which meant taking its own work back.
+  An attempt to adopt it back names the adoption too.
+- The `next` hint in `publish_intent` and the duplicate-registration warning
+  now point at `adopt_work` as well as `foremerge work adopt`.
+- Setup keeps the permissions of a configuration file it replaces, instead of
+  giving the new file the default ones.
+- Changelog entries for unreleased work are now one file per change under
+  `changelog.d/`, which the release commit folds into `CHANGELOG.md`, instead
+  of lines under `## [Unreleased]`. Any two pull requests that both added
+  entries there conflicted in Git, however independent their changes; files of
+  their own do not. `cargo test` now fails on a misnamed or malformed fragment and
+  on an entry left under `Unreleased`. A branch that already wrote entries
+  there moves them with
+  `cargo run --quiet --example changelog -- convert <words>`. See
+  `CONTRIBUTING.md` for the format.
+
 ### Fixed
 
+- `doctor` and `setup` also read a `cwd` field in a client's entry, which some
+  clients start the server in. An entry that starts in another repository is no
+  longer reported as configured, and doctor warns that agents would use that
+  repository's ledger. This covers Claude Code and Cursor entries too.
+- `doctor` and `setup` read a client's `--cwd=PATH` the way the server does,
+  the same as `--cwd PATH`. Before, only the separate form counted, so an
+  entry written `--cwd=/another/repository` was reported ready with no next
+  step, and plain setup kept it as `unchanged`, while the server it started
+  read and wrote that repository's ledger. It is now not ready and needs
+  `setup --force`, like the separate form. A `--cwd` with no value, or given
+  twice, which the server refuses, is never reported ready.
 - Claude Code can call `check_conflicts` again. Its input schema had a
   top-level `anyOf` requiring `intent_id` or `intent`, and Claude Code drops any
   tool whose schema has one, so the tool was missing from Claude Code sessions.
   The schema no longer has it; a call with neither field is still refused with
   `INVALID_INPUT`, as before.
+- `publish_intent` lists a stored conflict once, however many overlapping
+  scopes reach it, and each `related_work` entry states one overlap per scope
+  it names, keeping the strongest, instead of one per pair of scopes. An intent
+  declaring one skill file, published against an intent declaring five copies
+  of it, got the same `cfl_` id five times and five overlaps for the one shared
+  file, one asserted and four token matches against the other copies. Storage
+  always held one conflict; only the response changes. When several overlaps
+  reach one conflict, the strongest is now the one recorded first, so an
+  asserted HIGH is never stored only as an observation of a MEDIUM conflict.
+
+### Security
+
+- The bundled SQLite is now 3.54.1, which fixes RUSTSEC-2026-0459: opening a
+  database together with a crafted `-wal` file could read stale memory. This is
+  the fix 0.7.0 said would follow. Building from source now needs Rust 1.89 or
+  newer, up from 1.85. The prebuilt binaries and the npm package need no Rust.
+- Updated url to 2.5.9 (RUSTSEC-2026-0592) and rustix to 1.1.6
+  (RUSTSEC-2026-0486). The Cloud connector verifies snapshot signatures with
+  ed25519-dalek 3 and curve25519-dalek 5.1.0, which carries the fix for
+  RUSTSEC-2026-0620.
+
+### Migration
+
+- **The ledger moves to schema 20.** Every release from 0.4.0 through 0.7.0
+  writes schema 9. Upgrade every installation that uses the repository, restart
+  its agent clients, then run `foremerge ledger migrate --yes` once in each
+  repository; it backs the ledger up first. Until then every other command
+  refuses with `MIGRATION_REQUIRED` and leaves the ledger untouched. It is one
+  way: an older Foremerge refuses the migrated ledger. To go back, restore the
+  backup with the older binary's `foremerge ledger reset --yes --from <backup>`.
+- The migration recomputes the matching forms of every claim, the intent-scope
+  projection and every conflict identity, because a method written with a dot
+  now keeps its class. It folds two conflicts on the two spellings of one method
+  into one, keeping it open if either was and keeping the strongest severity
+  among the open ones, so an open HIGH still blocks acceptance. It keeps the
+  destructive operation when an intent declared one method under both spellings,
+  and releases the shorter-lived of two live claims an intent holds on them.
+  Declared scopes are kept exactly as written. It also adds the tables for
+  conflict approvals and the Cloud connector.
+- A ledger from a Cloud-enabled build before 1.0, at any of the schemas 10 to 19
+  that line used, migrates to 20 as well and gains the public changes it never
+  had. One that holds a Cloud-linked conflict on a dotted member key is refused
+  with `MIGRATION_BLOCKED` and left unchanged. `ledger reset --from` now restores
+  a backup that holds Cloud links.
+- A client that sent a placeholder or a package name in `depends_on` drops it, or
+  names the intent id it meant.
+- A script that adopts work with a published ChangeSet passes
+  `--allow-published-changeset` to `foremerge work adopt`.
+- Building from source needs Rust 1.89 or newer, up from 1.85. The prebuilt
+  binaries and the npm package need no Rust.
 
 ## [0.7.0] - 2026-11-12
 
@@ -1180,7 +1873,8 @@ schema 4 store rather than migrate it backwards.
 - Apache-2.0 licensing, contribution and security policies, CI, release checks,
   limitations, roadmap, and a reproducible benchmark specification.
 
-[Unreleased]: https://github.com/naw103/foremerge/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/naw103/foremerge/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/naw103/foremerge/compare/v0.7.0...v1.0.0
 [0.7.0]: https://github.com/naw103/foremerge/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/naw103/foremerge/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/naw103/foremerge/compare/v0.5.0...v0.5.1

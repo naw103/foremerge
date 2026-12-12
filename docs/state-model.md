@@ -38,7 +38,7 @@ An intent describes planned work before implementation finishes:
 - free-form metadata;
 - lifecycle status.
 
-The intent is the lifecycle aggregate in the MVP. A task may have several
+The intent is the lifecycle aggregate. A task may have several
 intents, and an intent may have several claims and changesets.
 
 ### Claim
@@ -59,6 +59,11 @@ Whether that constitutes a conflict is a judgement about intent, which the
 agent doing the work is better placed to make than any rule in the detector.
 Assessments are how that judgement becomes durable provenance rather than
 something that happened only inside one agent's context.
+
+Two open intents whose latest assessments of each other both say `waiting`
+form a wait cycle: neither will move until one records another action or is
+closed. Foremerge reports it from the stored assessments and changes no
+state. See [Wait cycles](conflict-detection.md#wait-cycles).
 
 ### ChangeSet
 
@@ -101,7 +106,7 @@ inspectable later.
 ### Coordination message
 
 A coordination message is durable agent-to-agent context. It may reference a
-conflict or ChangeSet. The MVP records and queries messages; it is not a live
+conflict or ChangeSet. Foremerge records and queries messages; it is not a live
 chat transport.
 
 ## Happy-path lifecycle
@@ -135,7 +140,7 @@ COMMITTED
 ```
 
 These labels describe the protocol model. Refer to the CLI and API references
-for the transitions currently exposed by the MVP; Foremerge does not invent a
+for the transitions currently exposed; Foremerge does not invent a
 Git integration commit on the user's behalf.
 
 ## Transition invariants
@@ -220,7 +225,7 @@ change at that commit (see
 [Git integration](git-integration.md#recording-the-landing-commit)). A commit
 that proves neither is refused with `TARGET_DIVERGED` and the ChangeSet stays
 `ACCEPTED`. Foremerge stores that later hash as `integration_commit`; recording
-it never replaces the accepted pin. The MVP does not prove that the commit landed on a particular
+it never replaces the accepted pin. Foremerge does not prove that the commit landed on a particular
 target branch. Automatic landing is outside its scope.
 
 ## Auxiliary states
@@ -236,6 +241,29 @@ into a database mutation.
 
 `SUPERSEDED` is a ChangeSet status, not an intent lifecycle state. It preserves
 the older implementation snapshot when a new revision becomes current.
+
+Waiting on a human is derived, not an intent lifecycle state either. An
+`ACCEPTED` intent waits until its landing commit is recorded. An intent in
+`IN_PROGRESS`, `PROVISIONAL` or `VALIDATED` waits from its owner's latest
+`intent.waiting` event until an `intent.resumed` event follows it. Stopped work
+is derived the same way, from the intent's `updated_at`, its claims and its
+wait. Neither changes the intent's status, and reading either writes nothing.
+See [Conflict detection](conflict-detection.md#work-nobody-is-doing-any-more).
+
+A wait ends only when it is resumed: by its owner (`mark_waiting` with
+`waiting: false`, or `foremerge work resume --agent`), or by a person with
+`foremerge work resume INTENT_ID --human`, for work whose owner will not
+return. A person's resume records no activity, so untouched work then reads
+as stopped. A validation run counts as activity from the moment it starts, so
+work under a running check is never stopped work.
+
+An `ACCEPTED` intent that a person rejects never lands, so it would otherwise
+wait on its commit for good. Its owner closes it with `discard_work` and a
+reason, or a person with `foremerge work discard INTENT_ID --human --reason
+TEXT`. The intent becomes `DISCARDED`, its `work.discarded` event records the
+disposition `rejected_after_acceptance`, and its ChangeSet keeps its
+`ACCEPTED` status and verification as history; `record_commit` refuses that
+ChangeSet from then on. Nothing records it as landed.
 
 ## Validation freshness
 
@@ -299,7 +327,7 @@ prompt was externally authenticated.
 ## Graph relationships
 
 The materialized graph provides an inspectable version of the protocol model.
-The MVP materializes these relationships:
+Foremerge materializes these relationships:
 
 ```text
 agent      --WORKS_ON--------> task

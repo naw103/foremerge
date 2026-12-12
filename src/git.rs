@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{LazyLock, mpsc};
+use std::time::{Duration, Instant};
 
 static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -18,6 +19,120 @@ static DECLARATION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const MAX_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The variables that say which repository, worktree and index Git works on
+/// (`git rev-parse --local-env-vars`, without the configuration ones). Git
+/// sets some of them for a hook, so a Foremerge run from one inherits them.
+pub const LOCATION_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_NAMESPACE",
+];
+
+/// The configuration variables an isolated Git leaves out as well.
+const CONFIG_ENV: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+/// Paths an isolated Git reads in place of the user's configuration and
+/// hooks. Neither needs to exist: Git reads a missing configuration file as
+/// empty and finds no hooks in a missing directory.
+#[derive(Debug, Clone)]
+struct Isolation {
+    no_config: PathBuf,
+    no_hooks: PathBuf,
+}
+
+static ISOLATION: std::sync::RwLock<Option<Isolation>> = std::sync::RwLock::new(None);
+
+/// Run every Git command this crate starts, until the guard is dropped,
+/// without the user's global or system configuration, hooks, or
+/// repository-locating environment.
+///
+/// `foremerge demo` uses it so that a global `core.fsmonitor` command, a
+/// global hooks directory or a signing requirement cannot run during its
+/// sandboxed scenario, in the commands the service runs as well as its own.
+/// It works through each command's own environment and arguments, never the
+/// process environment, but it applies to the whole process while held, so
+/// it is for a process doing nothing else, such as `foremerge demo`.
+pub fn isolate(no_config: PathBuf, no_hooks: PathBuf) -> IsolationGuard {
+    if let Ok(mut slot) = ISOLATION.write() {
+        *slot = Some(Isolation {
+            no_config,
+            no_hooks,
+        });
+    }
+    IsolationGuard { _private: () }
+}
+
+/// Ends [`isolate`] when dropped.
+#[must_use = "isolation ends when the guard is dropped"]
+pub struct IsolationGuard {
+    _private: (),
+}
+
+impl Drop for IsolationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ISOLATION.write() {
+            *slot = None;
+        }
+    }
+}
+
+/// A `git` command, isolated while [`isolate`] is in effect. Every Git
+/// command in this module starts here.
+fn command() -> Command {
+    let mut command = Command::new("git");
+    let isolation = ISOLATION.read().ok().and_then(|slot| slot.clone());
+    if let Some(isolation) = isolation {
+        command
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", isolation.no_hooks.display()))
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &isolation.no_config)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for name in LOCATION_ENV.iter().chain(CONFIG_ENV) {
+            command.env_remove(name);
+        }
+    }
+    if OWN_LOCATION.get() {
+        for name in LOCATION_ENV {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+thread_local! {
+    static OWN_LOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `work` with every Git command it starts on this thread finding its
+/// repository from the directory it is given, whatever [`LOCATION_ENV`] this
+/// process inherited. For reading a checkout that is not the one Foremerge
+/// was started for.
+pub fn ignoring_inherited_location<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN_LOCATION.set(self.0);
+        }
+    }
+    let _restore = Restore(OWN_LOCATION.replace(true));
+    work()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoContext {
@@ -51,7 +166,7 @@ pub struct SymbolInference {
 }
 
 pub fn available() -> bool {
-    Command::new("git").arg("--version").output().is_ok()
+    command().arg("--version").output().is_ok()
 }
 
 /// Whether anything at or above `start` could make it a repository: a `.git`
@@ -72,8 +187,12 @@ pub fn repository_marker_exists(start: impl AsRef<Path>) -> bool {
 
 pub fn discover(start: impl AsRef<Path>) -> Result<RepoContext> {
     let start = start.as_ref();
-    let root = git_output(start, &["rev-parse", "--show-toplevel"])
-        .context("not inside a Git worktree")?;
+    let root = git_output(start, &["rev-parse", "--show-toplevel"]).with_context(|| {
+        format!(
+            "INVALID_INPUT: {} is not inside a Git worktree",
+            start.display()
+        )
+    })?;
     let common = git_output(
         start,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -271,7 +390,7 @@ pub fn first_parent(worktree: impl AsRef<Path>, commit: &str) -> Result<Option<S
 /// The empty tree object id in this repository's object format, used as the
 /// diff base for a root commit.
 pub fn empty_tree_id(worktree: impl AsRef<Path>) -> Result<String> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree.as_ref())
         .args(["hash-object", "-t", "tree", "--stdin"])
@@ -436,8 +555,28 @@ pub fn create_accepted_ref(
     Ok(ref_name)
 }
 
+/// How many commits `tip` has that `base` does not, counting only those that
+/// change one of `paths` when any are given. Paths are taken literally, never
+/// as pathspec magic or globs; a directory counts every file beneath it.
+pub fn count_commits_since(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    tip: &str,
+    paths: &[&str],
+) -> Result<usize> {
+    let range = format!("{base}..{tip}");
+    let mut args = vec!["--literal-pathspecs", "rev-list", "--count", range.as_str()];
+    if !paths.is_empty() {
+        args.push("--");
+        args.extend_from_slice(paths);
+    }
+    git_output(worktree.as_ref(), &args)?
+        .parse()
+        .context("parse git rev-list --count")
+}
+
 pub fn is_ancestor(worktree: impl AsRef<Path>, ancestor: &str, descendant: &str) -> Result<bool> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree.as_ref())
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -574,6 +713,10 @@ struct RawChange {
 const ZERO_MODE: &str = "000000";
 const MAX_RAW_DIFF_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMPARED_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// How much [`added_line_survival`] reads, and how long it goes on starting
+/// new files, before it leaves the rest uncompared.
+const MAX_SURVIVAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SURVIVAL_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether `landed` holds every change `candidate` made since their common
 /// history, judged by content rather than ancestry.
@@ -762,7 +905,7 @@ fn line_merge_contains(
     // `merge-file` exits with the number of conflicts, or a negative status
     // for an error such as a binary input. Only a clean merge can show
     // containment, so every other status is a refusal.
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree)
         .args(["merge-file", "-p", "-q"])
@@ -827,7 +970,7 @@ fn blob_bytes(worktree: &Path, blob: &str) -> Result<Option<Vec<u8>>> {
 
 /// Every merge base of two commits; empty when they share no history.
 fn merge_bases(worktree: &Path, first: &str, second: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(worktree)
         .args(["merge-base", "--all", first, second])
@@ -844,6 +987,18 @@ fn merge_bases(worktree: &Path, first: &str, second: &str) -> Result<Vec<String>
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     }
+}
+
+/// Every path that differs between `from` and `to`, from the repository root,
+/// with the same pinned options as `raw_diff`. There is no rename detection,
+/// so a renamed file is listed under its old path and its new path. `from` may
+/// be a tree, such as the empty tree for a root commit. Non-UTF-8 bytes in a
+/// path are replaced, so use this for reporting, not for addressing content.
+pub fn changed_paths(worktree: impl AsRef<Path>, from: &str, to: &str) -> Result<Vec<String>> {
+    Ok(raw_diff(worktree.as_ref(), from, to)?
+        .into_iter()
+        .map(|change| String::from_utf8_lossy(&change.path).into_owned())
+        .collect())
 }
 
 /// The paths that differ between two commits, each with its mode and object id
@@ -905,6 +1060,281 @@ fn raw_diff(worktree: &Path, from: &str, to: &str) -> Result<Vec<RawChange>> {
     Ok(changes)
 }
 
+/// One file in which `landed` lacks lines the candidate added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedFile {
+    pub path: String,
+    pub lines_added: usize,
+    pub lines_missing: usize,
+    /// The path is absent from `landed`.
+    pub absent: bool,
+}
+
+/// Whether the lines a candidate added since its base are still in a landed
+/// commit. See [`added_line_survival`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddedLineSurvival {
+    /// Paths the candidate changed and left as regular files.
+    pub files_checked: usize,
+    pub dropped: Vec<DroppedFile>,
+    /// Paths that were not compared: binary, over a budget, or not a regular
+    /// file at `landed`.
+    pub not_compared: Vec<String>,
+}
+
+/// Whether every line `candidate` added relative to `base` is still in
+/// `landed`, counted per file as a multiset.
+///
+/// A line is added when the candidate's version of a file holds more copies
+/// of it than the base's version did, and present when the landed version
+/// holds at least as many copies as were added. So a line moved within a file
+/// is not an addition, and dropping one copy of a line that also appears
+/// elsewhere in the landed file (a closing brace, say) goes unnoticed; the
+/// check never blames the candidate for other edits to lines it did not add.
+/// Lines are compared after `normalize_line`, which makes whitespace-only
+/// differences irrelevant, and blank lines are not counted.
+///
+/// Paths are compared without rename detection and only as regular files. A
+/// path identical at both commits holds everything by construction and is not
+/// read. Blobs are read through one `git cat-file --batch` process.
+pub fn added_line_survival(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    candidate: &str,
+    landed: &str,
+) -> Result<AddedLineSurvival> {
+    let worktree = worktree.as_ref();
+    let changes = raw_diff(worktree, base, candidate)?;
+    let landed_differences: std::collections::BTreeMap<Vec<u8>, RawChange> =
+        raw_diff(worktree, candidate, landed)?
+            .into_iter()
+            .map(|change| (change.path.clone(), change))
+            .collect();
+    let mut survival = AddedLineSurvival::default();
+    let mut reader: Option<BlobReader> = None;
+    let started = std::time::Instant::now();
+    for change in &changes {
+        let Some((candidate_mode, candidate_blob)) = &change.new else {
+            continue;
+        };
+        if !is_regular_file(candidate_mode) {
+            continue;
+        }
+        survival.files_checked += 1;
+        // Absent from the candidate-to-landed diff: identical at both.
+        let Some(difference) = landed_differences.get(&change.path) else {
+            continue;
+        };
+        let path = display_path(&change.path);
+        // The check is advice given while the caller waits, so it stops at a
+        // budget and names what it did not get to.
+        if started.elapsed() > MAX_SURVIVAL_TIME
+            || reader
+                .as_ref()
+                .is_some_and(|reader| reader.read > MAX_SURVIVAL_BYTES)
+        {
+            survival.not_compared.push(path);
+            continue;
+        }
+        if reader.is_none() {
+            reader = Some(BlobReader::start(worktree)?);
+        }
+        let blobs = reader.as_mut().expect("blob reader");
+        let Some(candidate_text) = blobs.text(candidate_blob)? else {
+            survival.not_compared.push(path);
+            continue;
+        };
+        let base_text = match change
+            .old
+            .as_ref()
+            .filter(|(mode, _)| is_regular_file(mode))
+        {
+            Some((_, blob)) => match blobs.text(blob)? {
+                Some(text) => text,
+                None => {
+                    survival.not_compared.push(path);
+                    continue;
+                }
+            },
+            None => Vec::new(),
+        };
+        let added = added_lines(&base_text, &candidate_text);
+        if added.is_empty() {
+            continue;
+        }
+        let (landed_counts, absent) = match &difference.new {
+            None => (std::collections::HashMap::new(), true),
+            Some((mode, blob)) if is_regular_file(mode) => match blobs.text(blob)? {
+                Some(text) => (line_counts(&text), false),
+                None => {
+                    survival.not_compared.push(path);
+                    continue;
+                }
+            },
+            Some(_) => {
+                survival.not_compared.push(path);
+                continue;
+            }
+        };
+        let lines_added = added.values().sum();
+        let lines_missing = added
+            .iter()
+            .map(|(line, count)| {
+                count.saturating_sub(landed_counts.get(line).copied().unwrap_or(0))
+            })
+            .sum();
+        if lines_missing > 0 {
+            survival.dropped.push(DroppedFile {
+                path,
+                lines_added,
+                lines_missing,
+                absent,
+            });
+        }
+    }
+    Ok(survival)
+}
+
+/// A line as [`added_line_survival`] compares it: leading and trailing
+/// whitespace removed and every inner run of whitespace read as one space.
+/// An empty result is a blank line, which is never counted.
+fn normalize_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How many times each non-blank normalized line occurs in a file.
+fn line_counts(text: &[u8]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(text).lines() {
+        let line = normalize_line(line);
+        if !line.is_empty() {
+            *counts.entry(line).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// The lines `candidate` holds more copies of than `base`, with how many more.
+fn added_lines(base: &[u8], candidate: &[u8]) -> std::collections::HashMap<String, usize> {
+    let base = line_counts(base);
+    line_counts(candidate)
+        .into_iter()
+        .filter_map(|(line, count)| {
+            let added = count.saturating_sub(base.get(&line).copied().unwrap_or(0));
+            (added > 0).then_some((line, added))
+        })
+        .collect()
+}
+
+/// Reads blobs through one `git cat-file --batch` process, so comparing many
+/// files costs one process rather than one per blob.
+struct BlobReader {
+    /// Bytes read from Git so far, skipped blobs included.
+    read: u64,
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl BlobReader {
+    fn start(worktree: &Path) -> Result<Self> {
+        let mut child = command()
+            .arg("-C")
+            .arg(worktree)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("run git cat-file --batch")?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("open git cat-file input"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("capture git cat-file output"))?;
+        Ok(Self {
+            read: 0,
+            child,
+            input,
+            output: std::io::BufReader::new(output),
+        })
+    }
+
+    /// A blob's bytes when it is text within the comparison budget; `None`
+    /// for a binary blob (a NUL byte in its first 8000 bytes, Git's own
+    /// test) or one over [`MAX_COMPARED_BLOB_BYTES`].
+    fn text(&mut self, blob: &str) -> Result<Option<Vec<u8>>> {
+        use std::io::{BufRead, Write};
+        writeln!(self.input, "{blob}").context("write to git cat-file")?;
+        self.input.flush().context("write to git cat-file")?;
+        let mut header = String::new();
+        self.output
+            .read_line(&mut header)
+            .context("read from git cat-file")?;
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        let [_, "blob", size] = fields.as_slice() else {
+            bail!(
+                "git cat-file --batch: object {blob} is not a readable blob: {}",
+                header.trim()
+            );
+        };
+        let size: u64 = size
+            .parse()
+            .with_context(|| format!("git cat-file --batch: bad size in {}", header.trim()))?;
+        self.read += size;
+        // The content is followed by one newline.
+        if size > MAX_COMPARED_BLOB_BYTES as u64 {
+            std::io::copy(&mut (&mut self.output).take(size + 1), &mut std::io::sink())
+                .context("read from git cat-file")?;
+            return Ok(None);
+        }
+        let mut bytes = vec![0_u8; size as usize + 1];
+        self.output
+            .read_exact(&mut bytes)
+            .context("read from git cat-file")?;
+        bytes.pop();
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The values of every `key` trailer in a commit's message, in order, as
+/// Git's own trailer parser reads them (`key` matches case-insensitively).
+pub fn commit_trailers(worktree: impl AsRef<Path>, commit: &str, key: &str) -> Result<Vec<String>> {
+    let format = format!("--format=%(trailers:key={key},valueonly,unfold)");
+    let output = git_output(
+        worktree.as_ref(),
+        &[
+            "-c",
+            "log.showSignature=false",
+            "show",
+            "--no-patch",
+            "--no-color",
+            &format,
+            commit,
+            "--",
+        ],
+    )?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 enum Bounded {
     Complete(Vec<u8>),
     Exceeded,
@@ -913,7 +1343,7 @@ enum Bounded {
 /// A Git command's stdout, stopping at `max_bytes`. A failure carries Git's
 /// stderr.
 fn git_output_bounded(cwd: &Path, args: &[&str], max_bytes: usize) -> Result<Bounded> {
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -960,7 +1390,7 @@ pub fn common_dir_is_shared(first: impl AsRef<Path>, second: impl AsRef<Path>) -
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -975,7 +1405,7 @@ fn git_output(cwd: &Path, args: &[&str]) -> Result<String> {
 
 fn git_output_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     const MAX_STATUS_BYTES: usize = 16 * 1024 * 1024;
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1021,7 +1451,7 @@ fn hash_git_output(
     digest: &mut Sha256,
     over_budget_hint: &str,
 ) -> Result<u64> {
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1068,7 +1498,7 @@ struct LimitedOutput {
 
 fn git_output_bytes_limited(cwd: &Path, args: &[&str]) -> Result<LimitedOutput> {
     const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
-    let mut child = Command::new("git")
+    let mut child = command()
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -1118,7 +1548,7 @@ pub fn tracked_content_contains(worktree: &Path, needle: &str) -> bool {
     if needle.trim().is_empty() {
         return true;
     }
-    Command::new("git")
+    command()
         .arg("-C")
         .arg(worktree)
         .args(["grep", "--ignore-case", "--fixed-strings", "--quiet", "-e"])
@@ -1135,6 +1565,538 @@ pub fn tracked_content_contains(worktree: &Path, needle: &str) -> bool {
             _ => true,
         })
         .unwrap_or(true)
+}
+
+/// Whether `value` is a full object id (SHA-1 or SHA-256) in Git's lowercase
+/// hexadecimal spelling, rather than a ref name or an abbreviation.
+pub fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A Git command aimed at the repository whose common directory is given,
+/// whatever directory Foremerge runs in.
+///
+/// Pair validation uses this: it reads two candidates and builds a throwaway
+/// checkout, and must not act on any worktree. The variables that could point
+/// Git at another repository, worktree or index are cleared. A Foremerge run
+/// from inside a Git hook inherits them, and a `GIT_INDEX_FILE` naming an
+/// agent's index would have the checkout write into it. Configuration is kept,
+/// because the merge must be the one the repository is configured to make.
+fn repository_git(common_dir: &Path) -> Command {
+    let common_dir = path_for_git(common_dir);
+    let mut command = ignoring_inherited_location(command);
+    command
+        .arg("--git-dir")
+        .arg(&common_dir)
+        .current_dir(&common_dir)
+        .stdin(Stdio::null());
+    command
+}
+
+/// A canonical path in the spelling Git accepts. On Windows,
+/// `std::fs::canonicalize` returns a verbatim `\\?\C:\...` path, which is
+/// stripped back to `C:\...`; everywhere else the path is unchanged.
+fn path_for_git(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        if !rest.starts_with(r"UNC\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn repository_output(common_dir: &Path, args: &[&str]) -> Result<Output> {
+    let mut command = repository_git(common_dir);
+    command.args(args);
+    bounded_output(command, args[0], PAIR_GIT_TIMEOUT)
+}
+
+/// How long one Git step of a pair validation may take. Git can run the
+/// repository's merge drivers and checkout filters, which are programs like
+/// any other, before the check and its own timeout start.
+const PAIR_GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How much of one stream of a Git step is kept. A path list longer than this
+/// is refused rather than cut short.
+const PAIR_GIT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Run a prepared Git command for at most `limit`, killing it and anything it
+/// started when the time is up.
+fn bounded_output(mut command: Command, step: &str, limit: Duration) -> Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let deadline = Instant::now() + limit;
+    let mut child = command.spawn().with_context(|| format!("run git {step}"))?;
+    // A filter that outlives Git can hold a pipe open, so the readers are
+    // waited for against the same deadline rather than joined.
+    let (sender, receiver) = mpsc::channel();
+    let streams: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|stream| Box::new(stream) as _),
+        child.stderr.take().map(|stream| Box::new(stream) as _),
+    ];
+    for (index, stream) in streams.into_iter().enumerate() {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let captured = stream.map_or_else(|| Ok((Vec::new(), false)), read_capped);
+            let _ = sender.send((index, captured));
+        });
+    }
+    let mut captured = [Vec::new(), Vec::new()];
+    let mut exceeded = false;
+    let finished = (|| -> Result<Option<ExitStatus>> {
+        for _ in 0..captured.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok((index, read)) = receiver.recv_timeout(left) else {
+                return Ok(None);
+            };
+            let (bytes, over) = read.with_context(|| format!("read git {step} output"))?;
+            captured[index] = bytes;
+            exceeded |= over;
+        }
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .with_context(|| format!("wait for git {step}"))?
+            {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })();
+    let status = match finished {
+        Ok(Some(status)) => status,
+        unfinished => {
+            kill_process_tree(&mut child);
+            unfinished?;
+            bail!(
+                "RESOURCE_LIMIT: git {step} did not finish within {} seconds; a merge driver or checkout filter it runs may be stuck",
+                limit.as_secs()
+            );
+        }
+    };
+    if exceeded {
+        bail!("RESOURCE_LIMIT: git {step} printed more than {PAIR_GIT_OUTPUT_BYTES} bytes");
+    }
+    let [stdout, stderr] = captured;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Everything in `stream` up to [`PAIR_GIT_OUTPUT_BYTES`], and whether there
+/// was more. The rest is read and dropped, so the writer never blocks.
+fn read_capped(mut stream: Box<dyn Read + Send>) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut captured = Vec::new();
+    let mut exceeded = false;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((captured, exceeded));
+        }
+        let room = PAIR_GIT_OUTPUT_BYTES - captured.len();
+        captured.extend_from_slice(&buffer[..read.min(room)]);
+        exceeded |= read > room;
+    }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    let killer = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    let killer = Command::new("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(any(unix, windows))]
+    let _ = killer;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn failure_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+/// Confirm that `commit` names a commit present in the repository.
+pub fn require_commit_in(common_dir: &Path, commit: &str) -> Result<()> {
+    if !is_object_id(commit) {
+        bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+    }
+    let output = repository_output(
+        common_dir,
+        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+    )?;
+    if !output.status.success() {
+        bail!(
+            "INVALID_INPUT: commit {commit} is not in this repository; a candidate whose branch was deleted can be garbage collected"
+        );
+    }
+    Ok(())
+}
+
+/// Every merge base of two commits, read through the common directory.
+fn merge_bases_in(common_dir: &Path, first: &str, second: &str) -> Result<Vec<String>> {
+    let output = repository_output(common_dir, &["merge-base", "--all", first, second])?;
+    match output.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()),
+        Some(1) if output.stdout.is_empty() => Ok(Vec::new()),
+        _ => bail!("git merge-base --all failed: {}", failure_text(&output)),
+    }
+}
+
+/// The paths that differ between `from` and `to`, or every path in `to` when
+/// there is no `from`. Configuration that could change the list is pinned the
+/// same way [`content_containment`] pins it.
+pub fn changed_paths_in(common_dir: &Path, from: Option<&str>, to: &str) -> Result<Vec<String>> {
+    for commit in from.into_iter().chain([to]) {
+        if !is_object_id(commit) {
+            bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+        }
+    }
+    let empty_tree;
+    let from = match from {
+        Some(from) => from,
+        None => {
+            let output = repository_output(common_dir, &["hash-object", "-t", "tree", "--stdin"])?;
+            if !output.status.success() {
+                bail!("git hash-object failed: {}", failure_text(&output));
+            }
+            empty_tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            empty_tree.as_str()
+        }
+    };
+    let output = repository_output(
+        common_dir,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--ignore-submodules=none",
+            from,
+            to,
+            "--",
+        ],
+    )?;
+    if !output.status.success() {
+        bail!("git diff --name-only failed: {}", failure_text(&output));
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(display_path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+/// What merging two commits produced.
+///
+/// Computed by `git merge-tree --write-tree`, Git's own merge with the
+/// repository's merge configuration and drivers, the same merge an integrator
+/// would make. It needs no worktree, so nothing checked out anywhere changes.
+/// Git chooses the merge base, as `git merge` would, including a virtual one
+/// when the history has several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMerge {
+    /// The merge bases of the two commits.
+    pub merge_bases: Vec<String>,
+    /// Whether every path merged without a conflict.
+    pub clean: bool,
+    /// The merged tree. After a conflict it holds conflict markers.
+    pub tree: String,
+    /// The paths that did not merge cleanly; empty for a clean merge.
+    pub conflicted_paths: Vec<String>,
+}
+
+/// Merge two commits without a worktree. Needs Git 2.38 or newer.
+pub fn merge_commits(common_dir: &Path, first: &str, second: &str) -> Result<CommitMerge> {
+    for commit in [first, second] {
+        require_commit_in(common_dir, commit)?;
+    }
+    let merge_bases = merge_bases_in(common_dir, first, second)?;
+    if merge_bases.is_empty() {
+        bail!(
+            "INVALID_INPUT: commits {first} and {second} share no history, so there is no merge to check"
+        );
+    }
+    let output = repository_output(
+        common_dir,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "-z",
+            "--no-messages",
+            first,
+            second,
+        ],
+    )?;
+    let clean = match output.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        // 129 is Git's usage error, which is what a release without
+        // `--write-tree` answers.
+        Some(129) => bail!(
+            "git merge-tree --write-tree is not supported by this Git; pair validation needs Git 2.38 or newer: {}",
+            failure_text(&output)
+        ),
+        _ => bail!(
+            "git merge-tree --write-tree failed: {}",
+            failure_text(&output)
+        ),
+    };
+    let mut fields = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    let tree = fields
+        .next()
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .filter(|tree| is_object_id(tree))
+        .ok_or_else(|| anyhow::anyhow!("git merge-tree --write-tree did not report a tree"))?;
+    let conflicted_paths = if clean {
+        Vec::new()
+    } else {
+        fields
+            .map(display_path)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    Ok(CommitMerge {
+        merge_bases,
+        clean,
+        tree,
+        conflicted_paths,
+    })
+}
+
+/// Record a merged tree as a commit with the given parents, so a checkout of it
+/// looks like the merge an integrator would make.
+///
+/// The identity and dates are fixed, so one tree and one set of parents always
+/// give the same commit id, and nothing from the user's configuration, such as
+/// an identity or commit signing, is needed or used. No ref points at the
+/// commit, so `git gc` prunes it like any other unreachable object.
+pub fn commit_merged_tree(
+    common_dir: &Path,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String> {
+    let mut command = repository_git(common_dir);
+    command.args(["commit-tree", "--no-gpg-sign"]);
+    let mut seen = BTreeSet::new();
+    for parent in parents {
+        if seen.insert(*parent) {
+            command.arg("-p").arg(parent);
+        }
+    }
+    command
+        .arg("-m")
+        .arg(message)
+        .arg(tree)
+        .env("GIT_AUTHOR_NAME", "Foremerge")
+        .env("GIT_AUTHOR_EMAIL", "foremerge@localhost")
+        .env("GIT_AUTHOR_DATE", "1000000000 +0000")
+        .env("GIT_COMMITTER_NAME", "Foremerge")
+        .env("GIT_COMMITTER_EMAIL", "foremerge@localhost")
+        .env("GIT_COMMITTER_DATE", "1000000000 +0000");
+    let output = bounded_output(command, "commit-tree", PAIR_GIT_TIMEOUT)?;
+    if !output.status.success() {
+        bail!("git commit-tree failed: {}", failure_text(&output));
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !is_object_id(&commit) {
+        bail!("git commit-tree did not report a commit id");
+    }
+    Ok(commit)
+}
+
+/// A detached checkout of one commit in a private temporary directory,
+/// registered with the repository only while it exists.
+///
+/// Dropping it removes the checkout and its registration, on every way out of
+/// the code that holds it, errors and cancellation included;
+/// [`TemporaryWorktree::remove`] does the same and reports anything it could
+/// not remove. Hooks are disabled while it is made, so making it runs nothing
+/// but Git. It never touches another worktree or another registration.
+#[derive(Debug)]
+pub struct TemporaryWorktree {
+    common_dir: PathBuf,
+    /// The private directory holding the checkout, created and removed here.
+    root: PathBuf,
+    path: PathBuf,
+    /// `<common dir>/worktrees/<name>`, Git's registration of the checkout.
+    admin_dir: Option<PathBuf>,
+    removed: bool,
+}
+
+impl TemporaryWorktree {
+    pub fn create(common_dir: &Path, commit: &str) -> Result<Self> {
+        if !is_object_id(commit) {
+            bail!("INVALID_INPUT: '{commit}' is not a full commit id");
+        }
+        let name = format!("foremerge-pair-{}", uuid::Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&name);
+        // The checkout is repository source, so the directory is private to
+        // the owner on a shared machine.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&root)
+            .with_context(|| format!("create temporary directory {}", root.display()))?;
+        // Git records the canonical path, and `/tmp` is a symbolic link on
+        // some systems, so name the checkout the way Git will.
+        let root = path_for_git(&std::fs::canonicalize(&root).unwrap_or(root));
+        let mut worktree = Self {
+            common_dir: path_for_git(
+                &std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf()),
+            ),
+            path: root.join(&name),
+            root,
+            admin_dir: None,
+            removed: false,
+        };
+        let hooks = worktree.root.join("no-hooks");
+        std::fs::create_dir(&hooks)
+            .with_context(|| format!("create empty hooks directory {}", hooks.display()))?;
+        let mut hooks_path = std::ffi::OsString::from("core.hooksPath=");
+        hooks_path.push(&hooks);
+        let mut add = repository_git(&worktree.common_dir);
+        add.arg("-c")
+            .arg(hooks_path)
+            .args(["worktree", "add", "--detach", "--quiet"])
+            .arg(&worktree.path)
+            .arg(commit);
+        let output = bounded_output(add, "worktree add", PAIR_GIT_TIMEOUT);
+        // Read before looking at the result: an add that was killed part way
+        // may have registered the checkout, and dropping `worktree` then has
+        // to remove that too.
+        worktree.admin_dir = worktree.read_admin_dir();
+        let output = output?;
+        if !output.status.success() {
+            bail!(
+                "git worktree add failed for the temporary checkout: {}",
+                failure_text(&output)
+            );
+        }
+        if worktree.admin_dir.is_none() {
+            bail!(
+                "git worktree add did not register the temporary checkout under {}",
+                worktree.common_dir.join("worktrees").display()
+            );
+        }
+        Ok(worktree)
+    }
+
+    /// The root of the checkout.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the checkout and its registration, saying what is left if
+    /// anything could not be removed.
+    pub fn remove(mut self) -> Result<()> {
+        self.cleanup()
+    }
+
+    /// Where the checkout's `.git` file says its registration is, accepted
+    /// only when that is an entry directly under this repository's
+    /// `worktrees` directory.
+    fn read_admin_dir(&self) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.path.join(".git")).ok()?;
+        let location = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        // `worktree.useRelativePaths` writes the location relative to the
+        // checkout.
+        let location = if location.is_absolute() {
+            location
+        } else {
+            self.path.join(location)
+        };
+        let location = std::fs::canonicalize(&location).ok()?;
+        let worktrees = std::fs::canonicalize(self.common_dir.join("worktrees")).ok()?;
+        (location.parent() == Some(worktrees.as_path())).then_some(location)
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        self.removed = true;
+        let mut git_error = None;
+        if self.path.exists() {
+            let mut remove = repository_git(&self.common_dir);
+            remove
+                .args(["worktree", "remove", "--force", "--force"])
+                .arg(&self.path);
+            match bounded_output(remove, "worktree remove", PAIR_GIT_TIMEOUT) {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => git_error = Some(failure_text(&output)),
+                Err(error) => git_error = Some(error.to_string()),
+            }
+        }
+        // If Git could not remove the registration, remove that one entry,
+        // which is what `git worktree prune` would do for it, without pruning
+        // anything else: another worktree whose directory is merely missing,
+        // on an unmounted disk say, must keep its registration.
+        let mut left = Vec::new();
+        if let Some(admin_dir) = self.admin_dir.as_deref() {
+            if admin_dir.exists() && std::fs::remove_dir_all(admin_dir).is_err() {
+                left.push(admin_dir.display().to_string());
+            }
+        }
+        if self.root.exists() && std::fs::remove_dir_all(&self.root).is_err() {
+            left.push(self.root.display().to_string());
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "CLEANUP_FAILED: the temporary checkout could not be fully removed; remove {} by hand{}",
+            left.join(" and "),
+            git_error
+                .map(|error| format!(" (git worktree remove said: {error})"))
+                .unwrap_or_default()
+        )
+    }
+}
+
+impl Drop for TemporaryWorktree {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
 }
 
 #[cfg(test)]
@@ -1705,5 +2667,386 @@ mod containment_tests {
                 ("tool.sh".to_string(), "different file mode"),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod added_line_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn repo(files: &[(&str, &[u8])]) -> (TempDir, String) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["checkout", "-q", "-b", "trunk"]);
+        let base = commit(root, files);
+        (temp, base)
+    }
+
+    /// Write `files` (empty content deletes the path) and commit them.
+    fn commit(root: &Path, files: &[(&str, &[u8])]) -> String {
+        for (path, content) in files {
+            if content.is_empty() {
+                fs::remove_file(root.join(path)).unwrap();
+            } else {
+                fs::write(root.join(path), content).unwrap();
+            }
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "change", "--allow-empty"]);
+        git_output(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn added_lines_are_a_per_line_multiset_that_ignores_whitespace_blanks_and_moves() {
+        let base = b"fn a() {\n}\n\nfn b() {\n}\n";
+        // `fn b` moves above `fn a`, a second closing brace and a new
+        // function arrive, and whitespace changes on a line already there.
+        let candidate = b"fn b() {\n}\n\n  fn   a() {  \n}\n\n\nfn c() {\n    call();\n}\n";
+        let added = added_lines(base, candidate);
+        let mut added: Vec<(String, usize)> = added.into_iter().collect();
+        added.sort();
+        assert_eq!(
+            added,
+            vec![
+                ("call();".to_string(), 1),
+                ("fn c() {".to_string(), 1),
+                ("}".to_string(), 1),
+            ]
+        );
+        assert_eq!(normalize_line("\t let  x =\t1; \r"), "let x = 1;");
+        assert!(line_counts(b"\n  \n\t\n").is_empty());
+    }
+
+    #[test]
+    fn a_landing_that_drops_added_lines_is_reported_per_file() {
+        let (temp, base) = repo(&[
+            ("kept.txt", b"one\n"),
+            ("partial.txt", b"head\ntail\n"),
+            ("gone.txt", b"start\n"),
+            ("image.bin", b"\0\x01old"),
+        ]);
+        let root = temp.path();
+        git(root, &["checkout", "-q", "-b", "candidate"]);
+        let candidate = commit(
+            root,
+            &[
+                ("kept.txt", b"one\ntwo\n"),
+                (
+                    "partial.txt",
+                    b"head\nadded one\nadded two\nadded three\ntail\n",
+                ),
+                ("gone.txt", b"start\nnew line\n"),
+                ("image.bin", b"\0\x01new"),
+            ],
+        );
+        git(root, &["checkout", "-q", "trunk"]);
+        // The landing keeps kept.txt as the candidate wrote it, re-indents one
+        // added line and drops another, deletes gone.txt, and changes the
+        // binary file again.
+        let landed = commit(
+            root,
+            &[
+                ("kept.txt", b"one\ntwo\n"),
+                ("partial.txt", b"head\n    added one\nadded three\ntail\n"),
+                ("gone.txt", b""),
+                ("image.bin", b"\0\x01other"),
+            ],
+        );
+        let survival = added_line_survival(root, &base, &candidate, &landed).unwrap();
+        assert_eq!(survival.files_checked, 4);
+        assert_eq!(
+            survival.dropped,
+            vec![
+                DroppedFile {
+                    path: "gone.txt".to_string(),
+                    lines_added: 1,
+                    lines_missing: 1,
+                    absent: true,
+                },
+                DroppedFile {
+                    path: "partial.txt".to_string(),
+                    lines_added: 3,
+                    lines_missing: 1,
+                    absent: false,
+                },
+            ]
+        );
+        assert_eq!(survival.not_compared, vec!["image.bin".to_string()]);
+    }
+
+    #[test]
+    fn a_landing_that_holds_every_added_line_reports_nothing() {
+        let (temp, base) = repo(&[("notes.txt", b"a\nb\n")]);
+        let root = temp.path();
+        git(root, &["checkout", "-q", "-b", "candidate"]);
+        let candidate = commit(root, &[("notes.txt", b"a\nnew\nb\n")]);
+        // The candidate itself, and a later commit that keeps its line and
+        // adds others, both hold everything it added.
+        let survival = added_line_survival(root, &base, &candidate, &candidate).unwrap();
+        assert_eq!(
+            survival,
+            AddedLineSurvival {
+                files_checked: 1,
+                ..Default::default()
+            }
+        );
+        let later = commit(
+            root,
+            &[("notes.txt", b"z\na\nnew\nb\n"), ("more.txt", b"x\n")],
+        );
+        let survival = added_line_survival(root, &base, &candidate, &later).unwrap();
+        assert_eq!(
+            survival,
+            AddedLineSurvival {
+                files_checked: 1,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod pair_merge_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A repository whose `trunk` holds `shared.txt`, plus a branch per entry
+    /// in `branches` that rewrites it, returning each branch's commit.
+    fn pair_repo(branches: &[(&str, &str)]) -> (TempDir, PathBuf, Vec<String>) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "trunk"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&root, &["add", "shared.txt"]);
+        git(&root, &["commit", "-qm", "base"]);
+        let mut commits = Vec::new();
+        for (branch, content) in branches {
+            git(&root, &["checkout", "-q", "-b", branch, "trunk"]);
+            fs::write(root.join("shared.txt"), content).unwrap();
+            git(&root, &["commit", "-qam", branch]);
+            commits.push(git(&root, &["rev-parse", "HEAD"]));
+        }
+        git(&root, &["checkout", "-q", "trunk"]);
+        let common = PathBuf::from(git(
+            &root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        (temp, common, commits)
+    }
+
+    fn registered_worktrees(common: &Path) -> Vec<String> {
+        let output = repository_output(common, &["worktree", "list", "--porcelain"]).unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn two_commits_merge_cleanly_or_name_the_paths_that_conflict() {
+        let (_temp, common, commits) = pair_repo(&[
+            ("first", "ONE\ntwo\nthree\n"),
+            ("second", "one\ntwo\nTHREE\n"),
+            ("third", "uno\ntwo\nthree\n"),
+        ]);
+        let clean = merge_commits(&common, &commits[0], &commits[1]).unwrap();
+        assert!(clean.clean);
+        assert!(clean.conflicted_paths.is_empty());
+        assert_eq!(clean.merge_bases.len(), 1);
+        let merged = git(
+            &common,
+            &["cat-file", "-p", &format!("{}:shared.txt", clean.tree)],
+        );
+        assert_eq!(merged, "ONE\ntwo\nTHREE");
+
+        let conflicted = merge_commits(&common, &commits[0], &commits[2]).unwrap();
+        assert!(!conflicted.clean);
+        assert_eq!(conflicted.conflicted_paths, vec!["shared.txt".to_string()]);
+
+        // Both candidates changed the file, each relative to its own base.
+        assert_eq!(
+            changed_paths_in(&common, Some(&clean.merge_bases[0]), &commits[0]).unwrap(),
+            vec!["shared.txt".to_string()]
+        );
+        assert_eq!(
+            changed_paths_in(&common, None, &commits[0]).unwrap(),
+            vec!["shared.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn commits_with_no_shared_history_or_that_are_not_ids_are_refused() {
+        let (_temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        let empty_tree = String::from_utf8_lossy(
+            &repository_output(&common, &["hash-object", "-t", "tree", "--stdin"])
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let orphan = commit_merged_tree(&common, &empty_tree, &[], "orphan").unwrap();
+        let error = merge_commits(&common, &commits[0], &orphan)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("share no history"), "{error}");
+        for bad in ["HEAD", "--output=/tmp/x", "abc123"] {
+            let error = merge_commits(&common, &commits[0], bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("INVALID_INPUT:"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_throwaway_merge_commit_is_reproducible_and_needs_no_identity() {
+        let (_temp, common, commits) = pair_repo(&[
+            ("first", "ONE\ntwo\nthree\n"),
+            ("second", "one\ntwo\nTHREE\n"),
+        ]);
+        // No identity anywhere: the repository's own is removed, and the test
+        // process may have none either.
+        git(&common, &["config", "--unset", "user.name"]);
+        git(&common, &["config", "--unset", "user.email"]);
+        git(&common, &["config", "commit.gpgsign", "true"]);
+        let merge = merge_commits(&common, &commits[0], &commits[1]).unwrap();
+        let parents = [commits[0].as_str(), commits[1].as_str()];
+        let first = commit_merged_tree(&common, &merge.tree, &parents, "pair").unwrap();
+        let second = commit_merged_tree(&common, &merge.tree, &parents, "pair").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            git(
+                &common,
+                &["rev-parse", &format!("{first}^1"), &format!("{first}^2")]
+            ),
+            format!("{}\n{}", commits[0], commits[1])
+        );
+    }
+
+    /// A checkout filter or merge driver is a program of the repository's, and
+    /// runs before the check's own timeout starts. One that hangs is killed,
+    /// with the checkout it was part of.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_step_that_hangs_is_killed_with_everything_it_started() {
+        let (temp, common, _commits) = pair_repo(&[]);
+        let marker = temp.path().join("survived");
+        let mut command = repository_git(&common);
+        command.args([
+            "-c",
+            &format!("alias.hang=!sleep 4; touch '{}'", marker.display()),
+            "hang",
+        ]);
+        let started = Instant::now();
+        let error = bounded_output(command, "hang", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("RESOURCE_LIMIT:"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{error}");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "what Git started was left running");
+    }
+
+    #[test]
+    fn a_temporary_worktree_runs_no_hooks_and_leaves_nothing_registered() {
+        let (temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        let marker = temp.path().join("hook-ran");
+        let hook = common.join("hooks").join("post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let before = registered_worktrees(&common);
+
+        let worktree = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let path = worktree.path().to_path_buf();
+        let root = path.parent().unwrap().to_path_buf();
+        // Git for Windows checks text out with CRLF unless told otherwise.
+        assert_eq!(
+            fs::read_to_string(path.join("shared.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "ONE\ntwo\nthree\n"
+        );
+        assert!(registered_worktrees(&common).len() == before.len() + 1);
+        assert!(!marker.exists(), "the post-checkout hook ran");
+        worktree.remove().unwrap();
+        assert!(!root.exists(), "{} was left behind", root.display());
+        assert_eq!(registered_worktrees(&common), before);
+
+        // Dropping it without `remove` cleans up the same way.
+        let dropped = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let root = dropped.path().parent().unwrap().to_path_buf();
+        drop(dropped);
+        assert!(!root.exists());
+        assert_eq!(registered_worktrees(&common), before);
+    }
+
+    #[test]
+    fn cleanup_removes_only_its_own_registration_when_git_cannot() {
+        let (temp, common, commits) = pair_repo(&[("first", "ONE\ntwo\nthree\n")]);
+        // Another worktree whose directory has gone missing, as on an
+        // unmounted disk: its registration must survive our cleanup.
+        let missing = temp.path().join("elsewhere");
+        git(
+            &common,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                missing.to_str().unwrap(),
+                &commits[0],
+            ],
+        );
+        fs::remove_dir_all(&missing).unwrap();
+        let before = registered_worktrees(&common);
+
+        let worktree = TemporaryWorktree::create(&common, &commits[0]).unwrap();
+        let root = worktree.path().parent().unwrap().to_path_buf();
+        // Break the checkout so `git worktree remove` refuses it.
+        fs::remove_file(worktree.path().join(".git")).unwrap();
+        worktree.remove().unwrap();
+        assert!(!root.exists());
+        assert_eq!(registered_worktrees(&common), before);
     }
 }

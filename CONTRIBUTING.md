@@ -21,7 +21,7 @@ Small fixes can go directly to a pull request.
 
 Prerequisites:
 
-- Rust 1.85 or newer
+- Rust 1.89 or newer
 - a recent Git release with worktree support
 
 From your clone of the repository, run the verification suite:
@@ -101,7 +101,7 @@ two are edited together and the parity test ties them.
 
 ## What a good change includes
 
-1. A focused problem statement and the reason the change belongs in the MVP.
+1. A focused problem statement and the reason the change belongs in Foremerge.
 2. Tests at the narrowest useful level, plus an integration test when behavior
    crosses SQLite, MCP, HTTP, process, or Git boundaries.
 3. Documentation for any public command, protocol field, state transition, or
@@ -124,13 +124,80 @@ accepted or committed state.
 - Run `make msrv` before pushing. CI lints on the pinned minimum supported Rust
   version as well as stable, and Clippy's lint set differs between them, so a
   clean `make verify` on a newer toolchain does not guarantee a green CI run.
-- Update `CHANGELOG.md` under `Unreleased` for user-visible behavior.
+- Add a changelog fragment for user-visible behavior, as
+  [Changelog entries](#changelog-entries) describes. Do not edit
+  `CHANGELOG.md` itself.
 - Call out migrations, compatibility implications, and security considerations.
 - Do not rewrite unrelated work or commit generated `.foremerge` state.
 
 Maintainers may ask for an architecture decision to be documented before merging
-a protocol or storage change. Public interfaces are still pre-1.0, but avoid
-breaking them without a migration path and a clear changelog entry.
+a protocol or storage change. Within 1.x, a change may add to the public
+interfaces but not break them; [Compatibility](docs/protocol.md#compatibility)
+lists what that covers. When a change adds to an event, a stored record or an MCP
+result, run `FOREMERGE_WRITE_SCHEMAS=1 cargo test --lib schemas` and commit the
+files it rewrites under `docs/schemas/`. A line it removes from them is a
+breaking change.
+
+## Changelog entries
+
+A user-visible change adds one small file under [`changelog.d/`](changelog.d/)
+in the same pull request, and leaves `CHANGELOG.md` alone. When every branch
+added its entries under `## [Unreleased]`, any two pull requests in flight
+edited the same lines and conflicted in Git, however independent their changes.
+Files of their own do not. The release commit folds the fragments into
+`CHANGELOG.md` and deletes them, so between releases `Unreleased` stays empty.
+
+Create the file with:
+
+```console
+cargo run --quiet --example changelog -- new <section> <words>
+```
+
+- `<section>` is `added`, `changed`, `deprecated`, `removed`, `fixed`,
+  `security` or `migration`. A change with entries in two sections adds two
+  files.
+- `<words>` says what the change is, in lowercase letters, digits and hyphens,
+  such as `doctor-names-the-ledger`.
+
+It creates `changelog.d/<words>-<id>.<section>.md`, where `<id>` is eight random
+hexadecimal digits, and prints its path. You can also name the file yourself in
+that form. The id is what keeps two open pull requests from adding the same
+file: a branch name would not, because `fix/a-b` and `fix-a/b` come out alike
+and two forks can use the same one.
+
+The file holds the entries exactly as `CHANGELOG.md` will show them, in the
+style the changelog already uses: each entry starts with `- ` at the start of a
+line, continuation lines and further paragraphs are indented by two spaces, and
+lines wrap at 80 columns. Write for someone using Foremerge: what changed, why
+it matters, and what they need to do, such as a migration note. Use no headings,
+because the release writes them, and no em dashes.
+
+```markdown
+- `foremerge doctor` now names the ledger it checked, so a report from a
+  worktree says which repository's coordination state it describes.
+```
+
+`make changelog` prints the next release's sections as the fragments stand. The
+release lists sections in the order above and, within a section, fragments in
+file-name order; the maintainer may reorder or edit entries in the release
+commit, and writes the release's summary paragraph there by hand.
+
+`tests/changelog_fragments.rs`, which `cargo test` and so `make verify` run,
+fails when a fragment is misnamed or names an unknown section, when its text
+has a heading, a line outside any entry or an em dash, or when `CHANGELOG.md`
+has anything under `## [Unreleased]`. A branch that wrote its entries there the
+old way moves them into fragments with:
+
+```console
+cargo run --quiet --example changelog -- convert <words>
+```
+
+It writes one fragment per section and empties `Unreleased` again. It moves
+everything that is there, so rebase first onto a `main` that uses fragments:
+entries your branch only inherited would otherwise be released twice. The tool is
+a Cargo example rather than a script so it needs nothing beyond the Rust
+toolchain, behaves the same on every platform, and shares its parser with the
+test that checks the format.
 
 ## Benchmark contributions
 

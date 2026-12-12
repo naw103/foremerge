@@ -1,8 +1,13 @@
+# Since the minimum Rust reached 1.88, Clippy asks for nested `if`s to become
+# let chains. That is style only, so either form is accepted.
+[lints.clippy]
+collapsible_if = "allow"
+
 [package]
 name = "foremerge"
-version = "0.7.0"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "The open-source coordination protocol for autonomous software engineering"
 license = "Apache-2.0"
 repository = "https://github.com/naw103/foremerge"
@@ -39,12 +44,15 @@ path = "src/bin/fmg.rs"
 [dependencies]
 anyhow = "1.0"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+ed25519-dalek = "3.0"
 libc = "0.2"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust", "vendored"] }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
@@ -62,7 +70,9 @@ harness = false
 [dev-dependencies]
 assert_cmd = "2.0"
 http-body-util = "0.1"
+jsonschema = { version = "0.65", default-features = false }
 predicates = "3.1"
+schemars = "1.2"
 tempfile = "3.21"
 tower = { version = "0.5", features = ["util"] }
 

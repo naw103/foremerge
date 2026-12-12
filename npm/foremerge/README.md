@@ -15,7 +15,7 @@ a platform package, so installing does not download or compile anything.
 ## Install
 
 ```sh
-npm install -g foremerge@0.7.0
+npm install -g foremerge@1.0.0
 foremerge --version
 ```
 
@@ -53,8 +53,8 @@ client, point it at the same installation:
 Do not register an unpinned `npx foremerge` command with a client. `npx`
 can run whatever `foremerge` the project directory provides, or a version it
 fetches on its own, so the server's version could change without you choosing
-it. A newer Foremerge migrates the coordination ledger forward, and every older
-server and shell then refuses it. If a client can only run `npx`, pin the
+it. A release can need `foremerge ledger migrate`, and once that has run every
+older server and shell refuses the ledger. If a client can only run `npx`, pin the
 exact version:
 
 ```json
@@ -62,7 +62,7 @@ exact version:
   "mcpServers": {
     "foremerge": {
       "command": "npx",
-      "args": ["-y", "foremerge@0.7.0", "mcp"]
+      "args": ["-y", "foremerge@1.0.0", "mcp"]
     }
   }
 }
