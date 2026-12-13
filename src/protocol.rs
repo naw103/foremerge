@@ -339,6 +339,8 @@ pub enum Operation {
     Rename,
     /// Move this thing to a new representation, ordered against its readers.
     Migrate,
+    /// Rely on this thing without changing it: call it, import it, read it.
+    Use,
 }
 
 impl Operation {
@@ -351,6 +353,7 @@ impl Operation {
             Self::Remove => "remove",
             Self::Rename => "rename",
             Self::Migrate => "migrate",
+            Self::Use => "use",
         }
     }
 
@@ -362,6 +365,7 @@ impl Operation {
         Self::Remove,
         Self::Rename,
         Self::Migrate,
+        Self::Use,
     ];
 
     /// Removes or relocates what other work may depend on.
@@ -370,6 +374,11 @@ impl Operation {
             self,
             Self::Replace | Self::Remove | Self::Rename | Self::Migrate
         )
+    }
+
+    /// Changes this thing in any way. Only `use` does not.
+    pub fn changes(self) -> bool {
+        self != Self::Use
     }
 
     /// Preserves what other work depends on.
@@ -464,7 +473,24 @@ impl Interaction {
 
     /// The factual relationship between two declared operations. Returns
     /// `None` when the pair implies no interaction worth surfacing.
+    ///
+    /// Relying on a thing meets another intent only when that intent changes
+    /// what is relied on: not another use, and not an `add` or `extend`,
+    /// which leave what is already there as it was.
     pub fn classify(left: Operation, right: Operation) -> Option<Self> {
+        let change = match (left, right) {
+            (Operation::Use, other) | (other, Operation::Use) => Some(other),
+            _ => None,
+        };
+        if let Some(change) = change {
+            return match change {
+                Operation::Use | Operation::Add | Operation::Extend => None,
+                Operation::Modify => Some(Self::SharedContract),
+                Operation::Replace | Operation::Remove | Operation::Rename | Operation::Migrate => {
+                    Some(Self::DestructiveVsAdditive)
+                }
+            };
+        }
         if (left.destructive() && right.additive()) || (right.destructive() && left.additive()) {
             return Some(Self::DestructiveVsAdditive);
         }
@@ -1358,6 +1384,11 @@ impl ScopeCheck {
         let mut declared: Vec<(&str, String)> = Vec::new();
         for claim in scopes {
             let scope = &claim.scope;
+            if !claim.operation.changes() {
+                // Relying on a file does not say the work will change it, so
+                // it neither covers a change nor goes unmet.
+                continue;
+            }
             if scope.kind.eq_ignore_ascii_case("file") {
                 let normalized = normalize_file_path(&scope.key);
                 if !declared.iter().any(|(_, seen)| *seen == normalized) {

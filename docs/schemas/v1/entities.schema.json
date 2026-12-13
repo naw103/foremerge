@@ -440,7 +440,8 @@
             "divergent_rewrite",
             "shared_contract",
             "duplicate_work",
-            "overlapping_claim"
+            "overlapping_claim",
+            "changed_dependency"
           ]
         },
         "severity": {
@@ -980,7 +981,8 @@
         "replace",
         "remove",
         "rename",
-        "migrate"
+        "migrate",
+        "use"
       ]
     },
     "PairFinding": {
@@ -996,7 +998,8 @@
             "divergent_rewrite",
             "shared_contract",
             "duplicate_work",
-            "overlapping_claim"
+            "overlapping_claim",
+            "changed_dependency"
           ]
         },
         "severity": {

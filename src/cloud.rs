@@ -6901,6 +6901,7 @@ fn project_conflict(
             | "shared_contract"
             | "duplicate_work"
             | "overlapping_claim"
+            | "changed_dependency"
     ) {
         bail!(
             "CLOUD_PROJECTION_INVALID: conflict {} has an unsupported kind",

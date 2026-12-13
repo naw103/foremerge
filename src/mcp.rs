@@ -2200,8 +2200,8 @@ fn scope_claim_schema() -> Value {
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION },
             "operation": {
                 "type": "string",
-                "enum": ["add", "extend", "modify", "replace", "remove", "rename", "migrate"],
-                "description": "What this intent does to this scope. add/extend/modify preserve what other work depends on; replace/remove/rename/migrate do not."
+                "enum": ["add", "extend", "modify", "replace", "remove", "rename", "migrate", "use"],
+                "description": "What this intent does to this scope. add/extend/modify preserve what other work depends on; replace/remove/rename/migrate do not. use: your code calls it and does not change it, so you hear if another agent does."
             }
         },
         "required": ["kind", "key", "operation"],
@@ -2481,7 +2481,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "publish_intent",
             "Publish intent",
-            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to, after register_agent; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. Entries with asserted: true are collisions with both declared operations stated; the rest are candidates, with why_surfaced saying why. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task while that intent is active returns it with a warning instead of storing a second. Your own overlapping intents on one task raise no conflict, only a warning to discard one.",
+            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. asserted: true is a collision both sides declared; the rest are candidates. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task while that intent is active returns it with a warning instead of storing a second. Your own overlapping intents on one task raise no conflict, only a warning to discard one.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...) from register_agent." },
                 "task": { "type": "string", "minLength": 1, "description": "Short name of the task this belongs to, for example payments-provider. Intents with the same task text share one task record." },

@@ -309,6 +309,7 @@ const CONFLICT_KINDS: &[&str] = &[
     "shared_contract",
     "duplicate_work",
     "overlapping_claim",
+    "changed_dependency",
 ];
 const SEVERITIES: &[&str] = &["HIGH", "MEDIUM", "LOW"];
 const VERIFICATIONS: &[&str] = &["VERIFIED", "FAILED", "UNVERIFIED"];
