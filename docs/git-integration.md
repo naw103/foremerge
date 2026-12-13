@@ -332,8 +332,9 @@ work are:
 - the branch the work was done on, locally or on a remote. That is the branch
   the ChangeSet was published from, or, for work that published none, both the
   branch its agent registered on and the one its worktree has checked out;
-- the branches other open work published its ChangeSets from, so that work
-  another agent merged into its own branch has not landed either;
+- the branches of other open work: the ones its ChangeSets were published from,
+  the ones its agents registered on, and the ones their worktrees have checked
+  out. Work another agent merged into its own branch has not landed either;
 - pull or merge request refs fetched from a remote (`pr/`, `pull/`,
   `merge-requests/`).
 
@@ -355,8 +356,9 @@ JSON API do not offer that. Where there is a ChangeSet, the branch is kept in
 the evidence as `integration.own_branch`.
 
 The check has limits. It compares branch names, so a copy of the branch under
-another name counts as a landing, and so does another agent's branch that merged
-this one before that agent published a ChangeSet from it.
+another name counts as a landing. And an intent left open on a branch keeps
+that branch from counting until the intent is closed, unless it is the main
+line.
 
 ## After the record: dropped lines and intent trailers
 

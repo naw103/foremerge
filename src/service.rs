@@ -2693,7 +2693,7 @@ impl Foremerge {
         {
             let conn = self.store.lock()?;
             changeset = changeset_by_id(&conn, changeset_id)?;
-            unmerged = branches_of_open_work(&conn, &changeset.intent_id)?;
+            unmerged = open_work_locations(&conn, &changeset.intent_id)?;
             require_state(&changeset.status, &["ACCEPTED"], "record commit")?;
             let intent_status: String = conn.query_row(
                 "SELECT status FROM intents WHERE id = ?1",
@@ -2760,7 +2760,7 @@ impl Foremerge {
             &worktree,
             &commit,
             &own,
-            &unmerged,
+            &work_branches(unmerged.clone()),
             allow_own_branch,
             "Nothing else is needed now: the work is accepted, and other agents keep seeing it until it is merged. Do not discard it, which would hide it from them. After the merge, call record_commit with the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
         )?;
@@ -2954,7 +2954,7 @@ impl Foremerge {
                 .and_then(|candidate| candidate.worktree.clone());
             registered_branch = agent.git_branch;
             registered_worktree = agent.worktree.clone();
-            unmerged = branches_of_open_work(&conn, intent_id)?;
+            unmerged = open_work_locations(&conn, intent_id)?;
             git_dir = directory_to_check_landing_in(
                 &conn,
                 &[published_from, agent.worktree],
@@ -3026,7 +3026,7 @@ impl Foremerge {
             &git_dir,
             &landed_commit,
             &own,
-            &unmerged,
+            &work_branches(unmerged.clone()),
             allow_own_branch,
             "Leave the intent open and call mark_waiting with a reason that says what it waits for, so that other agents keep seeing the work; discarding it would hide it from them. Close it after the merge, naming the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
         )?;
@@ -6543,19 +6543,51 @@ fn require_landed(
     }
 }
 
-/// The branches other open work published its current ChangeSets from. A
-/// commit on one of them is in somebody's unmerged work, not landed.
-fn branches_of_open_work(conn: &Connection, except_intent: &str) -> Result<Vec<String>> {
+/// Where other open work is being done: the branches its current ChangeSets
+/// were published from, the branches its agents registered on, and the
+/// worktrees of those agents, whose checked-out branch is read later with
+/// [`work_branches`]. A commit only on such branches is in somebody's
+/// unmerged work, not landed.
+fn open_work_locations(
+    conn: &Connection,
+    except_intent: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut statement = conn.prepare(
-        "SELECT DISTINCT json_extract(c.provenance_json, '$.git.branch') FROM changesets c
+        "SELECT json_extract(c.provenance_json, '$.git.branch') FROM changesets c
          JOIN intents i ON i.id = c.intent_id
          WHERE c.status <> 'SUPERSEDED' AND i.status NOT IN ('COMMITTED', 'DISCARDED')
-         AND i.id <> ?1 AND json_extract(c.provenance_json, '$.git.branch') IS NOT NULL",
+         AND i.id <> ?1
+         UNION SELECT a.git_branch FROM intents i JOIN agents a ON a.id = i.agent_id
+         WHERE i.status NOT IN ('COMMITTED', 'DISCARDED') AND i.id <> ?1",
     )?;
     let branches = statement
+        .query_map([except_intent], |row| row.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT a.worktree FROM intents i JOIN agents a ON a.id = i.agent_id
+         WHERE i.status NOT IN ('COMMITTED', 'DISCARDED') AND i.id <> ?1
+         AND a.worktree IS NOT NULL",
+    )?;
+    let worktrees = statement
         .query_map([except_intent], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(branches)
+    Ok((branches, worktrees))
+}
+
+/// The branches from [`open_work_locations`], with each worktree's current
+/// branch added. Runs Git, so it is called without the store lock.
+fn work_branches((mut branches, worktrees): (Vec<String>, Vec<String>)) -> Vec<String> {
+    branches.extend(
+        worktrees
+            .into_iter()
+            .filter_map(|worktree| git::discover(worktree).ok()?.branch),
+    );
+    branches.sort();
+    branches.dedup();
+    branches
 }
 
 fn bind_repository(tx: &Transaction<'_>, common_dir: &std::path::Path) -> Result<()> {
