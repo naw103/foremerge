@@ -106,22 +106,41 @@
         }
       ]
     },
-    "check_conflicts.input": {
+    "begin_work.input": {
       "type": "object",
       "properties": {
         "agent_id": {
           "type": "string",
-          "description": "Optional caller agent id. Informational only; it does not change which work is compared."
+          "minLength": 1,
+          "description": "Your agent id (agt_...), if you have one. Otherwise pass name and worktree."
         },
-        "intent_id": {
+        "name": {
           "type": "string",
           "minLength": 1,
-          "description": "A published intent (int_...) to check. Provide this or intent."
+          "description": "Your display name, when registering."
         },
-        "intent": {
+        "model": {
+          "type": "string",
+          "description": "Your model, when registering."
+        },
+        "worktree": {
           "type": "string",
           "minLength": 1,
-          "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id. Passing an intent id here is rejected; use intent_id."
+          "description": "Absolute path to your Git worktree, when registering."
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short name of the task."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What you will change, in one sentence."
+        },
+        "rationale": {
+          "type": "string",
+          "description": "Optional reason."
         },
         "scopes": {
           "type": "array",
@@ -174,7 +193,95 @@
             "additionalProperties": false
           },
           "default": [],
-          "description": "Scopes to compare, each with the operation you would perform. With intent text, these are the proposed scopes. With intent_id, non-empty scopes replace the intent's own for this check only."
+          "description": "Every file and symbol you will change, and every one your new code will use."
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Intent ids this work relies on. Each must exist; not enforced."
+        }
+      },
+      "required": [
+        "task",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "begin_work.result": {
+      "$ref": "#/$defs/BeginWorkOutcome"
+    },
+    "check_conflicts.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "description": "Optional caller agent id. Informational only; it does not change which work is compared."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A published intent (int_...) to check. Provide this or intent."
+        },
+        "intent": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "symbol",
+                  "api",
+                  "schema",
+                  "config",
+                  "infra",
+                  "test",
+                  "migration",
+                  "env",
+                  "file",
+                  "component",
+                  "contract",
+                  "domain"
+                ],
+                "description": "The kind, as the plan declares it. begin_work defines each."
+              },
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive."
+              },
+              "operation": {
+                "type": "string",
+                "enum": [
+                  "add",
+                  "extend",
+                  "modify",
+                  "replace",
+                  "remove",
+                  "rename",
+                  "migrate",
+                  "use"
+                ],
+                "description": "What this intent does to this scope. add/extend/modify preserve what other work depends on; replace/remove/rename/migrate do not. use: your code calls it and does not change it, so you hear if another agent does."
+              }
+            },
+            "required": [
+              "kind",
+              "key",
+              "operation"
+            ],
+            "additionalProperties": false
+          },
+          "default": [],
+          "description": "Scopes to compare, each with the operation you would perform. With intent_id, they replace the intent's own for this check only."
         }
       },
       "required": [],
@@ -215,7 +322,7 @@
                   "contract",
                   "domain"
                 ],
-                "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+                "description": "The kind, as the plan declares it. begin_work defines each."
               },
               "key": {
                 "type": "string",
@@ -241,7 +348,7 @@
           "minimum": 60,
           "maximum": 86400,
           "default": 3600,
-          "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew, and ask for longer before a long run or wait."
+          "description": "How long the claim lasts, from 60 seconds to 24 hours. Ask for longer before a long run or wait."
         }
       },
       "required": [
@@ -272,7 +379,7 @@
         },
         "conflict_id": {
           "type": "string",
-          "description": "Optional stored conflict (cfl_...) this message is about. An eph_ id from a what-if check_conflicts is rejected with NOT_FOUND. May be combined with changeset_id."
+          "description": "Optional stored conflict (cfl_...) this message is about. An eph_ id is rejected with NOT_FOUND."
         },
         "changeset_id": {
           "type": "string",
@@ -317,7 +424,7 @@
         "landed_ref": {
           "type": "string",
           "minLength": 1,
-          "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit."
+          "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if it does not hold the published ChangeSet's changes, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet had uncommitted changes."
         }
       },
       "required": [
@@ -329,6 +436,53 @@
     },
     "discard_work.result": {
       "$ref": "#/$defs/Intent"
+    },
+    "finish_work.input": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Your agent id (agt_...)."
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The intent you are finishing (int_...)."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What changed."
+        },
+        "check": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Registered check to run. Needed only when several are registered."
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Intent ids this builds on. Not accepted until they are, with their commits in yours."
+        },
+        "base_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Branch or commit yours started from. Defaults to your HEAD when you began."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "finish_work.result": {
+      "$ref": "#/$defs/FinishWorkOutcome"
     },
     "get_changeset.input": {
       "type": "object",
@@ -451,7 +605,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Changed file paths. Left empty, they are inferred from uncommitted changes only, so list them for committed work."
+          "description": "Changed file paths. Left empty, they are inferred from uncommitted changes only."
         },
         "symbols": {
           "type": "array",
@@ -475,7 +629,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Intent ids (int_...) this change builds on, and the dependency list acceptance enforces. accept_changeset refuses with UNSATISFIED_DEPENDENCY unless each is ACCEPTED or COMMITTED and its accepted commit (or, once COMMITTED, its integration commit) is in this change's Git history. Intent ids only: not package or library names."
+          "description": "Intent ids (int_...) this change builds on, and the dependency list acceptance enforces. accept_changeset refuses with UNSATISFIED_DEPENDENCY unless each is accepted and its commit is in this change's Git history. Ids, not package names."
         },
         "tests": {
           "type": "array",
@@ -644,7 +798,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. Recorded for the coordination graph and reported as dependents by query_work, but not enforced: to make acceptance require them, also list them in publish_changeset's dependencies."
+          "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. It is not enforced: to make acceptance require them, also list them in dependencies when you finish."
         },
         "metadata": {
           "type": "object",
@@ -692,7 +846,7 @@
                 "contract",
                 "domain"
               ],
-              "description": "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change."
+              "description": "The kind, as the plan declares it. begin_work defines each."
             },
             "key": {
               "type": "string",
@@ -705,7 +859,7 @@
             "key"
           ],
           "additionalProperties": false,
-          "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments ignoring namespace and case, so unrelated same-named symbols can appear."
+          "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments."
         },
         "open": {
           "type": "boolean",
@@ -1199,6 +1353,55 @@
         "commits_since_base"
       ],
       "description": "An intent's recorded base commit against its owner's worktree `HEAD` now.\n\nAdvisory and cheap: two `git rev-list --count` calls at most. The agent's\nown commits count as well as anyone else's, because Git cannot tell them\napart; what it answers is whether the tree the plan was made against has\nchanged under the scopes the plan declared."
+    },
+    "BeginWorkOutcome": {
+      "type": "object",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "intent_id": {
+          "type": "string"
+        },
+        "started": {
+          "type": "boolean",
+          "description": "True when the intent is IN_PROGRESS and the agent may write code. False\nwhen something in `others` has to be read and assessed first."
+        },
+        "status": {
+          "type": "string"
+        },
+        "others": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OverlappingWork"
+          },
+          "description": "Other work this plan touches that this intent has not assessed yet."
+        },
+        "stopped_work": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Intents this plan touches that nobody is working on any more, and that\nhave no conflict on record. They need no assessment."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next": {
+          "type": "string",
+          "description": "The one thing to do now."
+        }
+      },
+      "required": [
+        "agent_id",
+        "intent_id",
+        "started",
+        "status",
+        "next"
+      ]
     },
     "ChangeSet": {
       "type": "object",
@@ -1786,6 +1989,87 @@
         "alternatives"
       ]
     },
+    "FinishWorkCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The end of what a failed check printed."
+        }
+      },
+      "required": [
+        "name",
+        "passed"
+      ]
+    },
+    "FinishWorkOutcome": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "changeset_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "description": "The ChangeSet's status after the last step that ran."
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "merge_first": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MergeFirst"
+          },
+          "description": "Work that was finished first and that this branch does not go together\nwith. When it is not empty, nothing was checked or accepted."
+        },
+        "check": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FinishWorkCheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent when no check ran."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next": {
+          "type": "string",
+          "description": "The one thing to do now."
+        }
+      },
+      "required": [
+        "intent_id",
+        "changeset_id",
+        "status",
+        "accepted",
+        "next"
+      ]
+    },
     "Intent": {
       "type": "object",
       "properties": {
@@ -1954,6 +2238,49 @@
         "shared_contract"
       ]
     },
+    "MergeFirst": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": "string"
+        },
+        "conflicted_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The files Git cannot merge by itself. Empty when the merge is clean and\nthe problem is the one `conflict_id` describes."
+        },
+        "conflict_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "intent_id",
+        "agent_id",
+        "summary",
+        "commit"
+      ],
+      "description": "Another agent's finished code that has to be merged into a branch before\nthe work on it can be called finished."
+    },
     "OpenConflicts": {
       "type": "object",
       "properties": {
@@ -1993,6 +2320,67 @@
         "migrate",
         "use"
       ]
+    },
+    "OverlappingWork": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "code_published": {
+          "type": "boolean",
+          "description": "True once a ChangeSet is published, so there is code to read on\n`branch`."
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The branch the code was published from, or before that, the one its\nagent registered on."
+        },
+        "overlaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Each shared scope with what both sides do to it."
+        },
+        "why": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it is listed when no declared scope is shared."
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorkConflict"
+          },
+          "description": "The open conflicts on record with it."
+        }
+      },
+      "required": [
+        "intent_id",
+        "agent_id",
+        "agent",
+        "summary",
+        "status",
+        "code_published"
+      ],
+      "description": "Another agent's open work, as much of it as deciding needs."
     },
     "PublishIntentOutcome": {
       "type": "object",
@@ -3169,6 +3557,25 @@
       "x-known-values": [
         "marked",
         "accepted"
+      ]
+    },
+    "WorkConflict": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "explanation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "severity",
+        "explanation"
       ]
     },
     "WorkItem": {

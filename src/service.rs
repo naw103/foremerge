@@ -2,7 +2,7 @@ use crate::checks;
 use crate::cloud::{self, CloudEnqueueRequest, CloudMutationAttempt, RoutedMutationAttempt};
 use crate::conflict::{self, IntentCandidate};
 use crate::db::Store;
-use crate::engine::dependency::{AddedLine, changed_dependency_finding, uses_of_changed_names};
+use crate::engine::dependency::{CodeIndex, changed_dependency_finding, uses_of_changed_names};
 use crate::engine::{
     MAX_COORDINATION_MESSAGE_IDS, conflict_resolution_proposal_digest, normalize_publish_scopes,
     plan_conflict_coordination, plan_conflict_lifecycle, plan_conflict_resolution,
@@ -213,6 +213,139 @@ impl Foremerge {
         checks::get_at(&checks::registry_path(&common_dir), name)
     }
 
+    /// The check a finishing call runs: the one named, or the only one this
+    /// repository has. `None` when it has none.
+    pub(crate) fn check_to_run(&self, wanted: Option<&str>) -> Result<Option<String>> {
+        if let Some(name) = wanted {
+            self.trusted_check(name)?;
+            return Ok(Some(name.to_string()));
+        }
+        let Some(common_dir) = self.repository_common_dir()? else {
+            return Ok(None);
+        };
+        let registry = checks::load_at(&checks::registry_path(&common_dir))?;
+        let mut names = registry.checks.into_keys().collect::<Vec<_>>();
+        if names.len() > 1 {
+            bail!(
+                "INVALID_INPUT: this repository has several registered checks, so name the one that covers this work in check: {}",
+                names.join(", ")
+            );
+        }
+        Ok(names.pop())
+    }
+
+    /// The agent that already has this exact plan open from this worktree: the
+    /// same name, worktree, task and summary. That is a repeated call whose
+    /// first answer was lost, not a second participant.
+    pub(crate) fn agent_with_open_plan(
+        &self,
+        name: &str,
+        worktree: &str,
+        task: &str,
+        summary: &str,
+    ) -> Result<Option<String>> {
+        let Ok(repository) = git::discover(Path::new(worktree)) else {
+            return Ok(None);
+        };
+        let worktree = canonical_path(&repository.root)
+            .to_string_lossy()
+            .into_owned();
+        let conn = self.store.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT a.id FROM agents a
+                 JOIN intents i ON i.agent_id = a.id
+                 JOIN tasks t ON t.id = i.task_id
+                 WHERE a.name = ?1 AND a.worktree = ?2 AND a.status = 'ACTIVE'
+                 AND t.title = ?3 AND i.summary = ?4
+                 AND i.status IN ('INTENT', 'CLAIMED', 'IN_PROGRESS')
+                 ORDER BY i.created_at DESC, i.id LIMIT 1",
+                params![name.trim(), worktree, task.trim(), summary.trim()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn agent_worktree(&self, agent_id: &str) -> Option<String> {
+        let conn = self.store.lock().ok()?;
+        agent_by_id(&conn, agent_id).ok()?.worktree
+    }
+
+    pub(crate) fn conflicts_by_ids(&self, ids: &[String]) -> Result<Vec<Conflict>> {
+        let conn = self.store.lock()?;
+        ids.iter().map(|id| conflict_by_id(&conn, id)).collect()
+    }
+
+    /// The current code of every other agent's open intent whose first
+    /// ChangeSet was published before this intent's first one, oldest first.
+    /// Code published with uncommitted changes has no commit to merge, so it
+    /// is left out.
+    pub(crate) fn earlier_open_code(&self, intent_id: &str) -> Result<Vec<OpenCode>> {
+        /// A bound on the Git calls, as in [`Foremerge::code_in_open_work`].
+        const MOST_INTENTS: i64 = 40;
+        let conn = self.store.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT i.id, i.agent_id, i.summary, c.provenance_json
+             FROM intents i
+             JOIN changesets c ON c.intent_id = i.id
+                 AND c.status IN ('PROVISIONAL', 'VALIDATED', 'ACCEPTED')
+             JOIN intents mine ON mine.id = ?1
+             WHERE i.agent_id <> mine.agent_id
+             AND i.status NOT IN ('COMMITTED', 'DISCARDED')
+             AND (SELECT MIN(rowid) FROM changesets WHERE intent_id = i.id)
+                 < (SELECT MIN(rowid) FROM changesets WHERE intent_id = ?1)
+             ORDER BY c.created_at DESC, i.id LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(params![intent_id, MOST_INTENTS], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .filter_map(|(intent_id, agent_id, summary, provenance)| {
+                let provenance: Value = serde_json::from_str(&provenance).ok()?;
+                let git = provenance.get("git")?;
+                if git["dirty"].as_bool() == Some(true) {
+                    return None;
+                }
+                Some(OpenCode {
+                    intent_id,
+                    agent_id,
+                    summary,
+                    commit: git["candidate"].as_str()?.to_string(),
+                    branch: git["branch"].as_str().map(str::to_string),
+                })
+            })
+            .collect())
+    }
+
+    /// Whether an intent has a published ChangeSet that still stands, and the
+    /// branch it was published from when that is known.
+    pub(crate) fn published_code(&self, intent_id: &str) -> Result<Option<Option<String>>> {
+        let conn = self.store.lock()?;
+        let provenance: Option<String> = conn
+            .query_row(
+                "SELECT provenance_json FROM changesets WHERE intent_id = ?1
+                 AND status IN ('PROVISIONAL', 'VALIDATED', 'ACCEPTED')
+                 ORDER BY created_at DESC, id LIMIT 1",
+                [intent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(provenance.map(|provenance| {
+            serde_json::from_str::<Value>(&provenance)
+                .ok()
+                .and_then(|value| value["git"]["branch"].as_str().map(str::to_string))
+        }))
+    }
+
     /// The agent ids whose intents are parties to a conflict, as of this read.
     ///
     /// This is a view, not a gate: an intent can be adopted as soon as the read
@@ -400,7 +533,12 @@ impl Foremerge {
         request.depends_on = normalize_dependencies(request.depends_on);
         // Read before the store lock is taken, because it runs Git.
         let base_commit = self.publishing_head(&request.agent_id);
-        let written = self.code_in_open_work(&request.agent_id);
+        // Other agents' code can only use a name this plan changes.
+        let written = if changes_a_name(&request.scopes) {
+            self.code_in_open_work(&request.agent_id)
+        } else {
+            Vec::new()
+        };
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let agent = agent_by_id(&tx, &request.agent_id)?;
@@ -651,20 +789,29 @@ impl Foremerge {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((worktree, rows))
         };
+        /// A bound on what all of it may hold in memory at once.
+        const MOST_LINES: usize = 40_000;
         let Ok((worktree, rows)) = read() else {
             return Vec::new();
         };
+        let mut budget = MOST_LINES;
         rows.into_iter()
             .filter_map(|(intent_id, provenance)| {
                 let provenance: Value = serde_json::from_str(&provenance).ok()?;
                 let git = provenance.get("git")?;
                 let text = |name: &str| git.get(name)?.as_str().map(str::to_string);
                 let (base, candidate) = (text("base_ref")?, text("candidate")?);
+                let branch = text("branch");
+                if budget == 0 {
+                    return None;
+                }
                 let added =
-                    git::added_lines_with_places(&worktree, &base, Some(&candidate)).ok()?;
+                    git::own_added_lines(&worktree, &base, &candidate, branch.as_deref()).ok()?;
+                let added = CodeIndex::new(added);
+                budget = budget.saturating_sub(added.len());
                 Some(WrittenCode {
                     intent_id,
-                    branch: text("branch"),
+                    branch,
                     added,
                 })
             })
@@ -1013,7 +1160,31 @@ impl Foremerge {
                 }
             }
         }
-        let operation_warnings = operation_in_key_warnings(&request.scopes);
+        let mut operation_warnings = operation_in_key_warnings(&request.scopes);
+        // A claim says "I am changing this". A scope the plan only relies on
+        // is not claimed, or two plans that merely call the same function
+        // would raise a claim overlap against each other.
+        let only_used = |scope: &Scope| {
+            let declared: Vec<_> = intent
+                .scopes
+                .iter()
+                .filter(|claim| claim.scope.canonical() == scope.canonical())
+                .collect();
+            !declared.is_empty() && declared.iter().all(|claim| !claim.operation.changes())
+        };
+        let (used, claimed): (Vec<_>, Vec<_>) = request.scopes.drain(..).partition(only_used);
+        request.scopes = claimed;
+        for scope in &used {
+            operation_warnings.push(format!(
+                "{}:{} is not claimed: this intent only uses it, and claims are for what it changes",
+                scope.kind, scope.key
+            ));
+        }
+        if request.scopes.is_empty() {
+            bail!(
+                "INVALID_INPUT: nothing to claim: this intent only uses these scopes, and claims are for what it changes"
+            );
+        }
         // IN_PROGRESS is claimable by the owner so that an agent whose work
         // outlasts its lease can renew it. Without this a long task silently
         // loses the very protection it asked for, with no way to hold it.
@@ -1808,15 +1979,23 @@ impl Foremerge {
             .base_ref
             .as_deref()
             .and_then(|base| {
-                let commit = if snapshot.dirty {
-                    None
-                } else {
-                    candidate.as_deref()
-                };
-                git::added_lines_with_places(&worktree, base, commit).ok()
+                match candidate.as_deref().filter(|_| !snapshot.dirty) {
+                    // Only this branch's own commits: code merged in from the
+                    // main line or another agent's branch is not this work's.
+                    Some(commit) => {
+                        git::own_added_lines(&worktree, base, commit, snapshot.branch.as_deref())
+                            .ok()
+                    }
+                    None => git::added_lines_with_places(&worktree, base, None).ok(),
+                }
             })
+            .map(CodeIndex::new)
             .unwrap_or_default();
-        let written = self.code_in_open_work(&agent.id);
+        let written = if changes_a_name(&intent.scopes) {
+            self.code_in_open_work(&agent.id)
+        } else {
+            Vec::new()
+        };
         Ok(PreparedChangeSet {
             agent,
             intent,
@@ -4642,10 +4821,31 @@ struct PreparedChangeSet {
     worktree: PathBuf,
     common_dir: PathBuf,
     now: String,
-    /// The lines this ChangeSet adds.
-    added: Vec<AddedLine>,
+    /// The code this ChangeSet adds, indexed.
+    added: CodeIndex,
     /// The code other open work has published so far.
     written: Vec<WrittenCode>,
+}
+
+/// Whether a plan changes a name that other code could use: a symbol or an
+/// environment variable, with an operation that is not additive.
+fn changes_a_name(scopes: &[ScopeClaim]) -> bool {
+    scopes.iter().any(|claim| {
+        matches!(
+            claim.scope.kind.to_ascii_lowercase().as_str(),
+            "symbol" | "env"
+        ) && claim.operation.changes()
+            && !matches!(claim.operation, Operation::Add | Operation::Extend)
+    })
+}
+
+/// One open intent's published code, by the commit that holds it.
+pub(crate) struct OpenCode {
+    pub(crate) intent_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) summary: String,
+    pub(crate) commit: String,
+    pub(crate) branch: Option<String>,
 }
 
 /// The lines another intent's current ChangeSet adds, and the branch they are
@@ -4653,7 +4853,7 @@ struct PreparedChangeSet {
 struct WrittenCode {
     intent_id: String,
     branch: Option<String>,
-    added: Vec<AddedLine>,
+    added: CodeIndex,
 }
 
 /// What [`record_changed_dependencies`] stored, and what to tell the caller.
@@ -5586,7 +5786,7 @@ fn record_changed_dependencies(
     tx: &Transaction<'_>,
     intent: &Intent,
     agent: &Agent,
-    added: Option<&[AddedLine]>,
+    added: Option<&CodeIndex>,
     written: &[WrittenCode],
 ) -> Result<ChangedDependencies> {
     let mut result = ChangedDependencies::default();

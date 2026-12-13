@@ -3975,10 +3975,12 @@ fn real_mcp_stdio_initializes_lists_tools_and_calls_one() {
             "accept_changeset",
             "adopt_work",
             "approve_conflict_resolution",
+            "begin_work",
             "check_conflicts",
             "claim_work",
             "coordinate_with_agent",
             "discard_work",
+            "finish_work",
             "get_changeset",
             "get_intent",
             "list_agents",
@@ -9808,7 +9810,7 @@ fn a_modern_client_discovers_and_calls_a_tool_without_a_handshake() {
         .as_str()
         .expect("discover instructions");
     assert!(
-        instructions.starts_with("Publish intent"),
+        instructions.starts_with("Call begin_work"),
         "a working store gets the lifecycle instructions: {instructions}"
     );
     assert!(discovered["ttlMs"].as_u64().is_some(), "{discovered}");

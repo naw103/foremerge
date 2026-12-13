@@ -14,7 +14,10 @@
 use super::conflict::{IntentCandidate, nesting};
 use crate::protocol::{ConflictFinding, Operation, Scope, ScopeClaim};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+/// The kind of finding this module makes.
+pub const CHANGED_DEPENDENCY: &str = "changed_dependency";
 
 /// One line a ChangeSet adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +37,9 @@ pub struct NameUse {
 }
 
 /// Files whose text mentions code without running it.
-const PROSE_EXTENSIONS: &[&str] = &["md", "markdown", "rst", "txt", "adoc", "svg", "lock", "log"];
+const PROSE_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "rst", "txt", "adoc", "svg", "lock", "log", "json", "csv", "map", "snap",
+];
 const COMMENT_MARKERS: &[&str] = &["//", "# ", "* ", "/*", "-- ", "<!--", ";;"];
 const DEFINING_WORDS: &[&str] = &[
     "def",
@@ -47,32 +52,115 @@ const DEFINING_WORDS: &[&str] = &[
     "interface",
     "trait",
     "type",
-    "const",
-    "let",
-    "var",
-    "val",
     "module",
     "macro_rules!",
 ];
 
-/// Where `added` uses a name that `changed` renames, removes, replaces,
+/// Another ChangeSet's added code, indexed once so that every plan can be
+/// looked up in it without scanning it again. Built before a write takes the
+/// ledger's lock, and bounded: a file that adds more lines than any person
+/// writes is taken for generated and left out, and so is everything past the
+/// line budget.
+#[derive(Debug, Default, Clone)]
+pub struct CodeIndex {
+    files: Vec<FileCode>,
+}
+
+#[derive(Debug, Clone)]
+struct FileCode {
+    lines: Vec<AddedLine>,
+    words: HashSet<String>,
+    defined: HashSet<String>,
+    /// Names an import line brings in by name.
+    imported: HashSet<String>,
+}
+
+impl CodeIndex {
+    /// The most code lines one ChangeSet contributes.
+    pub const MOST_LINES: usize = 5_000;
+    /// A file adding more code lines than this is taken for generated.
+    const MOST_FILE_LINES: usize = 2_000;
+    /// Longer lines are cut: minified code says nothing a person wrote.
+    const MOST_LINE_CHARACTERS: usize = 400;
+
+    pub fn new(added: Vec<AddedLine>) -> Self {
+        let mut by_file: Vec<(String, Vec<AddedLine>)> = Vec::new();
+        for mut line in added.into_iter().filter(is_code) {
+            if line.text.len() > Self::MOST_LINE_CHARACTERS {
+                let cut = (0..=Self::MOST_LINE_CHARACTERS)
+                    .rev()
+                    .find(|at| line.text.is_char_boundary(*at))
+                    .unwrap_or(0);
+                line.text.truncate(cut);
+            }
+            match by_file.last_mut() {
+                Some((file, lines)) if *file == line.file => lines.push(line),
+                _ => by_file.push((line.file.clone(), vec![line])),
+            }
+        }
+        by_file.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut files = Vec::new();
+        let mut budget = Self::MOST_LINES;
+        for (_, lines) in by_file {
+            if lines.len() > Self::MOST_FILE_LINES || lines.len() > budget {
+                continue;
+            }
+            budget -= lines.len();
+            let mut words = HashSet::new();
+            let mut defined = HashSet::new();
+            let mut imported = HashSet::new();
+            for line in &lines {
+                let import = is_import(&line.text);
+                for word in line
+                    .text
+                    .split(|character: char| !is_name_character(character))
+                    .filter(|word| word.len() >= 3)
+                {
+                    if !words.contains(word) {
+                        words.insert(word.to_string());
+                    }
+                    if import {
+                        imported.insert(word.to_string());
+                    } else if defines(&line.text, word) {
+                        defined.insert(word.to_string());
+                    }
+                }
+            }
+            files.push(FileCode {
+                lines,
+                words,
+                defined,
+                imported,
+            });
+        }
+        Self { files }
+    }
+
+    /// How many code lines are indexed.
+    pub fn len(&self) -> usize {
+        self.files.iter().map(|file| file.lines.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Where `code` uses a name that `changed` renames, removes, replaces,
 /// migrates or modifies, once per changed scope.
 ///
-/// Nothing is reported for a scope `own` also declares: the two plans already
-/// meet there and the ordinary rules compare them.
+/// Scopes `own` meets are skipped: work changing the same thing is a
+/// same-scope collision, which the scope comparison already reports. A file
+/// that defines the name itself is taken to mean its own. A name is counted
+/// only where it can be told apart: the file imports it by name, names its
+/// module or class, or the name is distinctive on its own.
 pub fn uses_of_changed_names(
     changed: &[ScopeClaim],
     own: &[ScopeClaim],
-    added: &[AddedLine],
+    code: &CodeIndex,
 ) -> Vec<NameUse> {
-    let mut by_file: HashMap<&str, Vec<&AddedLine>> = HashMap::new();
-    for line in added.iter().filter(|line| is_code(line)) {
-        by_file.entry(&line.file).or_default().push(line);
-    }
-    let mut files: Vec<_> = by_file.into_iter().collect();
-    files.sort_by_key(|(file, _)| *file);
     let mut found = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut seen = HashSet::new();
     for claim in changed {
         if matches!(
             claim.operation,
@@ -84,23 +172,23 @@ pub fn uses_of_changed_names(
         let Some((name, container)) = changed_name(&claim.scope) else {
             continue;
         };
-        if !seen_names.insert(name.clone()) {
+        if !seen.insert((name.clone(), container.clone())) {
             continue;
         }
-        let used = files.iter().find_map(|(_, lines)| {
-            // A file that defines the name itself means its own.
-            if lines.iter().any(|line| defines(&line.text, &name)) {
+        let used = code.files.iter().find_map(|file| {
+            if !file.words.contains(&name) || file.defined.contains(&name) {
                 return None;
             }
             let told_apart = distinctive(&name)
-                || container.as_deref().is_some_and(|container| {
-                    lines.iter().any(|line| has_word(&line.text, container))
-                });
+                || file.imported.contains(&name)
+                || container
+                    .as_deref()
+                    .is_some_and(|container| file.words.contains(container));
             if !told_apart {
                 return None;
             }
             // The line that runs it says more than the one importing it.
-            let uses = || lines.iter().filter(|line| has_word(&line.text, &name));
+            let uses = || file.lines.iter().filter(|line| has_word(&line.text, &name));
             uses()
                 .find(|line| !is_import(&line.text))
                 .or_else(|| uses().next())
@@ -109,7 +197,7 @@ pub fn uses_of_changed_names(
             found.push(NameUse {
                 change: claim.clone(),
                 name,
-                seen: (*line).clone(),
+                seen: line.clone(),
             });
         }
     }
@@ -125,7 +213,7 @@ pub fn changed_dependency_finding(
 ) -> ConflictFinding {
     let operation = used.change.operation.as_str();
     ConflictFinding {
-        kind: "changed_dependency".to_string(),
+        kind: CHANGED_DEPENDENCY.to_string(),
         severity: "MEDIUM".to_string(),
         score: 0.8,
         source_intent_id: Some(changer.id.clone()),
@@ -178,15 +266,63 @@ fn is_name_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 
-/// Whether a name says what it refers to without its module: `get_quantile`
-/// and `PaymentService` do, `first` and `update` do not.
+/// Names made of several words that nearly every codebase has.
+const COMMON_NAMES: &[&str] = &[
+    "to_string",
+    "to_dict",
+    "to_json",
+    "to_list",
+    "from_dict",
+    "from_json",
+    "as_dict",
+    "as_str",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "get_name",
+    "set_name",
+    "get_value",
+    "set_value",
+    "get_data",
+    "is_valid",
+    "is_empty",
+    "set_up",
+    "tear_down",
+    "setup_method",
+    "teardown_method",
+    "setup_class",
+    "teardown_class",
+    "toString",
+    "hashCode",
+    "getName",
+    "setName",
+    "getValue",
+    "setValue",
+    "getData",
+    "isEmpty",
+    "isValid",
+    "getId",
+    "setId",
+    "valueOf",
+    "toJSON",
+    "fromJSON",
+    "forEach",
+    "addEventListener",
+    "componentDidMount",
+    "getElementById",
+    "querySelector",
+];
+
+/// Whether a name says what it refers to without its module or class:
+/// `get_quantile` and `PaymentService` do; `first`, `setUp`, `constructor`
+/// and `to_string` do not.
 fn distinctive(name: &str) -> bool {
     let inner = name.trim_matches('_');
     let humps = inner
         .as_bytes()
         .windows(2)
         .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
-    inner.contains('_') || humps || inner.len() >= 10
+    (inner.contains('_') || humps) && inner.len() >= 8 && !COMMON_NAMES.contains(&inner)
 }
 
 fn meets(mine: &Scope, changed: &Scope) -> bool {
@@ -224,14 +360,44 @@ fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usiz
     })
 }
 
+/// Whether a line defines `name`, as opposed to using it: after a defining
+/// word, `def total(` or `class Cart`; bound to a value that does not mention
+/// it, `let total = 0`; or as a method head that opens a block,
+/// `public String total() {`. An import is a use.
 fn defines(text: &str, name: &str) -> bool {
+    if is_import(text) {
+        return false;
+    }
     word_positions(text, name).any(|at| {
-        text[..at]
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|word| DEFINING_WORDS.contains(&word))
+        let before = &text[..at];
+        let after = text[at + name.len()..].trim_start();
+        match before.split_whitespace().next_back() {
+            Some(word) if BINDING_WORDS.contains(&word) => after
+                .strip_prefix('=')
+                .is_some_and(|value| !value.starts_with('=') && !has_word(value, name)),
+            Some(word) if DEFINING_WORDS.contains(&word) => true,
+            previous => {
+                let opens_block = text.trim_end().ends_with('{') && !text.contains('=');
+                let head = previous.is_none_or(|word| {
+                    !CONTROL_WORDS.contains(&word)
+                        && word
+                            .chars()
+                            .next_back()
+                            .is_some_and(|last| is_name_character(last) || ")*>]".contains(last))
+                });
+                after.starts_with('(') && opens_block && head && !before.ends_with('.')
+            }
+        }
     })
 }
+
+/// Words that bind a name to a value; whether that defines it depends on the
+/// value.
+const BINDING_WORDS: &[&str] = &["const", "let", "var", "val", "mut"];
+const CONTROL_WORDS: &[&str] = &[
+    "if", "while", "for", "return", "else", "switch", "match", "new", "await", "case", "elif",
+    "and", "or", "not", "in",
+];
 
 fn excerpt(text: &str) -> String {
     text.trim().chars().take(160).collect()
@@ -257,7 +423,7 @@ mod tests {
     }
 
     fn names(changed: &[ScopeClaim], own: &[ScopeClaim], added: &[AddedLine]) -> Vec<String> {
-        uses_of_changed_names(changed, own, added)
+        uses_of_changed_names(changed, own, &CodeIndex::new(added.to_vec()))
             .into_iter()
             .map(|used| format!("{}:{}", used.name, used.seen.line))
             .collect()
@@ -383,12 +549,123 @@ mod tests {
             summary: "Report".into(),
             scopes: vec![],
         };
-        let added = lines("report.py", "x = cardinalize('item', 2)\n");
-        let used = uses_of_changed_names(&changer.scopes, &user.scopes, &added);
+        let added = lines(
+            "report.py",
+            "from strutils import cardinalize\nx = cardinalize('item', 2)\n",
+        );
+        let used = uses_of_changed_names(
+            &changer.scopes,
+            &user.scopes,
+            &CodeIndex::new(added.clone()),
+        );
         let finding = changed_dependency_finding(&changer, &user, &used[0]);
         assert_eq!(finding.severity, "MEDIUM");
         assert_eq!(finding.evidence["asserted"], false);
         assert_eq!(finding.evidence["used_in"]["file"], "report.py");
-        assert!(finding.explanation.contains("report.py:1"));
+        assert!(finding.explanation.contains("report.py:2"));
+    }
+
+    /// Names every codebase has are not taken for a use of the one that
+    /// changes, unless the file names its class or imports it.
+    #[test]
+    fn ordinary_names_need_their_class_or_an_import() {
+        for (key, file, text) in [
+            (
+                "symbol:Money::to_string",
+                "app.rs",
+                "let s = addr.to_string();",
+            ),
+            (
+                "symbol:Cart::constructor",
+                "cart.js",
+                "  constructor(items) {\n    this.items = items;",
+            ),
+            (
+                "symbol:Report::description",
+                "app.py",
+                "print(item.description)",
+            ),
+            (
+                "symbol:CartTest::setUp",
+                "other_test.py",
+                "    def run(self):\n        self.setUp()",
+            ),
+            (
+                "symbol:User::created_at",
+                "invoice.rb",
+                "puts invoice.created_at",
+            ),
+        ] {
+            assert!(
+                names(&[claim(key, Operation::Rename)], &[], &lines(file, text)).is_empty(),
+                "{key} matched {text}"
+            );
+        }
+        let with_class = lines(
+            "pay.rs",
+            "use crate::money::Money;\nlet s = Money::new(1).to_string();",
+        );
+        assert_eq!(
+            names(
+                &[claim("symbol:Money::to_string", Operation::Rename)],
+                &[],
+                &with_class
+            ),
+            ["to_string:2"]
+        );
+    }
+
+    /// A line that binds the result of calling the name uses it; a method head
+    /// that opens a block defines it.
+    #[test]
+    fn bindings_and_method_heads_are_told_apart() {
+        for text in [
+            "const getQuantile = require('./stats').getQuantile;\ngetQuantile(5);",
+            "let total_price = cart.total_price();",
+        ] {
+            let name = if text.contains("getQuantile") {
+                "getQuantile"
+            } else {
+                "total_price"
+            };
+            let key = format!("symbol:Stats::{name}");
+            assert_eq!(
+                names(
+                    &[claim(&key, Operation::Rename)],
+                    &[],
+                    &lines("use.js", text)
+                )
+                .len(),
+                1,
+                "{text}"
+            );
+        }
+        for text in [
+            "public String getQuantile(int q) {",
+            "func (s *Stats) getQuantile(q int) float64 {",
+            "  getQuantile(q) {",
+        ] {
+            assert!(
+                names(
+                    &[claim("symbol:Stats::getQuantile", Operation::Rename)],
+                    &[],
+                    &lines("own.java", text)
+                )
+                .is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    /// A ChangeSet's code is bounded: generated files and minified lines are
+    /// left out, so one large publish cannot hold the ledger for long.
+    #[test]
+    fn the_index_is_bounded() {
+        let mut added = lines("big.py", &"x = 1\n".repeat(CodeIndex::MOST_FILE_LINES + 1));
+        added.extend(lines("small.py", "y = get_quantile(2)"));
+        let index = CodeIndex::new(added);
+        assert_eq!(index.len(), 1);
+        let long = lines("long.js", &format!("{}get_quantile(1)", "a".repeat(10_000)));
+        assert!(CodeIndex::new(long).files[0].lines[0].text.len() <= 400);
     }
 }

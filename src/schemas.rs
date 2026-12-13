@@ -706,10 +706,12 @@ fn build() -> Documents {
     tool!("accept_changeset", ChangeSet);
     tool!("adopt_work", Intent);
     tool!("approve_conflict_resolution", routed ConflictResolutionApproval);
+    tool!("begin_work", BeginWorkOutcome);
     tool!("check_conflicts", ConflictReport);
     tool!("claim_work", ClaimOutcome);
     tool!("coordinate_with_agent", routed CoordinationMessage);
     tool!("discard_work", Intent);
+    tool!("finish_work", FinishWorkOutcome);
     tool!("get_changeset", ChangeSet);
     tool!("get_intent", IntentDetail);
     tool!("list_agents", list Agent);
@@ -1166,6 +1168,46 @@ mod tests {
         let mut settled = settled;
         settled["agent_id"] = json!(b);
         call("resolve_conflict", settled).await;
+
+        // The short path, on a plan of its own in a worktree of its own.
+        let short = temp.path().join("short");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "short",
+                short.to_str().unwrap(),
+            ],
+        );
+        let begun = call(
+            "begin_work",
+            json!({
+                "name": "short", "worktree": short, "task": "short", "summary": "Note the date",
+                "scopes": [{ "kind": "symbol", "key": "PaymentService", "operation": "modify" }]
+            }),
+        )
+        .await;
+        commit(&short, "date.txt", "date\n");
+        call(
+            "finish_work",
+            json!({
+                "agent_id": begun["agent_id"], "intent_id": begun["intent_id"],
+                "summary": "Noted", "check": "fail"
+            }),
+        )
+        .await;
+
+        call(
+            "discard_work",
+            json!({
+                "agent_id": begun["agent_id"], "intent_id": begun["intent_id"],
+                "reason": "only here for its results"
+            }),
+        )
+        .await;
 
         commit(&left, "stripe.txt", "stripe\n");
         commit(&right, "paypal.txt", "paypal\n");

@@ -113,6 +113,8 @@ The complete MCP tool surface is:
 
 | Tool | Purpose |
 | --- | --- |
+| `begin_work` | Register if needed, publish the plan, claim it and start it, or say what to read first |
+| `finish_work` | Publish the ChangeSet, run the registered check and accept it, stopping at the first step that fails |
 | `register_agent` | Register agent/model/worktree provenance |
 | `publish_intent` | Announce planned work and receive immediate conflicts |
 | `record_assessment` | Record your verdict and rationale on one related intent, and what you will do |
@@ -164,6 +166,44 @@ CLI and HTTP operator surfaces:
   boundary; see [Limitations](limitations.md).
 
 ## Suggested agent workflow
+
+### The short path
+
+Two calls cover most work:
+
+1. `begin_work`, before editing. With `started: true`, nothing else needs
+   reading. With `started: false`, `others` lists each piece of open work the
+   plan touches: what it is, what both sides do to the shared scopes, the
+   conflicts on record, and the branch to read once `code_published` is true.
+   Call `record_assessment` for each, then `start_work`.
+2. `finish_work`, after committing. It publishes the ChangeSet, runs the
+   registered check and accepts the work. `accepted: false` comes with `next`,
+   the one thing to do about it. Fix that, commit, and call it again: each call
+   publishes a revision.
+
+Before it runs the check, `finish_work` compares the branch with the code of
+other open work published before this intent's first ChangeSet. If Git cannot
+merge the two, or a `changed_dependency` finding says this branch calls what
+that work changed, it stops and lists that work in `merge_first`, with its
+branch and the files Git cannot merge. Of two agents that finish side by side,
+only the later one is asked. Git's merge runs without a worktree and no
+repository command runs. To keep the branches apart anyway, call
+`run_verification` and `accept_changeset` yourself.
+
+The plan is published and claimed even when it is not started, so other agents
+see it while you read. `finish_work` stops at acceptance and never records a
+landing: accepted work stays visible to later agents until `record_commit`.
+
+Both hold no rules of their own. Each step is the call the single-step tool
+makes, so every gate applies and no override is accepted. Repeating a
+`begin_work` whose answer was lost finds the same agent and intent, as long as
+the name, worktree, task and summary are the same and the intent is still open.
+`finish_work` needs `check` only when several checks are registered, and
+measures the change from the commit the plan was published on unless you pass
+`base_ref`. To record decisions, contracts or your own test runs, use
+`publish_changeset`.
+
+### Step by step
 
 At the start of a coding session:
 
@@ -239,6 +279,71 @@ A restarted agent that registered again has a new id and cannot claim its
 earlier intents; use `foremerge work adopt` for those.
 
 ## Example tool inputs
+
+### `begin_work`
+
+```json
+{
+  "name": "paypal-agent",
+  "model": "actual-model-id",
+  "worktree": "/repo/worktrees/paypal",
+  "task": "add-paypal",
+  "summary": "Add PayPal support to PaymentService",
+  "scopes": [
+    {"kind": "file", "key": "src/payments.rs", "operation": "modify"},
+    {"kind": "symbol", "key": "PaymentService", "operation": "extend"},
+    {"kind": "symbol", "key": "Money::round", "operation": "use"}
+  ]
+}
+```
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "started": false,
+  "status": "CLAIMED",
+  "others": [
+    {
+      "intent_id": "int_...",
+      "agent_id": "agt_...",
+      "agent": "rounding-agent",
+      "summary": "Make Money::round take a currency",
+      "status": "ACCEPTED",
+      "code_published": true,
+      "branch": "rounding",
+      "overlaps": ["symbol:Money::round: you use, they modify"],
+      "conflicts": [{"id": "cfl_...", "severity": "MEDIUM", "explanation": "..."}]
+    }
+  ],
+  "next": "Not started. Read others, ..."
+}
+```
+
+Once you have an `agent_id`, pass it instead of `name`, `model` and `worktree`.
+
+### `finish_work`
+
+```json
+{
+  "agent_id": "agt_...",
+  "intent_id": "int_...",
+  "summary": "PayPal is a second provider behind PaymentService"
+}
+```
+
+```json
+{
+  "intent_id": "int_...",
+  "changeset_id": "chg_...",
+  "status": "ACCEPTED",
+  "accepted": true,
+  "check": {"name": "test", "passed": true, "exit_code": 0},
+  "next": "Done. Leave it open: ..."
+}
+```
+
+A failed check adds the end of its output as `check.output`.
 
 ### `register_agent`
 
