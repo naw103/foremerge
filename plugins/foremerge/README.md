@@ -11,8 +11,7 @@ merge. Local-first, deterministic, no cloud account and no API key.
 - The `foremerge` skill, which teaches the agent when to coordinate and what
   the lifecycle boundaries are.
 - The Foremerge MCP server, exposing the coordination lifecycle as tools:
-  `register_agent`, `publish_intent`, `claim_work`, `check_conflicts`,
-  `publish_changeset`, `run_verification`, `accept_changeset`, `record_commit`,
+  `begin_work` and `finish_work` for most work, the single steps behind them,
   and the read tools.
 - An edit hook: before an edit it reminds each session and subagent once to
   declare its own work, and shows what other agents changed around this

@@ -487,6 +487,8 @@ adapters over the same database.
 
 | Tool | Purpose |
 | --- | --- |
+| `begin_work` | Register if needed, publish the plan, claim it and start it, or say what to read first |
+| `finish_work` | Publish the ChangeSet, run the registered check and accept it, stopping at the first step that fails |
 | `register_agent` | Record agent, model, capabilities, and worktree provenance |
 | `publish_intent` | Announce planned work, declare what it does to each scope, and receive conflicts plus related work to assess |
 | `record_assessment` | Record what you concluded about one related intent and what you will do |
@@ -607,7 +609,7 @@ repository is linked nothing is sent anywhere. See the
 | [Conflict detection](docs/conflict-detection.md) | Which deterministic rules produce findings and suggestions? |
 | [Git integration](docs/git-integration.md) | How do fingerprints, worktrees, and accepted refs behave? |
 | [Agent clients](docs/agent-clients.md) | How do Codex, Claude Code, Cursor, Gemini CLI, Copilot CLI, OpenCode, and Goose discover the skill and MCP server? |
-| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 23 lifecycle/read tools? |
+| [MCP setup](docs/mcp-setup.md) | How do clients configure and call the 25 lifecycle/read tools? |
 | [Cloud connector](docs/cloud-connector.md) | How does a repository link to Foremerge Cloud to coordinate across machines? |
 | [JSON API](docs/json-api.md) | Which routes, request bodies, auth, and errors are shipped? |
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |

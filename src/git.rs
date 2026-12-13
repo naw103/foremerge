@@ -435,6 +435,12 @@ pub fn added_lines_with_places(
     commit: Option<&str>,
 ) -> Result<Vec<crate::engine::dependency::AddedLine>> {
     let mut args = vec![
+        // Paths as they are, and one hunk per change, whatever the
+        // configuration says.
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.interHunkContext=0",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -445,6 +451,89 @@ pub fn added_lines_with_places(
         base,
     ];
     args.extend(commit);
+    let output = git_output_bytes_limited(worktree.as_ref(), &args)?;
+    Ok(parse_added_lines(&String::from_utf8_lossy(&output.bytes)))
+}
+
+/// The paths a branch's own commits change between `base` and `head`, chosen
+/// as [`own_added_lines`] chooses them.
+pub fn own_changed_paths(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    head: &str,
+    branch: Option<&str>,
+) -> Result<Vec<String>> {
+    let range = format!("{base}..{head}");
+    let mut args = vec![
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-merges",
+        "--format=",
+        "--name-only",
+        "--no-renames",
+        range.as_str(),
+    ];
+    let (exclude, exclude_remote);
+    if let Some(branch) = branch {
+        exclude = format!("--exclude={branch}");
+        exclude_remote = format!("--exclude=*/{branch}");
+        args.extend([
+            "--not",
+            exclude.as_str(),
+            "--branches",
+            exclude_remote.as_str(),
+            "--remotes",
+        ]);
+    }
+    let output = git_output_bytes_limited(worktree.as_ref(), &args)?;
+    let paths: BTreeSet<String> = String::from_utf8_lossy(&output.bytes)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(paths.into_iter().collect())
+}
+
+/// The lines a branch's own commits add between `base` and `head`: commits
+/// that no other local or remote branch holds, merges left out. Code merged
+/// in from the main line or from another agent's branch is not this work's.
+/// Without a branch name every commit counts. Line numbers are each file's as
+/// of the commit that added the line.
+pub fn own_added_lines(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    head: &str,
+    branch: Option<&str>,
+) -> Result<Vec<crate::engine::dependency::AddedLine>> {
+    let Some(branch) = branch else {
+        return added_lines_with_places(worktree, base, Some(head));
+    };
+    let range = format!("{base}..{head}");
+    let exclude = format!("--exclude={branch}");
+    let exclude_remote = format!("--exclude=*/{branch}");
+    let args = [
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.interHunkContext=0",
+        "log",
+        "--no-merges",
+        "--format=",
+        "--patch",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-prefix",
+        "--no-renames",
+        "--unified=0",
+        range.as_str(),
+        "--not",
+        exclude.as_str(),
+        "--branches",
+        exclude_remote.as_str(),
+        "--remotes",
+    ];
     let output = git_output_bytes_limited(worktree.as_ref(), &args)?;
     Ok(parse_added_lines(&String::from_utf8_lossy(&output.bytes)))
 }
@@ -1730,6 +1819,9 @@ fn git_output_bytes_limited(cwd: &Path, args: &[&str]) -> Result<LimitedOutput> 
         .arg("-C")
         .arg(cwd)
         .args(args)
+        // A partial clone would otherwise fetch what it lacks: advisory reads
+        // never go to the network.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

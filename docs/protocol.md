@@ -42,15 +42,23 @@ integrate with ordinary Git or a pull request
 record the integration commit
 ```
 
-The complete lifecycle and core read parity are available through 23 MCP tools:
+Over MCP, two tools run most of that sequence. `begin_work` registers,
+publishes, claims and starts; `finish_work` publishes the ChangeSet, validates
+and accepts. They apply the same rules as the single steps, and stop where one
+of those would have stopped the agent: see
+[The short path](mcp-setup.md#the-short-path).
+
+The complete lifecycle and core read parity are available through 25 MCP tools:
 
 - `accept_changeset`
 - `adopt_work`
 - `approve_conflict_resolution`
+- `begin_work`
 - `check_conflicts`
 - `claim_work`
 - `coordinate_with_agent`
 - `discard_work`
+- `finish_work`
 - `get_changeset`
 - `get_intent`
 - `list_agents`

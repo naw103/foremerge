@@ -1,5 +1,5 @@
 use crate::model::*;
-use crate::{Foremerge, cloud};
+use crate::{Foremerge, cloud, flow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -93,7 +93,7 @@ Press Ctrl-C to exit.
 
 /// What a server with a working store tells the agent, in the `initialize`
 /// and the `server/discover` result alike.
-const INSTRUCTIONS: &str = "Publish intent and the scopes you will change, declaring what you do to each, before creating or editing any file meant for the repository. publish_intent returns related_work: assess each entry and call record_assessment before changing files. then claim and start work. Claims are advisory. Resolve durable HIGH conflicts, publish a clean ChangeSet, run a trusted named verification check, and accept before ordinary Git integration. Record the landing commit afterward. After a context summary or a resumed session, read back your work before editing: query_work with your agent_id and open, get_intent for each, and read_updates.";
+const INSTRUCTIONS: &str = "Call begin_work before creating or editing any file meant for the repository, with every file and symbol you will change or use. If it says started, write code; if not, read what others lists, record_assessment for each, then start_work. When the work is committed, call finish_work and do what its next says. Finished work stays open until it is merged: never discard it. Claims are advisory. Resolve HIGH conflicts with the other agent. After a merge, record_commit. After a context summary or a resumed session, read back your work before editing: query_work with your agent_id and open, get_intent for each, and read_updates.";
 
 /// Why the MCP server is running without its coordination store.
 ///
@@ -1498,6 +1498,14 @@ async fn call_tool(
                 Err(error) => Err(error),
             }
         }
+        "begin_work" => match parse::<BeginWorkRequest>("begin_work", arguments) {
+            Ok(request) => flow::begin_work(service, request).await.and_then(to_value),
+            Err(error) => Err(error),
+        },
+        "finish_work" => match parse::<FinishWorkRequest>("finish_work", arguments) {
+            Ok(request) => flow::finish_work(service, request).await.and_then(to_value),
+            Err(error) => Err(error),
+        },
         "record_assessment" => {
             let service = service.clone();
             mcp_blocking(move || {
@@ -1756,9 +1764,12 @@ async fn call_tool(
             #[cfg(test)]
             crate::schemas::check_tool_result(name, &value);
             let subject = acting_agent.or_else(|| {
-                (name == "register_agent")
-                    .then(|| value["id"].as_str().map(str::to_string))
-                    .flatten()
+                match name {
+                    "register_agent" => value["id"].as_str(),
+                    "begin_work" => value["agent_id"].as_str(),
+                    _ => None,
+                }
+                .map(str::to_string)
             });
             let mut result = tool_result(value, false);
             if let (Some(told), Some(agent)) = (told, subject) {
@@ -2210,6 +2221,9 @@ fn scope_claim_schema() -> Value {
 }
 
 const SCOPE_KIND_DESCRIPTION: &str = "What sort of thing the scope names. Any path is file, test and config files included. symbol: a code construct, Class::method. api: an entry point that is called (HTTP route, RPC method, MCP tool, CLI command). contract: what is sent or emitted across a boundary (payload, event, protocol, error code). schema: stored data (table, column). config: a setting key. env: a variable name. test: a test by name. component: a unit larger than one symbol. domain: a feature area. infra: build, CI or deployment. migration: an ordered data change.";
+/// For the tools that repeat or look up a scope a plan already declared. The
+/// full definitions are on the two tools that declare one.
+const SCOPE_KIND_REPEATED: &str = "The kind, as the plan declares it. begin_work defines each.";
 const SCOPE_KEY_DESCRIPTION: &str = "The name within that kind, for example PaymentService, POST /orders, or src/billing.rs. Comparison is case-insensitive.";
 
 fn scope_schema() -> Value {
@@ -2219,7 +2233,7 @@ fn scope_schema() -> Value {
             "kind": {
                 "type": "string",
                 "enum": scope_kind_names(),
-                "description": SCOPE_KIND_DESCRIPTION
+                "description": SCOPE_KIND_REPEATED
             },
             "key": { "type": "string", "minLength": 1, "description": SCOPE_KEY_DESCRIPTION }
         },
@@ -2267,11 +2281,13 @@ fn with_destructive_hint(mut definition: Value) -> Value {
 pub fn tool_catalog() -> Vec<Value> {
     let scope = scope_schema();
     let scope_claim = scope_claim_schema();
+    let mut scope_checked = scope_claim.clone();
+    scope_checked["properties"]["kind"]["description"] = json!(SCOPE_KIND_REPEATED);
     vec![
         tool(
             "accept_changeset",
             "Accept a validated ChangeSet",
-            "Accept a ChangeSet as done so other agents may build on it. Use this after run_verification passes; use record_commit later, once the work has actually landed on the target branch. Foremerge re-checks every gate before accepting: the worktree must be clean and unchanged since publication, verification must have passed (unless the repository's policy is advisory and nothing was verified), no HIGH conflict on the intent may be OPEN or COORDINATING (resolve_conflict clears an agreed one, and discard_work dismisses the conflicts of work you drop), and every intent in the ChangeSet's dependencies must already be accepted, with its accepted commit, or once committed its recorded integration commit, in this commit's history. On success it marks the ChangeSet and intent ACCEPTED, pins the commit as accepted_commit, writes refs/foremerge/accepted/<changeset_id>, and returns the updated ChangeSet. Accepting past a conflict whose other intent you have not assessed is recorded the same way start_work records it. A failed gate returns an error naming it (CHECK_FAILED, BLOCKING_CONFLICT, UNSATISFIED_DEPENDENCY, STALE_CHANGESET, INVALID_TRANSITION) and changes nothing. Overriding a gate is an operator action on the CLI or HTTP API and is refused over MCP, so ask a human when a gate should be bypassed.",
+            "Accept a ChangeSet as done so other agents may build on it. finish_work does this for you; call it alone after run_verification passes. Every gate is checked again: the worktree is clean and unchanged since publication, verification passed (unless the repository's policy is advisory and nothing was verified), no HIGH conflict on the intent is OPEN or COORDINATING, and every dependency is accepted with its commit in this one's history. On success the ChangeSet and intent become ACCEPTED, accepted_commit is pinned, and refs/foremerge/accepted/<changeset_id> is written. Accepting past a conflict you have not assessed is recorded. A failed gate returns an error naming it (CHECK_FAILED, BLOCKING_CONFLICT, UNSATISFIED_DEPENDENCY, STALE_CHANGESET, INVALID_TRANSITION) and changes nothing. Overriding a gate is an operator action on the CLI or HTTP API and is refused over MCP: ask a human. Returns the updated ChangeSet.",
             json!({
                 "changeset_id": { "type": "string", "minLength": 1, "description": "The ChangeSet to accept (chg_...), as returned by publish_changeset." },
                 "git_ref": { "type": "string", "minLength": 1, "description": "Optional commit to accept. Defaults to the ref recorded at publication, then the worktree HEAD. Whatever it names must resolve to the current worktree HEAD." }
@@ -2283,7 +2299,7 @@ pub fn tool_catalog() -> Vec<Value> {
         with_destructive_hint(tool(
             "adopt_work",
             "Adopt stopped work",
-            "Take over an intent whose agent has stopped, so the work continues under your agent id instead of being duplicated. Use it for related_work marked owner_stopped_since that you are continuing, or for your own earlier session's work after a register_agent warning. Gates protect live work and none can be waived: the intent is INTENT, CLAIMED, IN_PROGRESS or PROVISIONAL (else INVALID_TRANSITION); nothing happened on it for two hours, it holds no live claim, its owner has been silent for two hours and it is not waiting on a human (else FORBIDDEN naming the gate). An intent with a published ChangeSet is also refused, with PUBLISHED_CHANGESET, because it may be finished work waiting on review; set allow_published_changeset only once you know its owner really stopped; it waives nothing else. On success the intent is yours in the same status, its expired claims are released (claim_work again before more edits), findings skipped while it was stopped are recorded, and an intent.adopted event keeps both agents and your reason. Returns the updated intent.",
+            "Take over an intent whose agent has stopped, so the work continues under your agent id instead of being duplicated: related_work marked owner_stopped_since, or your own earlier session's work. Gates protect live work and none can be waived: the intent is INTENT, CLAIMED, IN_PROGRESS or PROVISIONAL (else INVALID_TRANSITION); for two hours nothing happened on it and its owner was silent, it holds no live claim, and it is not waiting on a human (else FORBIDDEN naming the gate). One with a published ChangeSet is refused with PUBLISHED_CHANGESET, because it may be finished work waiting on review, until you set allow_published_changeset. On success the intent is yours in the same status, its expired claims are released (claim_work again before more edits), and findings skipped while it was stopped are recorded. Returns the updated intent.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...), which becomes the intent's owner." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "The stopped agent's intent (int_...) to take over." },
@@ -2309,14 +2325,33 @@ pub fn tool_catalog() -> Vec<Value> {
             false,
         ),
         tool(
+            "begin_work",
+            "Plan and start work",
+            "Start here, before you change any file. Registers you (or pass agent_id), publishes your plan, claims what it changes and starts it, in one call. If nothing else needs reading, started is true: write code. If started is false, others lists the open work your plan touches: read it, call record_assessment for each, then start_work. Repeating a call whose answer was lost returns the same intent. Returns agent_id, intent_id and next, the one thing to do now.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...), if you have one. Otherwise pass name and worktree." },
+                "name": { "type": "string", "minLength": 1, "description": "Your display name, when registering." },
+                "model": { "type": "string", "description": "Your model, when registering." },
+                "worktree": { "type": "string", "minLength": 1, "description": "Absolute path to your Git worktree, when registering." },
+                "task": { "type": "string", "minLength": 1, "description": "Short name of the task." },
+                "summary": { "type": "string", "minLength": 1, "description": "What you will change, in one sentence." },
+                "rationale": { "type": "string", "description": "Optional reason." },
+                "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Every file and symbol you will change, and every one your new code will use." },
+                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids this work relies on. Each must exist; not enforced." }
+            }),
+            &["task", "summary"],
+            false,
+            true,
+        ),
+        tool(
             "check_conflicts",
             "Check intent conflicts",
-            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent: overlapping scopes, not only identical ones, and the declared operations on each. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent (use this before publish_changeset and before run_verification, since conflicts are raised when the later intent publishes). Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent that is not COMMITTED or DISCARDED, ACCEPTED work waiting on its commit included; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral (true for eph_ ids), as_of_event (the ledger event sequence the read reflects), and the active policy. To record a decision about overlap, use record_assessment or resolve_conflict instead.",
+            "Ask whether planned work collides with other agents' active work, before any change exists. Read-only: nothing is stored, so use it while only planning. It runs the same comparison as publish_intent. Pass intent_id alone to list the persisted OPEN or COORDINATING conflicts on a published intent. Pass intent text with scopes, or intent_id with replacement scopes, for a what-if check against every intent that is not COMMITTED or DISCARDED; those findings carry ephemeral eph_ ids and are not recorded. Returns conflicts (each with severity, explanation, evidence and a suggested coordination step), checked_intents, blocking (true when any finding is HIGH), ephemeral, as_of_event, and the active policy.",
             json!({
                 "agent_id": { "type": "string", "description": "Optional caller agent id. Informational only; it does not change which work is compared." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "A published intent (int_...) to check. Provide this or intent." },
-                "intent": { "type": "string", "minLength": 1, "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id. Passing an intent id here is rejected; use intent_id." },
-                "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Scopes to compare, each with the operation you would perform. With intent text, these are the proposed scopes. With intent_id, non-empty scopes replace the intent's own for this check only." }
+                "intent": { "type": "string", "minLength": 1, "description": "Free-form summary of work not yet published, for a what-if check. Provide this or intent_id." },
+                "scopes": { "type": "array", "items": scope_checked, "default": [], "description": "Scopes to compare, each with the operation you would perform. With intent_id, they replace the intent's own for this check only." }
             }),
             &[],
             true,
@@ -2325,13 +2360,13 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "claim_work",
             "Claim semantic work",
-            "Tell other agents you are working on specific scopes of your own intent, for a limited time. Use this after publish_intent and record_assessment, and before start_work. Claims are advisory and never lock: if any other intent, another of yours included, holds a live claim on a matching scope (symbols match loosely by name), you still get the claim, and a claim-overlap conflict is recorded and returned as a warning. The first claim moves the intent from INTENT to CLAIMED. Claiming a scope the intent already holds renews its lease instead of adding a second claim, which is how long-running work keeps its claims. Only the intent's owner may claim, while the intent is INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED; only INTENT changes status. Returns the created or renewed claims, overlap warnings, advisory_only: true, and scope_warnings when a key ends with an operation.",
+            "Tell other agents you are working on specific scopes of your own intent, for a limited time. begin_work does this for you; call it to renew a lease on long work or to claim more. Claims are advisory and never lock: if another intent holds a live claim on a matching scope, you still get yours, and a claim-overlap conflict is recorded and returned as a warning. The first claim moves the intent from INTENT to CLAIMED; claiming a scope again renews it. Only the intent's owner may claim, while the intent is INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED. Returns the claims, overlap warnings, advisory_only: true, and scope_warnings when a key ends with an operation.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "description": "Your intent (int_...) that the claims belong to." },
                 "scopes": { "type": "array", "items": scope.clone(), "minItems": 1, "description": "The scopes to claim. Use the scopes declared on the intent; operations are not repeated here." },
                 "reason": { "type": "string", "description": "Optional note shown to other agents explaining why you hold the claim." },
-                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts before it expires, from 60 seconds to 24 hours. Default one hour. Claim again to renew, and ask for longer before a long run or wait." }
+                "lease_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600, "description": "How long the claim lasts, from 60 seconds to 24 hours. Ask for longer before a long run or wait." }
             }),
             &["agent_id", "intent_id", "scopes"],
             false,
@@ -2340,12 +2375,12 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "coordinate_with_agent",
             "Coordinate with another agent",
-            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The message is stored with status UNREAD; it does not interrupt or control the other agent, who sees it with its next Foremerge call or read_updates, as you see replies. Returns the stored message, including its msg_ id.",
+            "Send a stored message to another registered agent, usually to agree how two overlapping pieces of work should coexist. Use it when check_conflicts or related_work shows a clash you need the other agent to act on; afterwards, a party to the conflict records the agreement with resolve_conflict, naming this message's id. Linking a conflict_id moves that conflict from OPEN to COORDINATING. The other agent sees it with its next Foremerge call, as you see replies; nothing interrupts it. Returns the stored message, including its msg_ id.",
             json!({
                 "from_agent_id": { "type": "string", "description": "Your agent id (agt_...)." },
                 "to_agent_id": { "type": "string", "description": "The recipient's agent id (agt_...), for example the owner of the conflicting intent." },
                 "message": { "type": "string", "minLength": 1, "description": "What you propose or need, in plain language." },
-                "conflict_id": { "type": "string", "description": "Optional stored conflict (cfl_...) this message is about. An eph_ id from a what-if check_conflicts is rejected with NOT_FOUND. May be combined with changeset_id." },
+                "conflict_id": { "type": "string", "description": "Optional stored conflict (cfl_...) this message is about. An eph_ id is rejected with NOT_FOUND." },
                 "changeset_id": { "type": "string", "description": "Optional ChangeSet (chg_...) this message is about. Must exist." }
             }),
             &["from_agent_id", "to_agent_id", "message"],
@@ -2355,17 +2390,33 @@ pub fn tool_catalog() -> Vec<Value> {
         with_destructive_hint(tool(
             "discard_work",
             "Discard work",
-            "Close one of your own intents that will not go through accept_changeset. Call it before you stop, whenever the intent is open and will not land: an intent never closes itself, and an open one is compared against every later intent on its scopes. Finished work waiting on review or a human commit stays open: use mark_waiting. For work that will not be finished (a duplicate, work another agent took over, or accepted work a person rejected), pass a reason. For work that reached Git without a passing named check, also pass landed_ref, the commit or branch it landed in: it is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED, so nothing here says the work was verified. Either way the intent becomes DISCARDED, its active claims are released, and its OPEN or COORDINATING conflicts are dismissed so they stop blocking the other party. The event log keeps the history; a discarded intent cannot be resumed, so publish a new one. Only the owner may discard, and not once the intent is COMMITTED or DISCARDED. Rejected ACCEPTED work keeps its ChangeSet as history, and record_commit then refuses it; landed_ref is refused for ACCEPTED work, which record_commit closes. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict.",
+            "Close one of your own intents that will not land. Call it before you stop: an intent never closes itself, and an open one is compared against every later intent on its scopes. Finished work waiting on review or a human commit stays open: use mark_waiting. For work that will not be finished (a duplicate, work another agent took over, or accepted work a person rejected), pass a reason. For work that reached Git without a passing named check, also pass landed_ref, the commit or branch it landed in: it is checked and recorded, but the intent still ends DISCARDED, not ACCEPTED, so nothing here says the work was verified. Either way its claims are released and its OPEN or COORDINATING conflicts are dismissed. A discarded intent cannot be resumed, so publish a new one. Only the owner may discard, and not once the intent is COMMITTED or DISCARDED. Rejected ACCEPTED work keeps its ChangeSet as history, and record_commit then refuses it; landed_ref is refused for ACCEPTED work, which record_commit closes. Returns the updated intent. To agree that two intents can coexist, use resolve_conflict.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "The intent (int_...) to discard." },
                 "reason": { "type": "string", "minLength": 1, "description": "Why the work is being closed: why it was abandoned, or how it landed. Required and recorded in the event log." },
-                "landed_ref": { "type": "string", "minLength": 1, "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit." }
+                "landed_ref": { "type": "string", "minLength": 1, "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if it does not hold the published ChangeSet's changes, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet had uncommitted changes." }
             }),
             &["agent_id", "intent_id", "reason"],
             false,
             false,
         )),
+        tool(
+            "finish_work",
+            "Check and accept work",
+            "Finish work you have committed: publishes the ChangeSet, runs the registered check and accepts it, in one call. It stops at the first step that fails and says why in next; fix that, commit, and call it again. merge_first lists work finished before yours that your branch must take in first. Returns changeset_id, status, accepted, the check's result, and next. It never records a landing: use record_commit for that, once the work is merged.",
+            json!({
+                "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...)." },
+                "intent_id": { "type": "string", "minLength": 1, "description": "The intent you are finishing (int_...)." },
+                "summary": { "type": "string", "minLength": 1, "description": "What changed." },
+                "check": { "type": "string", "minLength": 1, "description": "Registered check to run. Needed only when several are registered." },
+                "dependencies": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids this builds on. Not accepted until they are, with their commits in yours." },
+                "base_ref": { "type": "string", "minLength": 1, "description": "Branch or commit yours started from. Defaults to your HEAD when you began." }
+            }),
+            &["agent_id", "intent_id", "summary"],
+            false,
+            false,
+        ),
         tool(
             "get_changeset",
             "Get a ChangeSet",
@@ -2378,7 +2429,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "get_intent",
             "Get an intent",
-            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), the latest assessment it recorded of each related intent (assessments: verdict, action such as waiting, rationale) and those others recorded of it (assessed_by), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Use it to see an intent's current status (INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED), declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set, for example before assessing someone else's related work. Read-only. Use query_work to search intents by agent, status or scope, and status for everything at once.",
+            "Read one intent by id, with its owning agent, the count and ids of its OPEN or COORDINATING conflicts (check_conflicts with intent_id shows severity), the latest assessment it recorded of each related intent (assessments: verdict, action such as waiting, rationale) and those others recorded of it (assessed_by), and base: how many commits the owner's worktree HEAD has moved past the intent's base_commit, and how many of those touch its file scopes. Also its status, declared scopes and depends_on, and waiting_on_human or owner_stopped_since when set. Read it before assessing someone else's work. Read-only.",
             json!({ "id": { "type": "string", "minLength": 1, "description": "The intent id (int_...)." } }),
             &["id"],
             true,
@@ -2387,7 +2438,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "list_agents",
             "List coding agents",
-            "List every registered agent in registration order, with its id, name, model, capabilities, worktree, Git branch and head at registration, and status. Read-only and takes no arguments. Use it to find the agent id of another participant before coordinate_with_agent. Use status for the active agents alongside their current work.",
+            "List every registered agent in registration order, with its id, name, model, capabilities, worktree, Git branch and head at registration, and status. Read-only. Use it to find an agent id for coordinate_with_agent.",
             json!({}),
             &[],
             true,
@@ -2421,15 +2472,15 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "publish_changeset",
             "Publish a provisional ChangeSet",
-            "Record a finished unit of implementation for your intent so it can be verified and accepted. Use it once the change is committed in your worktree, after check_conflicts and before run_verification. Foremerge snapshots the worktree (defaulting to your registered one), resolves the candidate commit and its diff base, and stores a fingerprint that verification and acceptance are later checked against. The ChangeSet starts PROVISIONAL and the intent becomes PROVISIONAL. Publishing again while the previous ChangeSet is PROVISIONAL or VALIDATED creates a new one, marks the old one SUPERSEDED, and resets verification. Only the intent's owner may publish, while the intent is CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED. Git itself is not modified. Returns the ChangeSet, including its chg_ id, fingerprint, and open_conflicts on the intent at that moment.",
+            "Record a finished unit of implementation for your intent so it can be verified and accepted. finish_work does this for you; call it alone to record decisions, contracts or your own tests. Commit first. Foremerge snapshots the worktree, resolves the candidate commit and its diff base, and stores a fingerprint that verification and acceptance are checked against. The ChangeSet and intent become PROVISIONAL. Publishing again while the previous ChangeSet is PROVISIONAL or VALIDATED marks that one SUPERSEDED and resets verification. Only the intent's owner may publish, while the intent is CLAIMED, IN_PROGRESS, PROVISIONAL or VALIDATED. Git itself is not modified. Returns the ChangeSet, including its chg_ id, fingerprint, and open_conflicts on the intent.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "description": "The intent (int_...) this implementation fulfils." },
                 "summary": { "type": "string", "minLength": 1, "description": "What the change does, in one or two sentences." },
-                "files": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Changed file paths. Left empty, they are inferred from uncommitted changes only, so list them for committed work." },
+                "files": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Changed file paths. Left empty, they are inferred from uncommitted changes only." },
                 "symbols": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Code symbols added or changed. Left empty, they are inferred from uncommitted changes only, so list them for committed work." },
                 "contracts": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Named interfaces or agreements this change affects, for example payment-provider." },
-                "dependencies": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this change builds on, and the dependency list acceptance enforces. accept_changeset refuses with UNSATISFIED_DEPENDENCY unless each is ACCEPTED or COMMITTED and its accepted commit (or, once COMMITTED, its integration commit) is in this change's Git history. Intent ids only: not package or library names." },
+                "dependencies": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this change builds on, and the dependency list acceptance enforces. accept_changeset refuses with UNSATISFIED_DEPENDENCY unless each is accepted and its commit is in this change's Git history. Ids, not package names." },
                 "tests": {
                     "type": "array",
                     "items": {
@@ -2481,14 +2532,14 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "publish_intent",
             "Publish intent",
-            "Announce work you are about to do, and the scopes it will change, before creating or editing any file meant for the repository, documents included. It is the first write for a task you are committed to; while only planning, use check_conflicts, which stores nothing. The intent is stored with status INTENT and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. asserted: true is a collision both sides declared; the rest are candidates. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task while that intent is active returns it with a warning instead of storing a second. Your own overlapping intents on one task raise no conflict, only a warning to discard one.",
+            "Announce work you are about to do, and the scopes it will change, before editing any file meant for the repository, documents included. begin_work does this for you, then claims and starts. The intent is stored and compared against every other active intent. Returns the intent (with its int_ id), any conflicts detected immediately, warnings (for example no scopes declared, or a key that ends with an operation such as file:src/app.rs:modify), and related_work: active intents, your own others included, that may relate to yours. asserted: true is a collision both sides declared; the rest are candidates. Assess each related_work entry and call record_assessment before changing files, then claim_work and start_work. Publishing the same summary, scopes and depends_on again on the same task returns the active intent with a warning. Your own overlapping intents on one task raise no conflict, only a warning to discard one.",
             json!({
                 "agent_id": { "type": "string", "description": "Your agent id (agt_...) from register_agent." },
                 "task": { "type": "string", "minLength": 1, "description": "Short name of the task this belongs to, for example payments-provider. Intents with the same task text share one task record." },
                 "summary": { "type": "string", "minLength": 1, "description": "What you are going to change, in one sentence." },
                 "rationale": { "type": "string", "description": "Optional reason for the change." },
                 "scopes": { "type": "array", "items": scope_claim.clone(), "default": [], "description": "Every scope this work will touch, each with the operation performed on it. Conflict detection relies on these, so declare them all." },
-                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. Recorded for the coordination graph and reported as dependents by query_work, but not enforced: to make acceptance require them, also list them in publish_changeset's dependencies." },
+                "depends_on": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Intent ids (int_...) this work relies on. Each must exist, or the publish is refused with INVALID_INPUT naming every unknown id; a DISCARDED one is kept with a warning. It is not enforced: to make acceptance require them, also list them in dependencies when you finish." },
                 "metadata": { "type": "object", "default": {}, "description": "Optional JSON object of extra context stored with the intent. Foremerge adds base_commit, your worktree HEAD, unless you set it." }
             }),
             &["agent_id", "task", "summary"],
@@ -2498,7 +2549,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "query_work",
             "Query active work",
-            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, its claims, its latest ChangeSet (id and full object), the ids of intents that depend on it, and its count of OPEN or COORDINATING conflicts. Results are an array, capped by limit. With no filters it returns intents of every status, including finished ones; open drops those. Use get_intent when you already have an id, and status for a grouped overview of everything at once.",
+            "Search intents by owner, status or scope, to answer questions like who is changing this symbol, or which work still has open conflicts. Read-only. Each result joins an intent to its agent, claims, latest ChangeSet, dependents and count of OPEN or COORDINATING conflicts, so it is long: pass a filter and a small limit. With no filters it returns intents of every status, finished ones included; open drops those. Use get_intent when you have an id.",
             json!({
                 "agent_id": { "type": "string", "description": "Only intents owned by this agent (agt_...)." },
                 "status": { "type": "string", "description": "Only intents in this lifecycle status: INTENT, CLAIMED, IN_PROGRESS, PROVISIONAL, VALIDATED, ACCEPTED, COMMITTED or DISCARDED. Case-insensitive." },
@@ -2507,7 +2558,7 @@ pub fn tool_catalog() -> Vec<Value> {
                     "properties": scope["properties"].clone(),
                     "required": ["kind", "key"],
                     "additionalProperties": false,
-                    "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments ignoring namespace and case, so unrelated same-named symbols can appear."
+                    "description": "Intents that declared, or ever claimed, a matching scope. Symbols match loosely, on their last two :: segments."
                 },
                 "open": { "type": "boolean", "default": false, "description": "Only intents that are neither COMMITTED nor DISCARDED, applied before limit. Use with agent_id to list your own open work." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Maximum number of intents to return, from 1 to 500. Default 50." }
@@ -2532,7 +2583,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "record_assessment",
             "Record an assessment of related work",
-            "Record what you concluded about one entry from related_work. Foremerge states which scopes overlap and how the declared operations relate; deciding what that means is yours. Call this once per related intent, after publish_intent and before you change files. Each call appends a new assessment rather than replacing an earlier one, and changes no statuses: it does not open, resolve or dismiss conflicts. Act on the verdict with coordinate_with_agent, resolve_conflict or discard_work as needed. Only the intent's owner may assess it. Returns the stored assessment with its asm_ id. When the action is waiting and the intent you wait on is already waiting, directly or through others, on yours, the response also carries wait_cycle, naming every intent in the cycle: none of them will move until one records another action.",
+            "Record what you concluded about one entry from related_work or others. Foremerge states which scopes overlap and how the declared operations relate; deciding what that means is yours. Call this once per related intent, before you change files. Each call appends a new assessment and changes no statuses: it does not open, resolve or dismiss conflicts. Act on the verdict with coordinate_with_agent, resolve_conflict or discard_work as needed. Only the intent's owner may assess it. Returns the stored assessment with its asm_ id. When the action is waiting and the intent you wait on is already waiting, directly or through others, on yours, the response also carries wait_cycle, naming every intent in the cycle: none of them will move until one records another action.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own intent_id." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "Your intent (int_...) whose publish returned the related_work." },
@@ -2575,7 +2626,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "register_agent",
             "Register coding agent",
-            "Register yourself as a participant and get the agent id every other write tool needs. Call it once at the start of each session, before publish_intent. Every call creates a new agent record, even for a name already in use; a warning is returned when an active agent with the same name and worktree exists, because that record's intents cannot be claimed by the new one. Passing a worktree records its Git branch and head; it must be inside the repository this server is bound to, normally the one it was launched in, or it is rejected with INVALID_INPUT. Returns the agent, including its agt_ id, and any warnings.",
+            "Register yourself as a participant and get the agent id every other write tool needs. begin_work does this for you. Every call creates a new agent record, even for a name already in use; a warning is returned when an active agent with the same name and worktree exists, because that record's intents cannot be claimed by the new one. Passing a worktree records its Git branch and head; it must be inside the repository this server is bound to, or it is rejected with INVALID_INPUT. Returns the agent, including its agt_ id, and any warnings.",
             json!({
                 "name": { "type": "string", "minLength": 1, "description": "A readable name for this agent, for example payments-stripe." },
                 "model": { "type": "string", "description": "Optional model identifier, for example the LLM you are running as." },
@@ -2617,7 +2668,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "run_verification",
             "Run a trusted verification check",
-            "Run one named check from the trusted Foremerge registry of the repository this store is bound to. Raw commands are intentionally not accepted over MCP, and the registry cannot be selected by the caller or the server's working directory. Use it after publish_changeset and before accept_changeset; acceptance relies on this result, not on tests you report yourself. The check's command runs in the ChangeSet's worktree with the registry's timeout. It may create only generated files excluded from the fingerprint: changing any other file fails with STALE_CHANGESET, and excluded files left from an earlier run fail with CHECK_FAILED before it starts. The worktree must still match the fingerprint recorded at publication, or the call fails with STALE_CHANGESET and you must publish again. A pass moves the ChangeSet to VALIDATED; a failure leaves or returns it to PROVISIONAL. Returns the validation record: whether it passed, the exit code, captured stdout and stderr, the duration, and the fingerprint it ran against.",
+            "Run one named check from the trusted Foremerge registry of this repository. finish_work does this for you; call it alone after publish_changeset. Raw commands are intentionally not accepted over MCP. Acceptance relies on this result, not on tests you report yourself. The command runs in the ChangeSet's worktree with the registry's timeout. The worktree must still match the fingerprint recorded at publication, and the check may create only generated files excluded from it, or the call fails with STALE_CHANGESET; excluded files left from an earlier run fail with CHECK_FAILED before it starts. A pass moves the ChangeSet to VALIDATED; a failure leaves or returns it to PROVISIONAL. Returns whether it passed, the exit code, captured stdout and stderr, the duration, and the fingerprint it ran against.",
             json!({
                 "changeset_id": { "type": "string", "minLength": 1, "description": "The ChangeSet (chg_...) to verify. Must be PROVISIONAL or VALIDATED." },
                 "check": {
@@ -2635,7 +2686,7 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "start_work",
             "Start claimed work",
-            "Mark your claimed intent as being implemented. Call it after claim_work, immediately before you begin changing files. It moves the intent from CLAIMED to IN_PROGRESS and fails in any other state, or if you do not own the intent. It does not create or renew claims; use claim_work for that. Returns the updated intent with open_conflicts, the count and ids of its OPEN or COORDINATING conflicts; check their severity with check_conflicts before going further. Starting past a conflict whose other intent you have not assessed still works, but is recorded (intent.proceeded_past_findings), listed in status and named in warnings.",
+            "Mark your claimed intent as being implemented, immediately before you change files. begin_work does this for you when nothing else needs reading; otherwise call it once you have recorded an assessment of each overlap. It moves the intent from CLAIMED to IN_PROGRESS and fails in any other state, or if you do not own the intent. Returns the updated intent with open_conflicts, the count and ids of its OPEN or COORDINATING conflicts. Starting past a conflict whose other intent you have not assessed still works, but is recorded (intent.proceeded_past_findings), listed in status and named in warnings.",
             json!({
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "Your CLAIMED intent (int_...)." }
@@ -2811,6 +2862,8 @@ mod tests {
         assert!(recorded.contains("not enforced"), "{recorded}");
         assert!(recorded.contains("must exist"), "{recorded}");
         assert!(recorded.contains("INVALID_INPUT"), "{recorded}");
+        assert!(property("begin_work", "depends_on").contains("not enforced"));
+        assert!(property("finish_work", "dependencies").contains("Not accepted until"));
         let accept = catalog
             .iter()
             .find(|entry| entry["name"] == "accept_changeset")
@@ -2938,10 +2991,12 @@ mod tests {
                 "accept_changeset",
                 "adopt_work",
                 "approve_conflict_resolution",
+                "begin_work",
                 "check_conflicts",
                 "claim_work",
                 "coordinate_with_agent",
                 "discard_work",
+                "finish_work",
                 "get_changeset",
                 "get_intent",
                 "list_agents",

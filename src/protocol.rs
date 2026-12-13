@@ -934,7 +934,7 @@ pub struct ClaimWorkRequest {
     pub lease_seconds: u64,
 }
 
-fn default_lease_seconds() -> u64 {
+pub(crate) fn default_lease_seconds() -> u64 {
     3600
 }
 
@@ -1651,6 +1651,160 @@ pub struct CheckValidationRequest {
 
 fn default_timeout_seconds() -> u64 {
     300
+}
+
+/// Start a piece of work in one call: register if needed, publish the plan,
+/// claim what it changes, and start unless other work has to be read first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BeginWorkRequest {
+    /// Who is doing the work. Without it, `name` and `worktree` register a new
+    /// agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    pub task: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<ScopeClaim>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BeginWorkOutcome {
+    pub agent_id: String,
+    pub intent_id: String,
+    /// True when the intent is IN_PROGRESS and the agent may write code. False
+    /// when something in `others` has to be read and assessed first.
+    pub started: bool,
+    pub status: String,
+    /// Other work this plan touches that this intent has not assessed yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<OverlappingWork>,
+    /// Intents this plan touches that nobody is working on any more, and that
+    /// have no conflict on record. They need no assessment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_work: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The one thing to do now.
+    pub next: String,
+}
+
+/// Another agent's open work, as much of it as deciding needs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct OverlappingWork {
+    pub intent_id: String,
+    pub agent_id: String,
+    pub agent: String,
+    pub summary: String,
+    pub status: String,
+    /// True once a ChangeSet is published, so there is code to read on
+    /// `branch`.
+    pub code_published: bool,
+    /// The branch the code was published from, or before that, the one its
+    /// agent registered on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Each shared scope with what both sides do to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlaps: Vec<String>,
+    /// Why it is listed when no declared scope is shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The open conflicts on record with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<WorkConflict>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct WorkConflict {
+    pub id: String,
+    pub severity: String,
+    pub explanation: String,
+}
+
+/// Finish a piece of work in one call: publish the ChangeSet, run its check,
+/// and accept it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FinishWorkRequest {
+    pub agent_id: String,
+    pub intent_id: String,
+    pub summary: String,
+    /// The registered check to run. Optional when exactly one is registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// The diff base. Defaults to the commit the intent was published from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct FinishWorkOutcome {
+    pub intent_id: String,
+    pub changeset_id: String,
+    /// The ChangeSet's status after the last step that ran.
+    pub status: String,
+    pub accepted: bool,
+    /// Work that was finished first and that this branch does not go together
+    /// with. When it is not empty, nothing was checked or accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_first: Vec<MergeFirst>,
+    /// Absent when no check ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<FinishWorkCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The one thing to do now.
+    pub next: String,
+}
+
+/// Another agent's finished code that has to be merged into a branch before
+/// the work on it can be called finished.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct MergeFirst {
+    pub intent_id: String,
+    pub agent_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub commit: String,
+    /// The files Git cannot merge by itself. Empty when the merge is clean and
+    /// the problem is the one `conflict_id` describes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct FinishWorkCheck {
+    pub name: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The end of what a failed check printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

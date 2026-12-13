@@ -37,6 +37,15 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Added
 
+- Two MCP tools take most work through the whole lifecycle, where an agent used
+  to make seven calls or more. `begin_work` registers, publishes the plan, claims
+  it and starts it; when other open work has to be read first, it says which and
+  does not start. `finish_work` publishes the ChangeSet, runs the registered check
+  and accepts the work. They add no rules and no overrides, answer with what the
+  agent needs next instead of the whole record, and leave every single-step tool
+  as it was. Before accepting, `finish_work` also names work that was finished
+  first and does not go together with yours, so that the later of two agents takes
+  it in while it still can. See [The short path](docs/mcp-setup.md#the-short-path).
 - Foremerge reports when one agent changes something another agent's code relies
   on, which Git merges cleanly and leaves broken. A scope can be declared with the
   new operation `use`, and a rename, removal or change of it by another plan is
@@ -472,6 +481,10 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Changed
 
+- What agents load to use Foremerge is shorter. The skill is 7 KB instead of 18,
+  built around the two new calls, and the descriptions of the single-step tools
+  were cut so that 25 tools take no more room than 23 did. Run
+  `foremerge setup` again to update an installed copy of the skill.
 - A path that is not inside a Git worktree, such as a ChangeSet's
   `worktree`, is refused with `INVALID_INPUT` naming the path. Before, the CLI
   reported it as `ERROR` and MCP without a code.

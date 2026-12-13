@@ -442,10 +442,24 @@ The evidence carries the file, the line and its text. The response also says in
 to merge before finishing.
 
 This is a text search, not a call graph, so it is never asserted. Documentation,
-comments, and files that define the same name themselves are left out. A short
-ordinary name such as `first` or `ceil` counts only when its module or class
-appears in the same file's added lines, and a scope both plans declare is left to
-the rules above.
+comments, JSON, and files that define the same name themselves are left out. Only
+the branch's own commits count, not code merged into it from elsewhere. A name
+counts where the file imports it by name, names its module or class, or the name
+is distinctive on its own (several words and at least eight characters, and not
+one every codebase has, such as `to_string` or `created_at`). A scope both plans
+declare is left to the rules above.
+
+`modify` counts as a change here. That catches a changed meaning, error or return
+type, which the other operations do not, at the price of noise: the commonest
+`modify` is a body edit that keeps the signature, and callers of such a function
+are reported too. That is why the finding stays `MEDIUM`.
+
+The search is bounded so that it never holds the ledger for long: it runs only
+when the plan changes a `symbol` or `env` scope, reads at most 40 published
+ChangeSets, indexes their code before taking the lock, and leaves out a file that
+adds more than 2,000 lines (taken for generated) and anything past 5,000 lines per
+ChangeSet. A plan's `use` scopes are not claimed, so two plans that only call the
+same function raise no claim overlap.
 
 ## Headline example
 

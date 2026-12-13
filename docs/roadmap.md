@@ -29,7 +29,7 @@ The current local release establishes the core thesis on one developer machine:
 - deterministic intent-conflict and duplicate-work warnings, `related_work` on
   publish, and `record_assessment` for the agent's own verdict, rationale, and
   action;
-- MCP, CLI, and versioned JSON API access to the same service, across 23 MCP
+- MCP, CLI, and versioned JSON API access to the same service, across 25 MCP
   tools whose descriptions and parameters are documented and size-budgeted;
 - verification-gated ChangeSet acceptance, where MCP and the HTTP validate
   endpoint run only a check registered by name, at the root of the ChangeSet's
@@ -56,7 +56,7 @@ The current local release establishes the core thesis on one developer machine:
   detection;
 - an optional connector to Foremerge Cloud that sends nothing until a
   repository is linked;
-- published JSON Schemas for events, entities and all 23 MCP tools, held to what
+- published JSON Schemas for events, entities and all 25 MCP tools, held to what
   the code writes;
 - MCP protocol revision 2026-07-28 alongside 2025-11-25, decided per request
   ([#23](https://github.com/naw103/foremerge/issues/23)), with an older client
