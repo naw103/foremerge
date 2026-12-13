@@ -707,9 +707,14 @@ enum WorkCommand {
         /// The commit, branch or tag the work landed in. The intent still ends
         /// DISCARDED, never ACCEPTED: this records where the work went, not
         /// that it was verified. Refused unless the ref resolves and contains
-        /// the intent's published ChangeSet commit, if it has one.
+        /// the intent's published ChangeSet commit, if it has one, and while
+        /// only the branch the work was done on holds that commit.
         #[arg(long, value_name = "REF")]
         landed: Option<String>,
+        /// The branch the work was done on is also where it was meant to
+        /// land, so record it although no other branch holds it.
+        #[arg(long, requires = "landed")]
+        allow_own_branch: bool,
     },
 }
 
@@ -902,11 +907,16 @@ enum ChangeSetCommand {
     },
     /// Record the durable Git commit after integration. The commit must have
     /// the accepted commit in its history or, after a squash or rebase merge,
-    /// hold every change the candidate made.
+    /// hold every change the candidate made. Refused while only the branch the
+    /// work was done on holds it: that work is finished, not landed.
     Commit {
         changeset_id: String,
         #[arg(long = "git-ref")]
         git_ref: String,
+        /// The branch the work was done on is also where it was meant to
+        /// land, so record it although no other branch holds it.
+        #[arg(long)]
+        allow_own_branch: bool,
     },
 }
 
@@ -2909,7 +2919,11 @@ async fn execute_service(
             human: _,
             reason,
             landed,
+            allow_own_branch,
         }) => serde_json::to_value(match (agent_id, landed) {
+            (Some(agent_id), Some(landed)) if allow_own_branch => {
+                service.close_landed_work_on_own_branch(&agent_id, &intent_id, &reason, &landed)?
+            }
             (Some(agent_id), Some(landed)) => {
                 service.close_landed_work(&agent_id, &intent_id, &reason, &landed)?
             }
@@ -3123,8 +3137,13 @@ async fn execute_service(
         Commands::Changeset(ChangeSetCommand::Commit {
             changeset_id,
             git_ref,
+            allow_own_branch,
         }) => {
-            let recorded = service.record_commit(&changeset_id, &git_ref)?;
+            let recorded = if allow_own_branch {
+                service.record_commit_on_own_branch(&changeset_id, &git_ref)?
+            } else {
+                service.record_commit(&changeset_id, &git_ref)?
+            };
             if !json_mode {
                 for warning in &recorded.warnings {
                     eprintln!("warning: {warning}");

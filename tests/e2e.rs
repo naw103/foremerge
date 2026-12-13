@@ -7038,6 +7038,7 @@ fn moved_dependency_ref_cannot_replace_the_pinned_accepted_commit() {
         ],
     );
     let integration_commit = git(&repo.root, ["rev-parse", "HEAD"]);
+    git(&repo.root, ["branch", "landed"]);
     let committed = cli_success(
         &repo.root,
         None,
@@ -17131,6 +17132,201 @@ fn an_agent_registered_without_a_worktree_can_close_landed_work() {
     assert_refused(&missing, "INVALID_INPUT");
     let closed = parse_cli_json(&try_closing_as_landed(root, agent, &intent, &commit));
     assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+}
+
+/// A repository with a main line called `trunk`, and work finished and
+/// accepted on `topic` in its own worktree, not merged anywhere.
+fn accepted_unmerged_topic() -> (RepoFixture, PathBuf, String, String, String) {
+    let repo = create_repo();
+    git(&repo.root, ["branch", "--move", "trunk"]);
+    let worktree = worktree_with_commit(&repo, "topic", "topic.txt");
+    let (agent, intent) = create_active_test_work(&worktree, "first", "topic");
+    let changeset = publish_test_revision(&worktree, &agent, &intent, "The topic");
+    cli_success(
+        &worktree,
+        None,
+        ["changeset", "validate", changeset.as_str(), "--", "true"],
+    );
+    cli_success(&worktree, None, ["changeset", "accept", changeset.as_str()]);
+    (repo, worktree, agent, intent, changeset)
+}
+
+/// The sequence that broke merges in the pilot benchmark. An agent finishes on
+/// its branch and records its own commit as landed. Landed work is not compared
+/// with later plans, so an agent that starts a minute later is told nothing and
+/// collides with it. The record is refused until the work is merged, and until
+/// then the later agent is told.
+#[test]
+fn an_unmerged_branch_is_not_a_landing_and_later_agents_still_see_the_work() {
+    let (repo, worktree, _, intent, changeset) = accepted_unmerged_topic();
+    let root = &repo.root;
+    let commit = git(&worktree, ["rev-parse", "HEAD"]);
+    for landed in ["HEAD", "topic", commit.as_str()] {
+        let message = assert_refused(&record_landing(&worktree, &changeset, landed), "NOT_LANDED");
+        assert!(message.contains("'topic'"), "{message}");
+        assert!(message.contains("Do not discard it"), "{message}");
+    }
+    // Pushing the branch for review lands nothing either.
+    let hub = repo.temp.path().join("hub.git");
+    git(root, ["init", "--quiet", "--bare", hub.to_str().unwrap()]);
+    git(root, ["remote", "add", "origin", hub.to_str().unwrap()]);
+    git(root, ["push", "--quiet", "origin", "trunk", "topic"]);
+    assert_refused(
+        &record_landing(&worktree, &changeset, "origin/topic"),
+        "NOT_LANDED",
+    );
+    let unchanged = cli_success(root, None, ["changeset", "show", changeset.as_str()]);
+    assert_eq!(unchanged["data"]["status"], "ACCEPTED", "{unchanged}");
+
+    let related = |name: &str| -> Vec<String> {
+        let agent = register_test_agent(root, name);
+        let published = cli_success(
+            root,
+            None,
+            [
+                "intent",
+                "publish",
+                "--agent",
+                agent.as_str(),
+                "--task",
+                name,
+                "--summary",
+                "Change the same thing",
+                "--scope",
+                "symbol:RaceTarget=modify",
+            ],
+        );
+        published["data"]["related_work"]
+            .as_array()
+            .expect("related work")
+            .iter()
+            .map(|entry| entry["intent_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(
+        related("second").contains(&intent),
+        "a later agent must be told about finished work that is not merged"
+    );
+
+    git(
+        root,
+        ["merge", "--quiet", "--no-ff", "-m", "Land it", "topic"],
+    );
+    let recorded = parse_cli_json(&record_landing(&worktree, &changeset, "trunk"));
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+    assert!(recorded["data"]["provenance"]["integration"]["own_branch"].is_null());
+    assert!(
+        !related("third").contains(&intent),
+        "merged work is finished"
+    );
+}
+
+/// The same rule for work that closes without acceptance, with and without a
+/// published ChangeSet. Both name `mark_waiting` as the next step.
+#[test]
+fn work_on_an_unmerged_branch_cannot_be_closed_as_landed() {
+    let repo = create_repo();
+    let root = &repo.root;
+    git(root, ["branch", "--move", "trunk"]);
+    let worktree = worktree_with_commit(&repo, "topic", "topic.txt");
+    let (agent, published) = create_active_test_work(&worktree, "closer", "published");
+    publish_test_revision(&worktree, &agent, &published, "The topic");
+    let unpublished = publish_test_intent(
+        &worktree,
+        &agent,
+        "unpublished",
+        "Fix a typo",
+        "file:README.md=modify",
+    );
+    for intent in [&published, &unpublished] {
+        let before = cli_success(root, None, ["intent", "show", intent.as_str()]);
+        let message = assert_refused(
+            &try_closing_as_landed(&worktree, &agent, intent, "HEAD"),
+            "NOT_LANDED",
+        );
+        assert!(message.contains("mark_waiting"), "{message}");
+        let after = cli_success(root, None, ["intent", "show", intent.as_str()]);
+        assert_eq!(before["data"]["status"], after["data"]["status"]);
+    }
+    git(root, ["merge", "--quiet", "--squash", "topic"]);
+    git(root, ["commit", "--quiet", "-m", "Land the topic"]);
+    for intent in [&published, &unpublished] {
+        let closed = parse_cli_json(&try_closing_as_landed(&worktree, &agent, intent, "trunk"));
+        assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+    }
+}
+
+/// A commit on a detached HEAD is on no branch, so it has landed nowhere, with
+/// or without `--allow-own-branch`. A tag or any branch is enough.
+#[test]
+fn a_commit_on_no_branch_has_not_landed() {
+    let repo = create_repo();
+    let root = &repo.root;
+    let worktree = worktree_with_commit(&repo, "topic", "topic.txt");
+    git(&worktree, ["switch", "--quiet", "--detach"]);
+    git(root, ["branch", "--quiet", "-D", "topic"]);
+    let (agent, intent) = create_active_test_work(&worktree, "detached", "detached");
+    publish_test_revision(&worktree, &agent, &intent, "The topic");
+    let message = assert_refused(
+        &try_closing_as_landed(&worktree, &agent, &intent, "HEAD"),
+        "NOT_LANDED",
+    );
+    assert!(message.contains("no branch or tag holds"), "{message}");
+    let mut allowed = close_as_landed(&intent, &agent, "HEAD");
+    allowed.push("--allow-own-branch".into());
+    assert_refused(&cli_output(&worktree, None, allowed), "NOT_LANDED");
+    git(&worktree, ["tag", "shipped"]);
+    let closed = parse_cli_json(&try_closing_as_landed(
+        &worktree, &agent, &intent, "shipped",
+    ));
+    assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+}
+
+/// Work done directly on a long-lived branch has no other branch to land on. A
+/// remote's default branch is recognized. For any other, a person says so at
+/// the CLI, and the evidence keeps the branch.
+#[test]
+fn work_done_directly_on_a_long_lived_branch_can_be_recorded() {
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    assert_refused(&record_landing(&worktree, &changeset, "HEAD"), "NOT_LANDED");
+    let recorded = cli_success(
+        &worktree,
+        None,
+        [
+            "changeset",
+            "commit",
+            changeset.as_str(),
+            "--git-ref",
+            "HEAD",
+            "--allow-own-branch",
+        ],
+    );
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+    assert_eq!(
+        recorded["data"]["provenance"]["integration"]["own_branch"], "topic",
+        "{recorded}"
+    );
+    assert_eq!(
+        committed_event(&repo.root, &changeset)["payload"]["integration"]["own_branch"],
+        "topic"
+    );
+
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    let root = &repo.root;
+    let hub = repo.temp.path().join("hub.git");
+    git(root, ["init", "--quiet", "--bare", hub.to_str().unwrap()]);
+    git(root, ["remote", "add", "origin", hub.to_str().unwrap()]);
+    git(root, ["push", "--quiet", "origin", "trunk", "topic"]);
+    git(
+        root,
+        [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/topic",
+        ],
+    );
+    let recorded = parse_cli_json(&record_landing(&worktree, &changeset, "HEAD"));
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
 }
 
 /// `record_commit` has the same reason to outlive the worktree, with the

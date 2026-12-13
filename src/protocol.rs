@@ -1524,6 +1524,11 @@ pub struct IntegrationEvidence {
     /// empty `intent_trailers` means the commit carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_trailers_skipped: Option<String>,
+    /// The branch the work was done on, when the landing was recorded while
+    /// only that branch held the commit. A person allows that at the CLI, for
+    /// work done directly on a long-lived branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_branch: Option<String>,
 }
 
 /// A hint `record_commit` gives about an integration commit: whether the lines

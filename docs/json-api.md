@@ -420,7 +420,8 @@ the intent's published ChangeSet commit, if it has published one, by ancestry
 or by content as `record_commit` checks it, so a squash or rebase landing
 qualifies. The candidate is the commit resolved at publication, and a ChangeSet
 published with uncommitted changes, or before the repository's first commit,
-is refused with `STALE_CHANGESET`.
+is refused with `STALE_CHANGESET`. While only the branch the work was done on
+holds the commit, the request is refused with `NOT_LANDED`.
 The intent still ends `DISCARDED`; the commit and how it was shown are recorded
 on the `work.discarded` event.
 
@@ -655,7 +656,9 @@ accepted candidate: either as an ancestor, or, after a squash or rebase merge,
 by holding every change the candidate made (see
 [Git integration](git-integration.md#recording-the-landing-commit)). Otherwise
 it fails with `TARGET_DIVERGED`, names what is missing and says what to do
-next. The committed ChangeSet records how containment was shown in
+next. It fails with `NOT_LANDED` while only the branch the work was done on
+holds the commit (see
+[Finished is not landed](git-integration.md#finished-is-not-landed)). The committed ChangeSet records how containment was shown in
 `provenance.integration`:
 
 ```json
@@ -753,7 +756,7 @@ The current status mapping is:
 | `METHOD_NOT_ALLOWED` | `405` |
 | `STATE_RACE` | `409` |
 | `NOT_READY` | `503` |
-| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED`, `PUBLISHED_CHANGESET` | `422` |
+| `INVALID_TRANSITION`, `CHECK_FAILED`, `STALE_CHANGESET`, `BLOCKING_CONFLICT`, `UNSATISFIED_DEPENDENCY`, `TARGET_DIVERGED`, `NOT_LANDED`, `PUBLISHED_CHANGESET` | `422` |
 | unclassified failure | `500` |
 
 Before retrying a mutation after a transport failure, query current state. The

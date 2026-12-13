@@ -2662,7 +2662,31 @@ impl Foremerge {
         Ok(accepted)
     }
 
+    /// Record the commit accepted work landed in. Refused with `NOT_LANDED`
+    /// while only the branch the work was done on holds that commit: recorded
+    /// work is finished, so no later plan is compared with it, and an unmerged
+    /// branch is exactly what a later plan must still hear about.
     pub fn record_commit(&self, changeset_id: &str, git_ref: &str) -> Result<ChangeSet> {
+        self.record_landing(changeset_id, git_ref, false)
+    }
+
+    /// [`Foremerge::record_commit`] for a person at the CLI who knows that the
+    /// branch the work was done on is also where it was meant to land. The MCP
+    /// and HTTP surfaces do not offer it.
+    pub fn record_commit_on_own_branch(
+        &self,
+        changeset_id: &str,
+        git_ref: &str,
+    ) -> Result<ChangeSet> {
+        self.record_landing(changeset_id, git_ref, true)
+    }
+
+    fn record_landing(
+        &self,
+        changeset_id: &str,
+        git_ref: &str,
+        allow_own_branch: bool,
+    ) -> Result<ChangeSet> {
         let changeset;
         let worktree;
         {
@@ -2725,6 +2749,13 @@ impl Foremerge {
                 ),
             }
         };
+        integration.own_branch = require_landed(
+            &worktree,
+            &commit,
+            changeset.provenance["git"]["branch"].as_str(),
+            allow_own_branch,
+            "Nothing else is needed now: the work is accepted, and other agents keep seeing it until it is merged. Do not discard it, which would hide it from them. After the merge, call record_commit with the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
+        )?;
         // Containment is settled; what follows only informs. Neither check can
         // refuse the record or change what it does, and a check that cannot
         // run says so in the evidence instead of failing the call.
@@ -2848,6 +2879,9 @@ impl Foremerge {
     /// candidate, the same ancestry rule `record_commit` applies. A ChangeSet
     /// that no commit represents, because it was published with uncommitted
     /// changes or before the first commit, is refused.
+    ///
+    /// Refused with `NOT_LANDED`, as [`Foremerge::record_commit`] is, while only
+    /// the branch the work was done on holds the commit.
     pub fn close_landed_work(
         &self,
         agent_id: &str,
@@ -2855,11 +2889,36 @@ impl Foremerge {
         reason: &str,
         landed_ref: &str,
     ) -> Result<Intent> {
+        self.close_landing(agent_id, intent_id, reason, landed_ref, false)
+    }
+
+    /// [`Foremerge::close_landed_work`] for a person at the CLI who knows that
+    /// the branch the work was done on is also where it was meant to land. The
+    /// MCP and HTTP surfaces do not offer it.
+    pub fn close_landed_work_on_own_branch(
+        &self,
+        agent_id: &str,
+        intent_id: &str,
+        reason: &str,
+        landed_ref: &str,
+    ) -> Result<Intent> {
+        self.close_landing(agent_id, intent_id, reason, landed_ref, true)
+    }
+
+    fn close_landing(
+        &self,
+        agent_id: &str,
+        intent_id: &str,
+        reason: &str,
+        landed_ref: &str,
+        allow_own_branch: bool,
+    ) -> Result<Intent> {
         if landed_ref.trim().is_empty() {
             bail!("INVALID_INPUT: the landed ref cannot be empty");
         }
         let candidate;
         let git_dir;
+        let registered_branch;
         {
             let conn = self.store.lock()?;
             let intent = intent_by_id(&conn, intent_id)?;
@@ -2883,6 +2942,7 @@ impl Foremerge {
             let published_from = candidate
                 .as_ref()
                 .and_then(|candidate| candidate.worktree.clone());
+            registered_branch = agent.git_branch;
             git_dir = directory_to_check_landing_in(
                 &conn,
                 &[published_from, agent.worktree],
@@ -2897,7 +2957,7 @@ impl Foremerge {
         let landed_commit = git::verify_ref(&git_dir, landed_ref)?;
         // The rule `record_commit` applies: ancestry first, then content, so
         // work that landed through a squash or rebase merge can be closed too.
-        let integration = match candidate.as_ref() {
+        let mut integration = match candidate.as_ref() {
             None => None,
             Some(candidate) if candidate.git_ref.is_none() => bail!(
                 "STALE_CHANGESET: ChangeSet {} was published before this repository had a commit, so it names no commit and none can show that it landed. Commit the work, publish a ChangeSet revision, then close it as landed.",
@@ -2936,6 +2996,22 @@ impl Foremerge {
                 }
             }
         };
+        // Without a ChangeSet the branch the agent registered on is the best
+        // record of where the work was done.
+        let own_branch = match candidate.as_ref() {
+            Some(candidate) => candidate.branch.as_deref(),
+            None => registered_branch.as_deref(),
+        };
+        let allowed_branch = require_landed(
+            &git_dir,
+            &landed_commit,
+            own_branch,
+            allow_own_branch,
+            "Leave the intent open and call mark_waiting with a reason that says what it waits for, so that other agents keep seeing the work; discarding it would hide it from them. Close it after the merge, naming the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
+        )?;
+        if let Some(integration) = integration.as_mut() {
+            integration.own_branch = allowed_branch;
+        }
         self.close_work(
             Some(agent_id),
             intent_id,
@@ -6415,6 +6491,31 @@ fn directory_to_check_landing_in(
     Ok(Some(git::directory_for_commits(&common_dir)))
 }
 
+/// Refuse to call work landed while only the branch it was done on holds the
+/// commit. `next` says what the caller should do instead.
+///
+/// Returns that branch when `allow_own_branch` let it through, for the record.
+fn require_landed(
+    worktree: &Path,
+    commit: &str,
+    own_branch: Option<&str>,
+    allow_own_branch: bool,
+    next: &str,
+) -> Result<Option<String>> {
+    match (git::commit_reach(worktree, commit, own_branch)?, own_branch) {
+        (git::CommitReach::OwnBranchOnly, Some(branch)) if allow_own_branch => {
+            Ok(Some(branch.to_string()))
+        }
+        (git::CommitReach::OwnBranchOnly, Some(branch)) => bail!(
+            "NOT_LANDED: commit {commit} is only on '{branch}', the branch this work was done on, so it is finished but not merged. {next}. If it was already merged on a server, run `git fetch` first"
+        ),
+        (git::CommitReach::Unreachable, _) => bail!(
+            "NOT_LANDED: no branch or tag holds commit {commit}, so it has not landed anywhere. {next}. If it was already merged on a server, run `git fetch` first"
+        ),
+        _ => Ok(None),
+    }
+}
+
 fn bind_repository(tx: &Transaction<'_>, common_dir: &std::path::Path) -> Result<()> {
     ensure_repository_matches(tx, common_dir)?;
     tx.execute(
@@ -6458,6 +6559,8 @@ struct CurrentCandidate {
     /// when it was published before the repository had a commit.
     git_ref: Option<String>,
     worktree: Option<String>,
+    /// The branch the ChangeSet was published from. `None` on a detached HEAD.
+    branch: Option<String>,
     /// Whether the published snapshot held uncommitted changes, in which case
     /// no commit represents what was published.
     dirty: bool,
@@ -6491,6 +6594,7 @@ fn current_candidate(conn: &Connection, intent_id: &str) -> Result<Option<Curren
                     changeset_id: row.get(0)?,
                     git_ref: git["candidate"].as_str().map(str::to_string).or(stored_ref),
                     worktree: row.get(2)?,
+                    branch: git["branch"].as_str().map(str::to_string),
                     dirty: git["dirty"].as_bool().unwrap_or(false),
                 })
             },

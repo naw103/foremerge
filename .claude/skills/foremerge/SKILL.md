@@ -159,7 +159,7 @@ Commit a clean candidate with ordinary Git, then:
 3. Resolve any persisted HIGH conflict you are a party to, only after real agreement with the other party; name the agreeing coordination message in the rationale. A Cloud-shared conflict may also need the other owner's approval, as described above. Acceptance overrides are operator actions, available on the CLI and the HTTP API and rejected over MCP: ask a human operator instead of overriding yourself.
 4. Call `accept_changeset`; it must match the clean Git commit and passing fingerprint.
 5. Land the accepted commit through ordinary Git or a pull request.
-6. Call `record_commit` with the actual target-branch integration ref.
+6. After the merge, call `record_commit` with the branch it was merged into. If somebody else merges later, stop after step 4: accepted work stays visible to other agents until then.
 
 Every completed validation is retained. A result made stale by a concurrent
 revision or generated untracked output is non-authoritative and cannot satisfy
@@ -176,14 +176,14 @@ foremerge checks set lint -- cargo clippy --all-targets -- -D warnings
 
 Do not add or replace named checks unless the user has authorized that repository configuration. If a check you need is not configured, ask a human operator to configure it rather than provisioning it yourself. Checks are repository-scoped: the registry lives under Git's common directory and the commands refuse to run outside a Git repository. Agent-reported tests on `publish_changeset` are provenance only and never satisfy acceptance.
 
-Acceptance creates `refs/foremerge/accepted/<changeset-id>`; it does not merge code. Do not call `record_commit` on the feature-branch HEAD merely because ancestry is reflexive.
+Acceptance creates `refs/foremerge/accepted/<changeset-id>`; it does not merge code. `record_commit` refuses your own unmerged branch with `NOT_LANDED`, because recorded work disappears from what later agents are told. That refusal needs no action: leave the work accepted, and do not discard it.
 
 ## Close, abandon, or inspect work
 
 Close every intent before you stop, unless its work is finished and waiting to merge. An intent never closes itself: one left open keeps reading as work in progress and is compared against every later intent on the same scopes. `record_commit` closes accepted work. Close anything else with `discard_work`:
 
 - Work that should not land: pass a reason.
-- Work that reached Git without passing a named check, so it cannot be accepted (the repository has no check registered, or a human committed it for you): pass `landed_ref` as well (CLI: `--landed REF`), naming the commit or branch it landed in. Foremerge refuses a ref that does not contain your published candidate, and records the one that does. The intent still ends `DISCARDED`: this says where the work went, not that it was verified.
+- Work that reached Git without passing a named check, so it cannot be accepted (the repository has no check registered, or a human committed it for you): pass `landed_ref` as well (CLI: `--landed REF`), naming the commit or branch it landed in. Foremerge refuses a ref that does not contain your published candidate, or that only your own branch holds (`NOT_LANDED`: use `mark_waiting` until it is merged), and records one that landed. The intent still ends `DISCARDED`: this says where the work went, not that it was verified.
 
 Either way it preserves history, releases claims, and dismisses linked blockers; it does not delete a worktree or reset Git.
 

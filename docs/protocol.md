@@ -1182,7 +1182,8 @@ exists for the binaries and may change in any release.
 
 Clients should:
 
-- tolerate additive response fields;
+- tolerate additive response fields, and values they do not know in a published
+  list, such as a new operation, scope kind, event type or error code;
 - avoid depending on database tables directly;
 - preserve unknown event payload fields when relaying events;
 - use stable IDs instead of display labels;

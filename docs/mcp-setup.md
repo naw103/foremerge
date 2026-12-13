@@ -199,7 +199,8 @@ At a useful implementation boundary:
    message in the rationale.
 5. Call `accept_changeset` only for the validated clean Git state.
 6. Integrate through ordinary Git, then call `record_commit` with the commit
-   that actually landed.
+   that actually landed. If somebody else merges later, stop after step 5:
+   accepted work stays visible to other agents until then.
 
 If the work should not land, call `discard_work` instead of deleting its
 coordination record. If it reached Git without a passing check, so that it
@@ -484,6 +485,11 @@ commit must have the accepted commit in its history or hold every change the
 candidate made. The result's `provenance.integration.method` says which
 (`ancestor` or `content`).
 
+While only the branch the work was done on holds the commit, the call is
+refused with `NOT_LANDED` and changes nothing. Leave the accepted work as it
+is: other agents keep seeing it until it is merged. See
+[Finished is not landed](git-integration.md#finished-is-not-landed).
+
 Two advisory checks follow, and neither can refuse the record or change what
 it does. One counts the lines the ChangeSet added in the recorded commit, as a
 hint (`provenance.integration.added_lines`); the other reads the commit's
@@ -533,7 +539,9 @@ The ref must resolve to a commit, and when the intent has published a
 ChangeSet that commit must hold the candidate, by ancestry or by content as
 `record_commit` checks it, or the call fails with `TARGET_DIVERGED` and changes
 nothing. The candidate is the commit resolved when the ChangeSet was published,
-whatever its ref points at now. The work's own worktree may be gone by then:
+whatever its ref points at now. While only the branch the work was done on
+holds the commit, the call is refused with `NOT_LANDED`: call `mark_waiting`,
+and close the work after the merge. The work's own worktree may be gone by then:
 the commit is checked in the repository. Name a branch, tag or commit in that
 case, because `HEAD` means a different commit in each worktree and is refused
 with `INVALID_INPUT`. A ChangeSet published with uncommitted

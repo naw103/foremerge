@@ -645,6 +645,17 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Fixed
 
+- Finished work is no longer recorded as landed while it is only on its own
+  branch. `record_commit`, and `discard_work` with `landed_ref`, accepted the
+  unmerged branch itself, because every commit on it contains the work. Landed
+  work is not compared with later plans, so an agent that started afterwards
+  heard nothing about it and could collide with it. Both now refuse with
+  `NOT_LANDED` until another branch or a tag holds the commit. Work done
+  directly on the main line, or in a repository with one branch, is recorded as
+  before. For work done directly on another long-lived branch, a person can pass
+  `--allow-own-branch` to `foremerge changeset commit` or
+  `foremerge work discard --landed`. See
+  [Finished is not landed](docs/git-integration.md#finished-is-not-landed).
 - Work can be recorded as landed after its worktree is removed. `record_commit`,
   and `discard_work` with `landed_ref` (CLI `changeset commit` and
   `work discard --landed`), refused with `INVALID_INPUT` once the worktree was

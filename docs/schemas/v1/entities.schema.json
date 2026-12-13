@@ -771,6 +771,13 @@
             "null"
           ],
           "description": "Why the trailers could not be read, when they could not. Without it an\nempty `intent_trailers` means the commit carries none."
+        },
+        "own_branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The branch the work was done on, when the landing was recorded while\nonly that branch held the commit. A person allows that at the CLI, for\nwork done directly on a long-lived branch."
         }
       },
       "required": [

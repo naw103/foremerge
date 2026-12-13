@@ -248,7 +248,8 @@ rebasing, conflict resolution, target-branch updates, or GitHub operations.
 `record_commit` (CLI `foremerge changeset commit`) accepts a commit only when it
 contains the accepted candidate. The ChangeSet's worktree may already be
 removed: the commit is then checked in the repository, and has to be named by
-branch, tag or commit, not as `HEAD`. It checks in two steps.
+branch, tag or commit, not as `HEAD`. It checks containment in two steps, then
+[that the work got past its own branch](#finished-is-not-landed).
 
 1. **Ancestry.** If `accepted_commit` is an ancestor of the recorded commit
    (`git merge-base --is-ancestor`), the commit contains it. A merge commit, a
@@ -316,6 +317,41 @@ Content cannot tell where a change came from. A commit that makes exactly the
 candidate's changes by another route is indistinguishable from its landing,
 and is accepted. As with ancestry, the recorded commit is caller-attested:
 Foremerge does not check that it reached any particular branch or remote.
+
+### Finished is not landed
+
+Every commit on a feature branch contains the work committed there, so
+containment alone would let an agent record its own unmerged branch as the
+landing. Landed work is finished: no later plan is compared with it. An agent
+that started afterwards would hear nothing about work it is about to collide
+with. So once containment is settled, `record_commit`, and `discard_work` with
+`landed_ref`, refuse with `NOT_LANDED` when:
+
+- only the branch the work was done on holds the commit, or that branch's copy
+  on a remote. The branch is the one the ChangeSet was published from, or, for
+  work that published none, the one its agent registered on;
+- no branch, remote branch or tag holds the commit.
+
+Any other branch or tag that holds the commit is enough, whichever it is. Work
+done directly on the main line has landed once it is committed. The main line
+is a remote's default branch, a branch named `main`, `master`, `trunk` or
+`develop`, or the only branch there is. Work published from a detached HEAD has
+no branch of its own, so any branch or tag that holds it counts.
+
+A refusal changes nothing. Accepted work stays `ACCEPTED` and needs no further
+call until it is merged. For other work, call `mark_waiting`. Both stay visible
+to agents that publish a plan later. If the merge happened on a server, run
+`git fetch` first and name the branch it was merged into.
+
+When work is done directly on a long-lived branch that none of these rules
+recognize, a person can record it at the CLI with `--allow-own-branch`, on
+`foremerge changeset commit` or `foremerge work discard --landed`. MCP and the
+JSON API do not offer that. Where there is a ChangeSet, the branch is kept in
+the evidence as `integration.own_branch`.
+
+The check has limits. It compares branch names, so a copy of the branch under
+another name, or another agent's branch that merged this one, counts as a
+landing.
 
 ## After the record: dropped lines and intent trailers
 

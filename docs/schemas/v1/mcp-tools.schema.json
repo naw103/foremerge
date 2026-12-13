@@ -316,7 +316,7 @@
         "landed_ref": {
           "type": "string",
           "minLength": 1,
-          "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit."
+          "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit."
         }
       },
       "required": [
@@ -823,7 +823,7 @@
         "git_ref": {
           "type": "string",
           "minLength": 1,
-          "description": "The landed commit, as a SHA or ref such as main, resolved in the ChangeSet's worktree."
+          "description": "The landed commit: a SHA or ref such as main, read in the ChangeSet's worktree."
         }
       },
       "required": [
