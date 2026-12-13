@@ -17488,6 +17488,51 @@ fn only_branches_without_unmerged_work_count_as_a_landing() {
     assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
 }
 
+/// Found in the rerun of the benchmark. One agent merged the other's
+/// accepted branch into its own branch, which had no ChangeSet yet, and
+/// recorded the other's work as landed there. A branch an agent with open work
+/// registered on, or has checked out, holds unmerged work.
+#[test]
+fn a_branch_where_another_agent_is_still_working_is_not_a_landing() {
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    let other = repo.temp.path().join("other");
+    git(
+        &repo.root,
+        [
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+            "trunk",
+        ],
+    );
+    create_active_test_work(&other, "other-agent", "other");
+    git(
+        &other,
+        [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Take the topic",
+            "topic",
+        ],
+    );
+    for landed in ["other", "HEAD"] {
+        let place = if landed == "HEAD" { &other } else { &worktree };
+        let message = assert_refused(&record_landing(place, &changeset, landed), "NOT_LANDED");
+        assert!(message.contains("'other'"), "{message}");
+    }
+    git(
+        &repo.root,
+        ["merge", "--quiet", "--no-ff", "-m", "Land it", "other"],
+    );
+    let recorded = parse_cli_json(&record_landing(&worktree, &changeset, "trunk"));
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+}
+
 /// `record_commit` has the same reason to outlive the worktree, with the
 /// repository laid out both ways: beside a checkout, and bare.
 #[test]
