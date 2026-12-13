@@ -147,6 +147,7 @@ impl From<anyhow::Error> for ApiError {
             | "BLOCKING_CONFLICT"
             | "UNSATISFIED_DEPENDENCY"
             | "TARGET_DIVERGED"
+            | "NOT_LANDED"
             | "PUBLISHED_CHANGESET" => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };

@@ -223,8 +223,10 @@ contains the immutable `accepted_commit`: Git proves it is an ancestor, or,
 after a squash or rebase merge, every path the candidate changed holds its
 change at that commit (see
 [Git integration](git-integration.md#recording-the-landing-commit)). A commit
-that proves neither is refused with `TARGET_DIVERGED` and the ChangeSet stays
-`ACCEPTED`. Foremerge stores that later hash as `integration_commit`; recording
+that proves neither is refused with `TARGET_DIVERGED`, and one that only the
+work's own branch holds is refused with `NOT_LANDED` (see
+[Finished is not landed](git-integration.md#finished-is-not-landed)). Either way
+the ChangeSet stays `ACCEPTED`. Foremerge stores that later hash as `integration_commit`; recording
 it never replaces the accepted pin. Foremerge does not prove that the commit landed on a particular
 target branch. Automatic landing is outside its scope.
 

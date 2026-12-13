@@ -642,6 +642,94 @@ pub fn is_ancestor(worktree: impl AsRef<Path>, ancestor: &str, descendant: &str)
     }
 }
 
+/// Where a commit can be found, seen from the branch the work was done on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitReach {
+    /// A branch or tag other than the work's own holds it, or the work was
+    /// done on the repository's main line.
+    Landed,
+    /// Only the branch the work was done on holds it, or that branch's copy on
+    /// a remote.
+    OwnBranchOnly,
+    /// No branch, remote branch or tag holds it.
+    Unreachable,
+}
+
+/// Branch names taken for a repository's main line when no remote says which
+/// branch is its default.
+const MAIN_LINE_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+/// Whether a commit got further than the branch the work was done on.
+///
+/// Every commit on a branch contains the work committed there, so containment
+/// alone reads a finished, unmerged branch as landed. `own_branch` is the
+/// branch the work was published from, or `None` when that is not known, as on
+/// a detached HEAD; then any branch or tag is enough.
+///
+/// Work done directly on the main line has landed once it is committed. The
+/// main line is a remote's default branch, a conventional name, or the only
+/// branch there is.
+pub fn commit_reach(
+    worktree: impl AsRef<Path>,
+    commit: &str,
+    own_branch: Option<&str>,
+) -> Result<CommitReach> {
+    let worktree = worktree.as_ref();
+    const BRANCHES: [&str; 2] = ["refs/heads", "refs/remotes"];
+    let format = "--format=%(refname) %(symref)";
+    let names = |args: &[&str]| -> Result<Vec<(String, String)>> {
+        Ok(git_output(worktree, args)?
+            .lines()
+            .map(|line| line.split_once(' ').unwrap_or((line, "")))
+            .map(|(name, target)| (name.to_string(), target.trim().to_string()))
+            .collect())
+    };
+    let contains = format!("--contains={commit}");
+    // A remote's HEAD is another name for a branch listed beside it.
+    let is_alias =
+        |name: &str, target: &str| name.starts_with("refs/remotes/") && !target.is_empty();
+    let holders: Vec<String> = names(&[
+        "for-each-ref",
+        format,
+        &contains,
+        BRANCHES[0],
+        BRANCHES[1],
+        "refs/tags",
+    ])?
+    .into_iter()
+    .filter(|(name, target)| !is_alias(name, target))
+    .map(|(name, _)| name)
+    .collect();
+    if holders.is_empty() {
+        return Ok(CommitReach::Unreachable);
+    }
+    let Some(own_branch) = own_branch else {
+        return Ok(CommitReach::Landed);
+    };
+    let is_own = |name: &str| {
+        name.strip_prefix("refs/heads/") == Some(own_branch)
+            || name
+                .strip_prefix("refs/remotes/")
+                .and_then(|name| name.strip_suffix(own_branch))
+                .is_some_and(|remote| remote.ends_with('/'))
+    };
+    if holders.iter().any(|name| !is_own(name)) || MAIN_LINE_BRANCHES.contains(&own_branch) {
+        return Ok(CommitReach::Landed);
+    }
+    let branches = names(&["for-each-ref", format, BRANCHES[0], BRANCHES[1]])?;
+    let is_default = branches
+        .iter()
+        .any(|(name, target)| is_alias(name, target) && is_own(target));
+    let is_only = branches
+        .iter()
+        .all(|(name, target)| is_alias(name, target) || is_own(name));
+    Ok(if is_default || is_only {
+        CommitReach::Landed
+    } else {
+        CommitReach::OwnBranchOnly
+    })
+}
+
 /// How a commit that is not a descendant of an accepted candidate was shown
 /// to hold every change the candidate made.
 #[derive(Debug, Clone, PartialEq, Eq)]

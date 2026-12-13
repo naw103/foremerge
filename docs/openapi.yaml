@@ -674,7 +674,9 @@ paths:
       description: >-
         The commit must have the accepted commit in its history or, after a
         squash or rebase merge, hold every change the candidate made;
-        otherwise the call fails with TARGET_DIVERGED. The response data is
+        otherwise the call fails with TARGET_DIVERGED. While only the branch
+        the work was done on holds the commit, it fails with NOT_LANDED. The
+        response data is
         the committed ChangeSet, whose provenance.integration.method is
         ancestor or content. Two advisory checks follow and never refuse the
         record: provenance.integration.added_lines counts, as a hint, whether

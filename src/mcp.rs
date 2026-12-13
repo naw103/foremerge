@@ -2360,7 +2360,7 @@ pub fn tool_catalog() -> Vec<Value> {
                 "agent_id": { "type": "string", "minLength": 1, "description": "Your agent id (agt_...). Must own the intent." },
                 "intent_id": { "type": "string", "minLength": 1, "description": "The intent (int_...) to discard." },
                 "reason": { "type": "string", "minLength": 1, "description": "Why the work is being closed: why it was abandoned, or how it landed. Required and recorded in the event log." },
-                "landed_ref": { "type": "string", "minLength": 1, "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit." }
+                "landed_ref": { "type": "string", "minLength": 1, "description": "Only for work that reached Git: the commit, branch or tag it landed in. Refused with INVALID_INPUT if it does not resolve to a commit, with TARGET_DIVERGED if the intent published a ChangeSet whose changes it does not hold, by ancestry or by content as record_commit checks, with NOT_LANDED while only the branch you worked on holds it (use mark_waiting until then), and with STALE_CHANGESET if that ChangeSet was published with uncommitted changes or before the repository's first commit." }
             }),
             &["agent_id", "intent_id", "reason"],
             false,
@@ -2563,10 +2563,10 @@ pub fn tool_catalog() -> Vec<Value> {
         tool(
             "record_commit",
             "Record integration commit",
-            "Record where accepted work finally landed, after it has been merged through ordinary Git or a pull request. Use it last, after accept_changeset and the merge. The commit must have the accepted commit in its history or, after a squash or rebase merge, hold every change the candidate made, checked path by path against their merge base; otherwise the call fails with TARGET_DIVERGED naming what is missing. On success it stores integration_commit, moves the ChangeSet to COMMITTED, and returns the updated ChangeSet, whose provenance.integration.method says how containment was shown (ancestor or content). accepted_commit is kept unchanged, so the record shows both what was verified and where it landed. warnings may hint that added lines seem missing (dropped_lines) or that the commit names another intent (intent_trailer_mismatch): look before acting on one. Foremerge does not merge or push anything itself.",
+            "Record where accepted work landed, after it was merged through Git or a pull request. Use it last, after accept_changeset and the merge. Refused with NOT_LANDED while only the branch you worked on holds the commit: leave accepted work as it is until merged, so others still see it. The commit must have the accepted commit in its history or, after a squash or rebase merge, hold every change the candidate made, checked path by path against their merge base; otherwise the call fails with TARGET_DIVERGED naming what is missing. On success it stores integration_commit, keeps accepted_commit, moves the ChangeSet to COMMITTED and returns it; provenance.integration.method says how containment was shown (ancestor or content). warnings may hint that added lines seem missing (dropped_lines) or that the commit names another intent (intent_trailer_mismatch): look before acting on one. Foremerge itself never merges or pushes.",
             json!({
                 "changeset_id": { "type": "string", "minLength": 1, "description": "An ACCEPTED ChangeSet (chg_...)." },
-                "git_ref": { "type": "string", "minLength": 1, "description": "The landed commit, as a SHA or ref such as main, resolved in the ChangeSet's worktree." }
+                "git_ref": { "type": "string", "minLength": 1, "description": "The landed commit: a SHA or ref such as main, read in the ChangeSet's worktree." }
             }),
             &["changeset_id", "git_ref"],
             false,
@@ -4374,6 +4374,7 @@ mod tests {
             "CHECK_FAILED",
             "UNSATISFIED_DEPENDENCY",
             "TARGET_DIVERGED",
+            "NOT_LANDED",
             "RESOURCE_LIMIT",
             "ERROR",
         ] {

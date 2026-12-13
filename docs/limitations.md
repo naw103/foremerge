@@ -52,8 +52,9 @@ rules. Operators must use normal Git review and integration workflows.
 
 The integration commit recorded by `record_commit` is caller-attested. Foremerge
 verifies that the recorded commit contains the pinned accepted commit, in its
-ancestry or, after a squash or rebase merge, by content; it does not verify that
-integration actually reached any particular branch or remote. Content cannot
+ancestry or, after a squash or rebase merge, by content, and that some branch or
+tag other than the work's own holds it; it does not verify that integration
+actually reached any particular branch or remote. Content cannot
 tell where a change came from, so a commit that makes exactly the candidate's
 changes by another route is accepted as its landing. Because ancestry is reflexive, a fast-forward integration
 legitimately records `integration_commit == accepted_commit`, and a dishonest or
