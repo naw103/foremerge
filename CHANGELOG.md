@@ -37,6 +37,13 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Added
 
+- Foremerge reports when one agent changes something another agent's code relies
+  on, which Git merges cleanly and leaves broken. A scope can be declared with the
+  new operation `use`, and a rename, removal or change of it by another plan is
+  then a finding before any code exists. For plans that do not declare it, the
+  names other plans change are looked up in the code agents publish, as a `MEDIUM`
+  [`changed_dependency`](docs/conflict-detection.md#fm-c006-changed-dependency)
+  finding that names the line and the branch to build on.
 - JSON Schemas for the event log, the stored records, and the input and result
   of every MCP tool, under [`docs/schemas/v1`](docs/schemas/v1). They are
   generated from the code, and the tests hold every event and result to them.

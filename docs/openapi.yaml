@@ -810,7 +810,8 @@ components:
       description: >
         What an intent does to one scope. add, extend and modify preserve what
         other work depends on; replace, remove, rename and migrate do not.
-      enum: [add, extend, modify, replace, remove, rename, migrate]
+        use relies on the scope without changing it.
+      enum: [add, extend, modify, replace, remove, rename, migrate, use]
     ScopeClaim:
       type: object
       description: >

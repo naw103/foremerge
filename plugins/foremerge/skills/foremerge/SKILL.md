@@ -123,6 +123,7 @@ Pick the kind by what the key names:
 - `config` is a setting by its key, `env` an environment variable by its name (never its value), `test` a test by its name.
 - `symbol` is one code construct; `component` a larger unit by name; `domain` a feature area, never a ticket id; `infra` build, CI or deployment; `migration` an ordered data change.
 - The operation never goes in the key: `file:src/app.rs=modify`, not `file:src/app.rs:modify`.
+- Declare what your new code calls but does not change as `use`, for example `symbol:PaymentService::charge=use`. If another agent renames or changes it, Git merges both and the result is broken; with `use` you hear about it before you write code.
 
 Write a method as `symbol:Class::method`. `symbol:Class.method` is read the same way only when the method name starts with a lowercase letter or `_`; otherwise the dot reads as a namespace separator, so `symbol:Class.Method` matches as `symbol:method` and loses its class.
 

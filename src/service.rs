@@ -2,6 +2,7 @@ use crate::checks;
 use crate::cloud::{self, CloudEnqueueRequest, CloudMutationAttempt, RoutedMutationAttempt};
 use crate::conflict::{self, IntentCandidate};
 use crate::db::Store;
+use crate::engine::dependency::{AddedLine, changed_dependency_finding, uses_of_changed_names};
 use crate::engine::{
     MAX_COORDINATION_MESSAGE_IDS, conflict_resolution_proposal_digest, normalize_publish_scopes,
     plan_conflict_coordination, plan_conflict_lifecycle, plan_conflict_resolution,
@@ -399,6 +400,7 @@ impl Foremerge {
         request.depends_on = normalize_dependencies(request.depends_on);
         // Read before the store lock is taken, because it runs Git.
         let base_commit = self.publishing_head(&request.agent_id);
+        let written = self.code_in_open_work(&request.agent_id);
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
         let agent = agent_by_id(&tx, &request.agent_id)?;
@@ -524,6 +526,11 @@ impl Foremerge {
                 set_aside.insert(candidate.id.clone());
             }
         }
+        if repeat.is_none() {
+            let found = record_changed_dependencies(&tx, &intent, &agent, None, &written)?;
+            conflicts.extend(found.conflicts);
+            warnings.extend(found.warnings);
+        }
         if repeat.is_some() {
             conflicts = open_conflicts_for_intent(&tx, &intent.id)?
                 .ids
@@ -617,6 +624,51 @@ impl Foremerge {
             },
             enqueued,
         })
+    }
+
+    /// The code in every other agent's open, published ChangeSets, newest
+    /// first. Best effort: work whose commits cannot be read is left out, as a
+    /// missing finding must never stop a publish.
+    fn code_in_open_work(&self, agent_id: &str) -> Vec<WrittenCode> {
+        /// Enough for any team on one machine, and a bound on the Git calls.
+        const MOST_CHANGESETS: i64 = 40;
+        let read = || -> Result<(String, Vec<(String, String)>)> {
+            let conn = self.store.lock()?;
+            let worktree = agent_by_id(&conn, agent_id)?
+                .worktree
+                .ok_or_else(|| anyhow::anyhow!("agent has no worktree"))?;
+            let mut statement = conn.prepare(
+                "SELECT c.intent_id, c.provenance_json FROM changesets c
+                 JOIN intents i ON i.id = c.intent_id
+                 WHERE c.status IN ('PROVISIONAL', 'VALIDATED', 'ACCEPTED')
+                 AND i.status NOT IN ('COMMITTED', 'DISCARDED') AND i.agent_id <> ?1
+                 ORDER BY c.created_at DESC LIMIT ?2",
+            )?;
+            let rows = statement
+                .query_map(params![agent_id, MOST_CHANGESETS], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((worktree, rows))
+        };
+        let Ok((worktree, rows)) = read() else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|(intent_id, provenance)| {
+                let provenance: Value = serde_json::from_str(&provenance).ok()?;
+                let git = provenance.get("git")?;
+                let text = |name: &str| git.get(name)?.as_str().map(str::to_string);
+                let (base, candidate) = (text("base_ref")?, text("candidate")?);
+                let added =
+                    git::added_lines_with_places(&worktree, &base, Some(&candidate)).ok()?;
+                Some(WrittenCode {
+                    intent_id,
+                    branch: text("branch"),
+                    added,
+                })
+            })
+            .collect()
     }
 
     /// The publishing agent's worktree `HEAD`, recorded as a new intent's base
@@ -1750,6 +1802,21 @@ impl Foremerge {
             open_conflicts: None,
             warnings: Vec::new(),
         };
+        // Uncommitted work is still this ChangeSet's code, so a dirty worktree
+        // is compared as it stands.
+        let added = changeset
+            .base_ref
+            .as_deref()
+            .and_then(|base| {
+                let commit = if snapshot.dirty {
+                    None
+                } else {
+                    candidate.as_deref()
+                };
+                git::added_lines_with_places(&worktree, base, commit).ok()
+            })
+            .unwrap_or_default();
+        let written = self.code_in_open_work(&agent.id);
         Ok(PreparedChangeSet {
             agent,
             intent,
@@ -1757,6 +1824,8 @@ impl Foremerge {
             worktree,
             common_dir: snapshot.common_dir,
             now,
+            added,
+            written,
         })
     }
 
@@ -1773,6 +1842,8 @@ impl Foremerge {
             worktree,
             common_dir,
             now,
+            added,
+            written,
         } = prepared;
         let mut conn = self.store.lock()?;
         let tx = Store::immediate_tx(&mut conn)?;
@@ -1967,6 +2038,9 @@ impl Foremerge {
             Some(&agent.id),
             &serde_json::to_value(&changeset)?,
         )?;
+        let dependencies =
+            record_changed_dependencies(&tx, &fresh_intent, &agent, Some(&added), &written)?;
+        changeset.warnings = dependencies.warnings;
         // Populate the conflict snapshot after the stored record and event
         // were serialized: it is response-only visibility for the publisher,
         // covering conflicts other agents created since this intent published.
@@ -4568,6 +4642,25 @@ struct PreparedChangeSet {
     worktree: PathBuf,
     common_dir: PathBuf,
     now: String,
+    /// The lines this ChangeSet adds.
+    added: Vec<AddedLine>,
+    /// The code other open work has published so far.
+    written: Vec<WrittenCode>,
+}
+
+/// The lines another intent's current ChangeSet adds, and the branch they are
+/// on, read before a write takes the lock because reading them runs Git.
+struct WrittenCode {
+    intent_id: String,
+    branch: Option<String>,
+    added: Vec<AddedLine>,
+}
+
+/// What [`record_changed_dependencies`] stored, and what to tell the caller.
+#[derive(Default)]
+struct ChangedDependencies {
+    conflicts: Vec<Conflict>,
+    warnings: Vec<String>,
 }
 
 /// ChangeSet statuses whose candidate can be validated as half of a pair:
@@ -5480,6 +5573,86 @@ fn proceeded_warning(action: &str, findings: &[UnassessedFinding]) -> String {
     format!(
         "{went_ahead} past {count} open {noun} this intent has not assessed: {listed}. This is recorded as an {PROCEEDED_PAST_FINDINGS_EVENT} event and listed in status until each related intent is assessed: call record_assessment for each to record what you decided.{gate}"
     )
+}
+
+/// Record where one side's code uses a name the other side's plan changes,
+/// between `intent` and every other live intent.
+///
+/// `added` is the code `intent` itself is publishing, `None` while it is only
+/// a plan. `written` is the code other open work already has. Findings are
+/// MEDIUM, so like any other finding below HIGH they are not recorded against
+/// stopped work, nor between one agent's intents on one task.
+fn record_changed_dependencies(
+    tx: &Transaction<'_>,
+    intent: &Intent,
+    agent: &Agent,
+    added: Option<&[AddedLine]>,
+    written: &[WrittenCode],
+) -> Result<ChangedDependencies> {
+    let mut result = ChangedDependencies::default();
+    let own = IntentCandidate {
+        id: intent.id.clone(),
+        summary: intent.summary.clone(),
+        scopes: intent.scopes.clone(),
+    };
+    for other in active_candidates(tx, Some(&intent.id))? {
+        let theirs = written.iter().find(|work| work.intent_id == other.id);
+        let mut pairs = Vec::new();
+        if let Some(added) = added {
+            for used in uses_of_changed_names(&other.scopes, &own.scopes, added) {
+                pairs.push((&other, &own, used));
+            }
+        }
+        if let Some(theirs) = theirs {
+            for used in uses_of_changed_names(&own.scopes, &other.scopes, &theirs.added) {
+                pairs.push((&own, &other, used));
+            }
+        }
+        if pairs.is_empty()
+            || same_agent_and_task(tx, &other.id, &agent.id, &intent.task_id)?
+            || owner_stopped_since(tx, &other.id)?.is_some()
+        {
+            continue;
+        }
+        let owner = agent_by_id(tx, &intent_by_id(tx, &other.id)?.agent_id)?;
+        for (changer, user, used) in pairs {
+            let finding = changed_dependency_finding(changer, user, &used);
+            let stored =
+                persist_conflict(tx, &conflict::materialize_finding(finding), Some(&agent.id))?;
+            if stored.previously_settled {
+                continue;
+            }
+            let (operation, name) = (used.change.operation.as_str(), &used.name);
+            let place = format!("{}:{}", used.seen.file, used.seen.line);
+            let their_branch = theirs.and_then(|work| work.branch.as_deref());
+            let what = if changer.id == intent.id {
+                format!(
+                    "{id} ({agent}) already uses `{name}` at {place}, and this work will {operation} it",
+                    id = other.id,
+                    agent = owner.name,
+                )
+            } else {
+                format!(
+                    "this work uses `{name}` at {place}, and {id} ({agent}) will {operation} it: {summary}",
+                    id = other.id,
+                    agent = owner.name,
+                    summary = other.summary,
+                )
+            };
+            let next = match their_branch {
+                Some(branch) => format!(
+                    "Their code is on branch `{branch}` and not merged yet. Merge that branch into yours and make both work together before you finish, or agree on another order with coordinate_with_agent"
+                ),
+                None => "They have not published code yet. Agree with coordinate_with_agent who adapts, and check again before you finish".to_string(),
+            };
+            result.warnings.push(format!(
+                "{what}. The two can merge cleanly and still break. {next}. Conflict {}.",
+                stored.id
+            ));
+            result.conflicts.push(stored);
+        }
+    }
+    Ok(result)
 }
 
 /// Every intent new work is compared against: all but COMMITTED and DISCARDED.

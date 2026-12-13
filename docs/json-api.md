@@ -164,7 +164,8 @@ The response envelope contains:
 
 Each declared scope carries the operation the intent performs on it: `add`,
 `extend` or `modify`, which preserve what other work depends on, or `replace`,
-`remove`, `rename` or `migrate`, which do not.
+`remove`, `rename` or `migrate`, which do not, or `use`, which relies on the scope
+without changing it.
 
 The response envelope contains:
 

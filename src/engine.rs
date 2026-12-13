@@ -4,6 +4,7 @@
 
 pub mod conflict;
 pub mod conflict_lifecycle;
+pub mod dependency;
 pub mod publish_intent;
 
 pub use conflict::ConflictFinding;

@@ -406,6 +406,47 @@ score: 0.88
 
 The new claim is still created. This is the concrete meaning of “soft claim”.
 
+### What a plan relies on
+
+A plan can declare `use` on something its code calls, imports or reads and does
+not change. It meets another plan only when that plan changes the same scope:
+
+| The other operation | Finding |
+| --- | --- |
+| `replace`, `remove`, `rename`, `migrate` | FM-C001, `HIGH` when [asserted](#what-foremerge-asserts-and-what-it-only-surfaces) |
+| `modify` | FM-C003, `MEDIUM` |
+| `add`, `extend`, `use` | None: what the plan relies on stays as it was |
+
+`use` scopes are compared by name and containment, never by alike wording, and a
+file that is only modified is not a changed dependency.
+
+### FM-C006: changed dependency
+
+One plan renames a function and another writes a new caller of it. Their scopes
+do not overlap and Git merges both cleanly, yet the result is broken. When the
+second plan did not declare `use`, Foremerge looks for the changed name in the
+code. It compares `symbol` and `env` scopes whose operation is `modify`,
+`replace`, `remove`, `rename` or `migrate` with the lines other open work adds:
+
+- when a plan is published, with the ChangeSets other agents have published and
+  nobody has merged; and
+- when a ChangeSet is published, in both directions.
+
+```text
+kind: changed_dependency
+severity: MEDIUM
+```
+
+The evidence carries the file, the line and its text. The response also says in
+`warnings` which plan is involved and, when its code is published, which branch
+to merge before finishing.
+
+This is a text search, not a call graph, so it is never asserted. Documentation,
+comments, and files that define the same name themselves are left out. A short
+ordinary name such as `first` or `ceil` counts only when its module or class
+appears in the same file's added lines, and a scope both plans declare is left to
+the rules above.
+
 ## Headline example
 
 Agent A publishes:
@@ -625,7 +666,9 @@ instead: named, with both sides, for as long as it lasts.
 - Scope hierarchy goes no further than a class containing its members and a
   directory its files. A file does not contain its symbols, and
   `domain:payments` does not automatically imply every payment symbol.
-- Dependency edges and schema compatibility are not yet evaluated by rules.
+- What code depends on is known only from `use` scopes and from names seen in added
+  lines ([FM-C006](#fm-c006-changed-dependency)). A call through an alias, a string
+  or another function is not found. Schema compatibility is not evaluated.
 - File overlap and AST ownership are not conflict signals in this release.
 - Prose inference, used only by CLI callers who omit the `=OPERATION` suffix
   on `--scope`, remains English-only and misses phrasings outside its lexicon.

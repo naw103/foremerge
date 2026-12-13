@@ -426,6 +426,70 @@ pub fn diff_patch_hash(worktree: impl AsRef<Path>, base: &str, commit: &str) -> 
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// The lines `git diff <base> [<commit>]` adds, with their place in the new
+/// file. Without a commit the worktree's tracked files are compared. Bounded:
+/// a very large diff is read only as far as the capture limit.
+pub fn added_lines_with_places(
+    worktree: impl AsRef<Path>,
+    base: &str,
+    commit: Option<&str>,
+) -> Result<Vec<crate::engine::dependency::AddedLine>> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-prefix",
+        "--no-renames",
+        "--unified=0",
+        base,
+    ];
+    args.extend(commit);
+    let output = git_output_bytes_limited(worktree.as_ref(), &args)?;
+    Ok(parse_added_lines(&String::from_utf8_lossy(&output.bytes)))
+}
+
+fn parse_added_lines(diff: &str) -> Vec<crate::engine::dependency::AddedLine> {
+    let mut found = Vec::new();
+    let mut file: Option<String> = None;
+    let mut next = 0_u64;
+    // Lines still owed by the current hunk. Counting them is what tells an
+    // added line that happens to start with `++ ` from a file header.
+    let (mut removed, mut added) = (0_u64, 0_u64);
+    for line in diff.lines() {
+        if removed > 0 && line.starts_with('-') {
+            removed -= 1;
+        } else if added > 0 && line.starts_with('+') {
+            if let Some(file) = &file {
+                found.push(crate::engine::dependency::AddedLine {
+                    file: file.clone(),
+                    line: next,
+                    text: line[1..].to_string(),
+                });
+            }
+            added -= 1;
+            next += 1;
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            file = (path != "/dev/null").then(|| path.trim_end_matches('\t').to_string());
+        } else if let Some(header) = line.strip_prefix("@@ -") {
+            let range = |text: &str| -> Option<(u64, u64)> {
+                let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+                Some((start.parse().ok()?, count.parse().ok()?))
+            };
+            let mut parts = header.split_whitespace();
+            let old = parts.next().and_then(range);
+            let new = parts
+                .next()
+                .and_then(|part| part.strip_prefix('+'))
+                .and_then(range);
+            if let (Some((_, old_count)), Some((start, new_count))) = (old, new) {
+                (removed, added, next) = (old_count, new_count, start);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(unix)]
 fn open_untracked_file(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -2902,6 +2966,23 @@ mod added_line_tests {
         git(root, &["add", "-A"]);
         git(root, &["commit", "-qm", "change", "--allow-empty"]);
         git_output(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn added_lines_carry_their_place_and_are_not_confused_with_headers() {
+        let diff = "diff --git a.py a.py\n--- a.py\n+++ a.py\n@@ -1,2 +1,2 @@ def x\n-old\n--- gone\n+new\n+++ kept\n@@ -9,0 +10 @@\n+last\ndiff --git b.py b.py\n--- b.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n";
+        let places: Vec<_> = parse_added_lines(diff)
+            .into_iter()
+            .map(|line| (line.file, line.line, line.text))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("a.py".to_string(), 1, "new".to_string()),
+                ("a.py".to_string(), 2, "++ kept".to_string()),
+                ("a.py".to_string(), 10, "last".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -810,6 +810,19 @@ impl DeclaredOverlap {
         }
     }
 
+    /// The changing side and the relying side, when one intent only uses what
+    /// the other changes.
+    fn reliance(&self) -> Option<(&ScopeClaim, &ScopeClaim)> {
+        match (
+            self.source.operation.changes(),
+            self.target.operation.changes(),
+        ) {
+            (true, false) => Some((&self.source, &self.target)),
+            (false, true) => Some((&self.target, &self.source)),
+            _ => None,
+        }
+    }
+
     fn keys_differ(&self) -> bool {
         !self
             .source
@@ -870,6 +883,7 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
     let mut found: Vec<DeclaredOverlap> = Vec::new();
     for first in left {
         for second in right {
+            let relies = !first.operation.changes() || !second.operation.changes();
             let mut containment = None;
             let (score, reason, exact) = if first.scope.precise() == second.scope.precise() {
                 (1.0, "the same semantic scope", true)
@@ -900,6 +914,12 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
                         false,
                     ),
                 }
+            } else if relies {
+                // What a plan relies on is compared by name only. A key that
+                // merely reads alike names something else, and plans rely on
+                // far more than they change, so guessing here would bury the
+                // one dependency that matters.
+                continue;
             } else {
                 let similarity = token_similarity(&first.scope, &second.scope);
                 if similarity < 0.66 {
@@ -914,6 +934,14 @@ pub fn declared_overlaps(left: &[ScopeClaim], right: &[ScopeClaim]) -> Vec<Decla
             let Some(interaction) = Interaction::classify(first.operation, second.operation) else {
                 continue;
             };
+            if relies
+                && interaction == Interaction::SharedContract
+                && first.scope.kind.eq_ignore_ascii_case("file")
+            {
+                // A changed file is not a changed dependency: most edits leave
+                // what its users need alone. Moving or deleting it does not.
+                continue;
+            }
             let declared = !first.inferred && !second.inferred;
             // Only an exact scope match between two declared operations is a
             // fact this detector may state on its own authority, plus the one
@@ -974,6 +1002,12 @@ fn suggestion_for(
             );
         }
     }
+    if let Some((change, _)) = overlap.reliance() {
+        return format!(
+            "Agree what `{}` will look like afterwards, then build the dependent work on that version: merge or rebase onto the changing branch before finishing, or wait until it lands. This is a heuristic suggestion, not an automatic design decision.",
+            change.scope.key
+        );
+    }
     match overlap.interaction {
         Interaction::DestructiveVsAdditive => {
             if let Some(migration) = overlap.migration_scope() {
@@ -1009,6 +1043,15 @@ fn suggestion_for(
 }
 
 fn explain(overlap: &DeclaredOverlap) -> String {
+    if let Some((change, used)) = overlap.reliance() {
+        return format!(
+            "One intent will {} `{}` while the other relies on `{}` as it is today ({}).",
+            change.operation.as_str(),
+            change.scope.key,
+            used.scope.key,
+            overlap.reason,
+        );
+    }
     if let Some((container, inner)) = overlap.nested() {
         let consequence = match overlap.interaction {
             Interaction::DestructiveVsAdditive => {
@@ -2331,6 +2374,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn relying_on_what_another_plan_changes_is_found_before_any_code() {
+        let uses = candidate(
+            "a",
+            "Add a report module",
+            vec![
+                claim("file:pkg/report.py", Operation::Add),
+                claim("symbol:strutils::cardinalize", Operation::Use),
+            ],
+        );
+        for (operation, severity, kind) in [
+            (Operation::Rename, "HIGH", "destructive_vs_additive"),
+            (Operation::Remove, "HIGH", "destructive_vs_additive"),
+            (Operation::Replace, "HIGH", "destructive_vs_additive"),
+            (Operation::Migrate, "HIGH", "destructive_vs_additive"),
+            (Operation::Modify, "MEDIUM", "shared_contract"),
+        ] {
+            let changes = candidate(
+                "b",
+                "Tidy the string helpers",
+                vec![claim("symbol:strutils::cardinalize", operation)],
+            );
+            for conflicts in [detect_pair(&uses, &changes), detect_pair(&changes, &uses)] {
+                assert_eq!(conflicts.len(), 1, "{operation:?}");
+                assert_eq!(conflicts[0].severity, severity);
+                assert_eq!(conflicts[0].kind, kind);
+                assert!(conflicts[0].explanation.contains("relies on"));
+                assert!(conflicts[0].suggestion.contains("changing branch"));
+            }
+        }
+    }
+
+    #[test]
+    fn relying_on_something_nobody_changes_is_not_a_finding() {
+        let uses = |scope: &str| candidate("a", "Add a report", vec![claim(scope, Operation::Use)]);
+        for other in [
+            claim("symbol:strutils::cardinalize", Operation::Use),
+            claim("symbol:strutils::cardinalize", Operation::Add),
+            claim("symbol:strutils::cardinalize", Operation::Extend),
+            // Close in wording, but another name.
+            claim("symbol:strutils::cardinalize_all", Operation::Remove),
+            claim("symbol:cardinalize_strutils", Operation::Remove),
+        ] {
+            let other = candidate("b", "Other work", vec![other]);
+            assert!(detect_pair(&uses("symbol:strutils::cardinalize"), &other).is_empty());
+        }
+        // An edited file is not a changed dependency; a deleted one is.
+        let edit = candidate(
+            "b",
+            "Other",
+            vec![claim("file:src/a.py", Operation::Modify)],
+        );
+        let delete = candidate(
+            "b",
+            "Other",
+            vec![claim("file:src/a.py", Operation::Remove)],
+        );
+        assert!(detect_pair(&uses("file:src/a.py"), &edit).is_empty());
+        assert_eq!(
+            detect_pair(&uses("file:src/a.py"), &delete)[0].severity,
+            "HIGH"
+        );
+    }
+
     /// Containment never rates a pair above what the same two declared
     /// operations on one identical scope would get.
     #[test]
@@ -2350,6 +2457,19 @@ mod tests {
                         &candidate("a", "first", vec![claim(inner, container_operation)]),
                         &candidate("b", "second", vec![claim(inner, inner_operation)]),
                     );
+                    if identical.is_empty() {
+                        assert!(nested.is_empty());
+                        continue;
+                    }
+                    if nested.is_empty() {
+                        // A file that only changes is no finding for work
+                        // that relies on its directory, or the reverse.
+                        assert!(
+                            !container_operation.changes() || !inner_operation.changes(),
+                            "{container_operation:?} {container} against {inner_operation:?}"
+                        );
+                        continue;
+                    }
                     assert_eq!(nested[0].kind, identical[0].kind);
                     assert!(
                         rank(&nested[0].severity) <= rank(&identical[0].severity),
@@ -2382,7 +2502,15 @@ mod tests {
                         &candidate("a", "first plan", vec![claim(value, first)]),
                         &candidate("b", "other plan", vec![claim(value, second)]),
                     );
-                    let interaction = Interaction::classify(first, second).unwrap();
+                    let relies = !first.changes() || !second.changes();
+                    let Some(interaction) = Interaction::classify(first, second).filter(|kind| {
+                        !(relies
+                            && *kind == Interaction::SharedContract
+                            && value.starts_with("file:"))
+                    }) else {
+                        assert!(relies && conflicts.is_empty(), "{first:?} {second:?}");
+                        continue;
+                    };
                     assert_eq!(conflicts[0].kind, interaction.as_str());
                     assert_eq!(conflicts[0].severity, interaction.severity());
                     assert_eq!(conflicts[0].evidence["asserted"], true);
