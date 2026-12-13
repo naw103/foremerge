@@ -2689,9 +2689,11 @@ impl Foremerge {
     ) -> Result<ChangeSet> {
         let changeset;
         let worktree;
+        let unmerged;
         {
             let conn = self.store.lock()?;
             changeset = changeset_by_id(&conn, changeset_id)?;
+            unmerged = branches_of_open_work(&conn, &changeset.intent_id)?;
             require_state(&changeset.status, &["ACCEPTED"], "record commit")?;
             let intent_status: String = conn.query_row(
                 "SELECT status FROM intents WHERE id = ?1",
@@ -2749,10 +2751,16 @@ impl Foremerge {
                 ),
             }
         };
+        let own: Vec<String> = changeset.provenance["git"]["branch"]
+            .as_str()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
         integration.own_branch = require_landed(
             &worktree,
             &commit,
-            changeset.provenance["git"]["branch"].as_str(),
+            &own,
+            &unmerged,
             allow_own_branch,
             "Nothing else is needed now: the work is accepted, and other agents keep seeing it until it is merged. Do not discard it, which would hide it from them. After the merge, call record_commit with the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
         )?;
@@ -2919,6 +2927,8 @@ impl Foremerge {
         let candidate;
         let git_dir;
         let registered_branch;
+        let registered_worktree;
+        let unmerged;
         {
             let conn = self.store.lock()?;
             let intent = intent_by_id(&conn, intent_id)?;
@@ -2943,6 +2953,8 @@ impl Foremerge {
                 .as_ref()
                 .and_then(|candidate| candidate.worktree.clone());
             registered_branch = agent.git_branch;
+            registered_worktree = agent.worktree.clone();
+            unmerged = branches_of_open_work(&conn, intent_id)?;
             git_dir = directory_to_check_landing_in(
                 &conn,
                 &[published_from, agent.worktree],
@@ -2996,16 +3008,25 @@ impl Foremerge {
                 }
             }
         };
-        // Without a ChangeSet the branch the agent registered on is the best
-        // record of where the work was done.
-        let own_branch = match candidate.as_ref() {
-            Some(candidate) => candidate.branch.as_deref(),
-            None => registered_branch.as_deref(),
+        // Without a ChangeSet nothing records where the work was done, so both
+        // the branch the agent registered on and the one its worktree has
+        // checked out now are its own.
+        let own: Vec<String> = match candidate.as_ref() {
+            Some(candidate) => candidate.branch.iter().cloned().collect(),
+            None => registered_branch
+                .into_iter()
+                .chain(
+                    registered_worktree
+                        .and_then(|worktree| git::discover(worktree).ok())
+                        .and_then(|repo| repo.branch),
+                )
+                .collect(),
         };
         let allowed_branch = require_landed(
             &git_dir,
             &landed_commit,
-            own_branch,
+            &own,
+            &unmerged,
             allow_own_branch,
             "Leave the intent open and call mark_waiting with a reason that says what it waits for, so that other agents keep seeing the work; discarding it would hide it from them. Close it after the merge, naming the branch it was merged into. If this branch is itself where the work was meant to land, a person has to record that from the command line",
         )?;
@@ -6491,29 +6512,50 @@ fn directory_to_check_landing_in(
     Ok(Some(git::directory_for_commits(&common_dir)))
 }
 
-/// Refuse to call work landed while only the branch it was done on holds the
-/// commit. `next` says what the caller should do instead.
+/// Refuse to call work landed while only branches that hold unmerged work hold
+/// the commit. `next` says what the caller should do instead.
 ///
-/// Returns that branch when `allow_own_branch` let it through, for the record.
+/// Returns those branches when `allow_own_branch` let it through, for the
+/// record.
 fn require_landed(
     worktree: &Path,
     commit: &str,
-    own_branch: Option<&str>,
+    own: &[String],
+    unmerged: &[String],
     allow_own_branch: bool,
     next: &str,
 ) -> Result<Option<String>> {
-    match (git::commit_reach(worktree, commit, own_branch)?, own_branch) {
-        (git::CommitReach::OwnBranchOnly, Some(branch)) if allow_own_branch => {
-            Ok(Some(branch.to_string()))
-        }
-        (git::CommitReach::OwnBranchOnly, Some(branch)) => bail!(
-            "NOT_LANDED: commit {commit} is only on '{branch}', the branch this work was done on, so it is finished but not merged. {next}. If it was already merged on a server, run `git fetch` first"
+    match git::commit_reach(worktree, commit, own, unmerged)? {
+        git::CommitReach::Unmerged(branches) if allow_own_branch => Ok(Some(branches.join(", "))),
+        git::CommitReach::Unmerged(branches) => bail!(
+            "NOT_LANDED: commit {commit} is only on {}, which hold{} work that is not merged, so it has not landed. {next}. If it was already merged on a server, run `git fetch` first",
+            branches
+                .iter()
+                .map(|branch| format!("'{branch}'"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if branches.len() == 1 { "s" } else { "" },
         ),
-        (git::CommitReach::Unreachable, _) => bail!(
+        git::CommitReach::Unreachable => bail!(
             "NOT_LANDED: no branch or tag holds commit {commit}, so it has not landed anywhere. {next}. If it was already merged on a server, run `git fetch` first"
         ),
-        _ => Ok(None),
+        git::CommitReach::Landed => Ok(None),
     }
+}
+
+/// The branches other open work published its current ChangeSets from. A
+/// commit on one of them is in somebody's unmerged work, not landed.
+fn branches_of_open_work(conn: &Connection, except_intent: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT json_extract(c.provenance_json, '$.git.branch') FROM changesets c
+         JOIN intents i ON i.id = c.intent_id
+         WHERE c.status <> 'SUPERSEDED' AND i.status NOT IN ('COMMITTED', 'DISCARDED')
+         AND i.id <> ?1 AND json_extract(c.provenance_json, '$.git.branch') IS NOT NULL",
+    )?;
+    let branches = statement
+        .query_map([except_intent], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(branches)
 }
 
 fn bind_repository(tx: &Transaction<'_>, common_dir: &std::path::Path) -> Result<()> {

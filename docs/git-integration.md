@@ -325,18 +325,23 @@ containment alone would let an agent record its own unmerged branch as the
 landing. Landed work is finished: no later plan is compared with it. An agent
 that started afterwards would hear nothing about work it is about to collide
 with. So once containment is settled, `record_commit`, and `discard_work` with
-`landed_ref`, refuse with `NOT_LANDED` when:
+`landed_ref`, refuse with `NOT_LANDED` when every branch that holds the commit
+holds unmerged work, or nothing holds it at all. Branches that hold unmerged
+work are:
 
-- only the branch the work was done on holds the commit, or that branch's copy
-  on a remote. The branch is the one the ChangeSet was published from, or, for
-  work that published none, the one its agent registered on;
-- no branch, remote branch or tag holds the commit.
+- the branch the work was done on, locally or on a remote. That is the branch
+  the ChangeSet was published from, or, for work that published none, both the
+  branch its agent registered on and the one its worktree has checked out;
+- the branches other open work published its ChangeSets from, so that work
+  another agent merged into its own branch has not landed either;
+- pull or merge request refs fetched from a remote (`pr/`, `pull/`,
+  `merge-requests/`).
 
-Any other branch or tag that holds the commit is enough, whichever it is. Work
-done directly on the main line has landed once it is committed. The main line
-is a remote's default branch, a branch named `main`, `master`, `trunk` or
-`develop`, or the only branch there is. Work published from a detached HEAD has
-no branch of its own, so any branch or tag that holds it counts.
+A tag counts as a landing, and so does any other branch. The main line always
+counts, even when the work was done on it, so work committed straight to it has
+landed: the main line is a remote's default branch, a branch named `main`,
+`master`, `trunk` or `develop`, or, in a repository with no remote, its only
+branch. Work published from a detached HEAD has no branch of its own.
 
 A refusal changes nothing. Accepted work stays `ACCEPTED` and needs no further
 call until it is merged. For other work, call `mark_waiting`. Both stay visible
@@ -350,8 +355,8 @@ JSON API do not offer that. Where there is a ChangeSet, the branch is kept in
 the evidence as `integration.own_branch`.
 
 The check has limits. It compares branch names, so a copy of the branch under
-another name, or another agent's branch that merged this one, counts as a
-landing.
+another name counts as a landing, and so does another agent's branch that merged
+this one before that agent published a ChangeSet from it.
 
 ## After the record: dropped lines and intent trailers
 

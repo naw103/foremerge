@@ -17329,6 +17329,165 @@ fn work_done_directly_on_a_long_lived_branch_can_be_recorded() {
     assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
 }
 
+/// Found in review. Work that published no ChangeSet is checked against the
+/// branch its agent registered on and the one its worktree has now: an agent
+/// that registered on the main line and then switched to a topic branch has
+/// not landed by committing there.
+#[test]
+fn an_agent_that_switched_branches_after_registering_has_not_landed() {
+    let repo = create_repo();
+    let root = &repo.root;
+    git(root, ["branch", "--move", "trunk"]);
+    let agent = register_test_agent(root, "switcher");
+    let intent = publish_test_intent(root, &agent, "typo", "Fix a typo", "file:README.md=modify");
+    git(root, ["switch", "--quiet", "-c", "topic"]);
+    fs::write(root.join("README.md"), "# fixed\n").expect("write");
+    git(root, ["commit", "--quiet", "-am", "Fix the typo"]);
+    assert_refused(
+        &try_closing_as_landed(root, &agent, &intent, "HEAD"),
+        "NOT_LANDED",
+    );
+    git(root, ["switch", "--quiet", "trunk"]);
+    git(root, ["merge", "--quiet", "--ff-only", "topic"]);
+    let closed = parse_cli_json(&try_closing_as_landed(root, &agent, &intent, "trunk"));
+    assert_eq!(closed["data"]["status"], "DISCARDED", "{closed}");
+}
+
+/// Found in review: which names count as a landing. A pull request ref and a
+/// single-branch clone of the work's own branch do not; a remote branch whose
+/// name only ends like the work's branch is another branch and does; so does
+/// another agent's branch only once that work is merged.
+#[test]
+fn only_branches_without_unmerged_work_count_as_a_landing() {
+    let topic_commit = |repo: &RepoFixture, worktree: &Path| -> String {
+        let _ = repo;
+        git(worktree, ["rev-parse", "HEAD"])
+    };
+    let push = |repo: &RepoFixture, refspecs: &[&str]| {
+        let hub = repo.temp.path().join("hub.git");
+        if !hub.exists() {
+            git(
+                &repo.root,
+                ["init", "--quiet", "--bare", hub.to_str().unwrap()],
+            );
+            git(
+                &repo.root,
+                ["remote", "add", "origin", hub.to_str().unwrap()],
+            );
+        }
+        let mut args = vec!["push", "--quiet", "origin"];
+        args.extend_from_slice(refspecs);
+        git(&repo.root, args);
+        git(
+            &repo.root,
+            [
+                "fetch",
+                "--quiet",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+    };
+
+    // A pull request ref fetched from the remote.
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    let commit = topic_commit(&repo, &worktree);
+    push(&repo, &["trunk", &format!("{commit}:refs/heads/pr/12")]);
+    assert_refused(
+        &record_landing(&worktree, &changeset, "origin/pr/12"),
+        "NOT_LANDED",
+    );
+
+    // A remote branch that ends in the work's branch name is another branch.
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    let commit = topic_commit(&repo, &worktree);
+    push(
+        &repo,
+        &["trunk", &format!("{commit}:refs/heads/release/topic")],
+    );
+    let recorded = parse_cli_json(&record_landing(
+        &worktree,
+        &changeset,
+        "origin/release/topic",
+    ));
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+
+    // A clone of only the work's own branch.
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    push(&repo, &["trunk", "topic"]);
+    let clone = repo.temp.path().join("single");
+    git(
+        repo.temp.path(),
+        [
+            "clone",
+            "--quiet",
+            "--single-branch",
+            "-b",
+            "topic",
+            repo.temp.path().join("hub.git").to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(&clone, ["config", "user.name", "Foremerge Test"]);
+    git(
+        &clone,
+        ["config", "user.email", "foremerge-test@example.invalid"],
+    );
+    let (agent, intent) = create_active_test_work(&clone, "cloned", "cloned");
+    fs::write(clone.join("more.txt"), "more\n").expect("write");
+    git(&clone, ["add", "more.txt"]);
+    git(&clone, ["commit", "--quiet", "-m", "More work"]);
+    publish_test_revision(&clone, &agent, &intent, "More work");
+    assert_refused(
+        &try_closing_as_landed(&clone, &agent, &intent, "HEAD"),
+        "NOT_LANDED",
+    );
+    let _ = (worktree, changeset);
+
+    // Another agent merges the first one's branch into its own, as the skill
+    // tells it to when the work depends on it. That is still unmerged work.
+    let (repo, worktree, _, _, changeset) = accepted_unmerged_topic();
+    let second = repo.temp.path().join("second");
+    git(
+        &repo.root,
+        [
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "second",
+            second.to_str().unwrap(),
+            "trunk",
+        ],
+    );
+    git(
+        &second,
+        [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Build on topic",
+            "topic",
+        ],
+    );
+    let (agent, intent) = create_active_test_work(&second, "second", "second");
+    publish_test_revision(&second, &agent, &intent, "Built on the topic");
+    let message = assert_refused(
+        &record_landing(&worktree, &changeset, "second"),
+        "NOT_LANDED",
+    );
+    assert!(message.contains("'second'"), "{message}");
+    let topic = git(&worktree, ["rev-parse", "HEAD"]);
+    assert_refused(&record_landing(&worktree, &changeset, &topic), "NOT_LANDED");
+    git(
+        &repo.root,
+        ["merge", "--quiet", "--no-ff", "-m", "Land both", "second"],
+    );
+    let recorded = parse_cli_json(&record_landing(&worktree, &changeset, "trunk"));
+    assert_eq!(recorded["data"]["status"], "COMMITTED", "{recorded}");
+}
+
 /// `record_commit` has the same reason to outlive the worktree, with the
 /// repository laid out both ways: beside a checkout, and bare.
 #[test]
