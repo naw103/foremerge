@@ -642,92 +642,118 @@ pub fn is_ancestor(worktree: impl AsRef<Path>, ancestor: &str, descendant: &str)
     }
 }
 
-/// Where a commit can be found, seen from the branch the work was done on.
+/// Where a commit can be found, seen from the work it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitReach {
-    /// A branch or tag other than the work's own holds it, or the work was
-    /// done on the repository's main line.
+    /// A tag, the main line, or a branch that holds no unmerged work.
     Landed,
-    /// Only the branch the work was done on holds it, or that branch's copy on
-    /// a remote.
-    OwnBranchOnly,
+    /// Only branches that hold unmerged work hold it: the branch the work was
+    /// done on, other open work's branches, or fetched pull request refs. They
+    /// are listed by name.
+    Unmerged(Vec<String>),
     /// No branch, remote branch or tag holds it.
     Unreachable,
 }
 
-/// Branch names taken for a repository's main line when no remote says which
-/// branch is its default.
+/// Branch names taken for a repository's main line, beside any remote's
+/// default branch.
 const MAIN_LINE_BRANCHES: [&str; 4] = ["main", "master", "trunk", "develop"];
 
-/// Whether a commit got further than the branch the work was done on.
+/// Where a remote keeps the refs of pull or merge requests, when it is
+/// configured to fetch them.
+const REVIEW_REF_PREFIXES: [&str; 3] = ["pr/", "pull/", "merge-requests/"];
+
+/// Whether a commit got further than branches that hold unmerged work.
 ///
 /// Every commit on a branch contains the work committed there, so containment
-/// alone reads a finished, unmerged branch as landed. `own_branch` is the
-/// branch the work was published from, or `None` when that is not known, as on
-/// a detached HEAD; then any branch or tag is enough.
-///
-/// Work done directly on the main line has landed once it is committed. The
-/// main line is a remote's default branch, a conventional name, or the only
-/// branch there is.
+/// alone reads a finished, unmerged branch as landed. `own` are the branches
+/// the work was done on, and `unmerged` the branches other open work was
+/// published from. Neither counts as a landing, nor does a fetched pull
+/// request ref. A tag counts, and so does the main line: a remote's default
+/// branch or a conventional name, so that work done directly on it has landed
+/// once it is committed. In a repository with one branch and no remote, that
+/// branch is the main line.
 pub fn commit_reach(
     worktree: impl AsRef<Path>,
     commit: &str,
-    own_branch: Option<&str>,
+    own: &[String],
+    unmerged: &[String],
 ) -> Result<CommitReach> {
     let worktree = worktree.as_ref();
-    const BRANCHES: [&str; 2] = ["refs/heads", "refs/remotes"];
-    let format = "--format=%(refname) %(symref)";
-    let names = |args: &[&str]| -> Result<Vec<(String, String)>> {
-        Ok(git_output(worktree, args)?
+    let refs = |args: &[&str]| -> Result<Vec<(String, String)>> {
+        let mut command = vec!["for-each-ref", "--format=%(refname) %(symref)"];
+        command.extend_from_slice(args);
+        Ok(git_output(worktree, &command)?
             .lines()
             .map(|line| line.split_once(' ').unwrap_or((line, "")))
             .map(|(name, target)| (name.to_string(), target.trim().to_string()))
             .collect())
     };
-    let contains = format!("--contains={commit}");
-    // A remote's HEAD is another name for a branch listed beside it.
+    let remotes: Vec<String> = git_output(worktree, &["remote"])?
+        .lines()
+        .map(|name| format!("refs/remotes/{}/", name.trim()))
+        .collect();
+    // The branch a ref names, without its remote; `None` for a tag.
+    let branch = |name: &str| -> Option<String> {
+        if let Some(local) = name.strip_prefix("refs/heads/") {
+            return Some(local.to_string());
+        }
+        let remote = name.strip_prefix("refs/remotes/")?;
+        Some(
+            remotes
+                .iter()
+                .filter_map(|prefix| name.strip_prefix(prefix.as_str()))
+                // The longest remote name that fits, when one prefixes another.
+                .min_by_key(|rest| rest.len())
+                .unwrap_or(remote)
+                .to_string(),
+        )
+    };
+    let all = refs(&["refs/heads", "refs/remotes"])?;
     let is_alias =
         |name: &str, target: &str| name.starts_with("refs/remotes/") && !target.is_empty();
-    let holders: Vec<String> = names(&[
-        "for-each-ref",
-        format,
-        &contains,
-        BRANCHES[0],
-        BRANCHES[1],
-        "refs/tags",
-    ])?
-    .into_iter()
-    .filter(|(name, target)| !is_alias(name, target))
-    .map(|(name, _)| name)
-    .collect();
+    let mut main_line: Vec<String> = MAIN_LINE_BRANCHES
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    main_line.extend(
+        all.iter()
+            .filter(|(name, target)| is_alias(name, target))
+            .filter_map(|(_, target)| branch(target)),
+    );
+    let branches: Vec<&String> = all
+        .iter()
+        .filter(|(name, target)| !is_alias(name, target))
+        .map(|(name, _)| name)
+        .collect();
+    let only_branch = branches.len() == 1 && branches[0].starts_with("refs/heads/");
+    let contains = format!("--contains={commit}");
+    let holders: Vec<String> = refs(&[&contains, "refs/heads", "refs/remotes", "refs/tags"])?
+        .into_iter()
+        .filter(|(name, target)| !is_alias(name, target))
+        .map(|(name, _)| name)
+        .collect();
     if holders.is_empty() {
         return Ok(CommitReach::Unreachable);
     }
-    let Some(own_branch) = own_branch else {
-        return Ok(CommitReach::Landed);
-    };
-    let is_own = |name: &str| {
-        name.strip_prefix("refs/heads/") == Some(own_branch)
-            || name
-                .strip_prefix("refs/remotes/")
-                .and_then(|name| name.strip_suffix(own_branch))
-                .is_some_and(|remote| remote.ends_with('/'))
-    };
-    if holders.iter().any(|name| !is_own(name)) || MAIN_LINE_BRANCHES.contains(&own_branch) {
-        return Ok(CommitReach::Landed);
+    let mut held_back = Vec::new();
+    for holder in &holders {
+        let Some(name) = branch(holder) else {
+            return Ok(CommitReach::Landed);
+        };
+        let review = holder.starts_with("refs/remotes/")
+            && REVIEW_REF_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        let work = own.contains(&name) || unmerged.contains(&name);
+        if main_line.contains(&name) || only_branch || !(review || work) {
+            return Ok(CommitReach::Landed);
+        }
+        if !held_back.contains(&name) {
+            held_back.push(name);
+        }
     }
-    let branches = names(&["for-each-ref", format, BRANCHES[0], BRANCHES[1]])?;
-    let is_default = branches
-        .iter()
-        .any(|(name, target)| is_alias(name, target) && is_own(target));
-    let is_only = branches
-        .iter()
-        .all(|(name, target)| is_alias(name, target) || is_own(name));
-    Ok(if is_default || is_only {
-        CommitReach::Landed
-    } else {
-        CommitReach::OwnBranchOnly
-    })
+    Ok(CommitReach::Unmerged(held_back))
 }
 
 /// How a commit that is not a descendant of an accepted candidate was shown
