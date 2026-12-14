@@ -84,7 +84,10 @@ impl CodeIndex {
     const MOST_LINE_CHARACTERS: usize = 400;
 
     pub fn new(added: Vec<AddedLine>) -> Self {
-        let mut by_file: Vec<(String, Vec<AddedLine>)> = Vec::new();
+        // One entry per file, however often commit history lists it, so a name
+        // a file defines in one place is known wherever the file uses it.
+        let mut by_file: std::collections::BTreeMap<String, Vec<AddedLine>> =
+            std::collections::BTreeMap::new();
         for mut line in added.into_iter().filter(is_code) {
             if line.text.len() > Self::MOST_LINE_CHARACTERS {
                 let cut = (0..=Self::MOST_LINE_CHARACTERS)
@@ -93,12 +96,8 @@ impl CodeIndex {
                     .unwrap_or(0);
                 line.text.truncate(cut);
             }
-            match by_file.last_mut() {
-                Some((file, lines)) if *file == line.file => lines.push(line),
-                _ => by_file.push((line.file.clone(), vec![line])),
-            }
+            by_file.entry(line.file.clone()).or_default().push(line);
         }
-        by_file.sort_by(|left, right| left.0.cmp(&right.0));
         let mut files = Vec::new();
         let mut budget = Self::MOST_LINES;
         for (_, lines) in by_file {
@@ -563,6 +562,18 @@ mod tests {
         assert_eq!(finding.evidence["asserted"], false);
         assert_eq!(finding.evidence["used_in"]["file"], "report.py");
         assert!(finding.explanation.contains("report.py:2"));
+    }
+
+    /// Found in review. Commit history can list one file in several places,
+    /// and a function the work defines there is its own however far apart
+    /// the definition and the call are.
+    #[test]
+    fn a_file_listed_in_several_places_is_one_file() {
+        let changed = [claim("symbol:stats.get_quantile", Operation::Rename)];
+        let mut added = lines("report.py", "def get_quantile(q):\n    return q\n");
+        added.extend(lines("other.py", "x = 1\n"));
+        added.extend(lines("report.py", "y = get_quantile(5)\n"));
+        assert!(names(&changed, &[], &added).is_empty());
     }
 
     /// Names every codebase has are not taken for a use of the one that

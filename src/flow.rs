@@ -310,11 +310,21 @@ impl Foremerge {
             return Ok(None); // publish_changeset refuses it, with the reason
         }
         if matches!(detail.intent.status.as_str(), "ACCEPTED" | "COMMITTED") {
-            return Ok(answer(
-                &detail.intent.status,
-                true,
-                "This work is already accepted. Nothing more to do until somebody merges it; for new work, call begin_work.",
-            ));
+            // An answer can be lost, and the retry is how the agent learns
+            // which ChangeSet to record once the work is merged.
+            let (changeset_id, status) = self
+                .current_changeset(intent_id)?
+                .unwrap_or_else(|| (String::new(), detail.intent.status.clone()));
+            let next = if status == "COMMITTED" {
+                "This work is already recorded as landed. For new work, call begin_work."
+            } else {
+                "This work is already accepted. Nothing more to do until somebody merges it; then call record_commit with changeset_id. For new work, call begin_work."
+            };
+            let mut done = answer(&status, true, next);
+            if let Some(done) = done.as_mut() {
+                done.changeset_id = changeset_id;
+            }
+            return Ok(done);
         }
         let Some(worktree) = self.agent_worktree(agent_id) else {
             return Ok(None);
