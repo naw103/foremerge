@@ -16,7 +16,7 @@ that section would say.
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-12
+## [1.0.0] - 2026-12-13
 
 This is the first stable release. From here the project follows Semantic
 Versioning: within 1.x, the MCP tools, the JSON API, the CLI and the event
