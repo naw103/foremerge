@@ -271,6 +271,19 @@ impl Foremerge {
         agent_by_id(&conn, agent_id).ok()?.worktree
     }
 
+    /// The id and status of an intent's ChangeSet that has not been
+    /// superseded, if it has one.
+    pub(crate) fn current_changeset(&self, intent_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.store.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT id, status FROM changesets WHERE intent_id = ?1 AND status <> 'SUPERSEDED'",
+                [intent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn conflicts_by_ids(&self, ids: &[String]) -> Result<Vec<Conflict>> {
         let conn = self.store.lock()?;
         ids.iter().map(|id| conflict_by_id(&conn, id)).collect()
@@ -8124,8 +8137,11 @@ fn ensure_not_awaiting_cloud_conflict(conn: &Connection, conflict: &Conflict) ->
         return Ok(());
     };
     // Claims are not published to Cloud, so Cloud never detects a claim
-    // overlap; such a conflict stays local.
-    if conflict.kind == "overlapping_claim" {
+    // overlap. Nor does it receive ChangeSets or their code, so it never finds
+    // a changed dependency. Such a conflict stays local.
+    if conflict.kind == "overlapping_claim"
+        || conflict.kind == crate::engine::dependency::CHANGED_DEPENDENCY
+    {
         return Ok(());
     }
     if cloud_conflict_route(conn, &conflict.id)?.is_some() {
@@ -8727,6 +8743,12 @@ mod tests {
             let conn = service.store.lock().unwrap();
             ensure_not_awaiting_cloud_conflict(&conn, &claim_overlap)
                 .expect("a claim overlap is never sent by Cloud");
+            // Cloud never receives ChangeSets or their code, so it cannot
+            // find a changed dependency either. Found in review.
+            let mut from_code = conflict.clone();
+            from_code.kind = crate::engine::dependency::CHANGED_DEPENDENCY.into();
+            ensure_not_awaiting_cloud_conflict(&conn, &from_code)
+                .expect("a changed_dependency finding is never sent by Cloud");
             let held = ensure_not_awaiting_cloud_conflict(&conn, &conflict).unwrap_err();
             assert!(
                 format!("{held:#}").starts_with("CLOUD_SYNC_PENDING:"),

@@ -498,8 +498,8 @@ pub fn own_changed_paths(
 /// The lines a branch's own commits add between `base` and `head`: commits
 /// that no other local or remote branch holds, merges left out. Code merged
 /// in from the main line or from another agent's branch is not this work's.
-/// Without a branch name every commit counts. Line numbers are each file's as
-/// of the commit that added the line.
+/// Without a branch name every commit counts. Only lines still there at
+/// `head` count, with their line numbers there.
 pub fn own_added_lines(
     worktree: impl AsRef<Path>,
     base: &str,
@@ -535,7 +535,19 @@ pub fn own_added_lines(
         "--remotes",
     ];
     let output = git_output_bytes_limited(worktree.as_ref(), &args)?;
-    Ok(parse_added_lines(&String::from_utf8_lossy(&output.bytes)))
+    // Each commit's patch also holds lines a later commit removed again. Only
+    // what remains at `head` is the work's code, so the branch's own lines are
+    // looked up in the diff from `base` to `head`, which also gives their
+    // place in the final file.
+    let own: std::collections::HashSet<(String, String)> =
+        parse_added_lines(&String::from_utf8_lossy(&output.bytes))
+            .into_iter()
+            .map(|line| (line.file, line.text))
+            .collect();
+    Ok(added_lines_with_places(worktree, base, Some(head))?
+        .into_iter()
+        .filter(|line| own.contains(&(line.file.clone(), line.text.clone())))
+        .collect())
 }
 
 fn parse_added_lines(diff: &str) -> Vec<crate::engine::dependency::AddedLine> {
@@ -3058,6 +3070,23 @@ mod added_line_tests {
         git(root, &["add", "-A"]);
         git(root, &["commit", "-qm", "change", "--allow-empty"]);
         git_output(root, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    /// Found in review. A line one commit adds and a later commit removes is
+    /// not in the work, so it is not reported as the work's code.
+    #[test]
+    fn own_added_lines_are_the_ones_that_remain() {
+        let (temp, base) = repo(&[("a.py", b"x = 1\n")]);
+        let root = temp.path();
+        git(root, &["checkout", "-q", "-b", "topic"]);
+        commit(root, &[("a.py", b"x = 1\ny = get_quantile(5)\n")]);
+        let head = commit(root, &[("a.py", b"x = 1\ny = 2\n")]);
+        let texts: Vec<String> = own_added_lines(root, &base, &head, Some("topic"))
+            .unwrap()
+            .into_iter()
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(texts, ["y = 2"]);
     }
 
     #[test]

@@ -633,3 +633,56 @@ async fn plans_that_only_use_the_same_function_do_not_collide() {
     assert!(!ok);
     assert!(refused["error"].as_str().unwrap().contains("only uses"));
 }
+
+/// Found in review. An answer can be lost, and the retry is the only way the
+/// agent learns which ChangeSet to record once its work is merged.
+#[tokio::test]
+async fn finishing_again_after_acceptance_names_the_same_changeset() {
+    let fixture = Fixture::new();
+    fixture.check("test", &["git", "--version"]);
+    let one = fixture
+        .begin(&fixture.one, "one", "Reword the guide", file("guide.md"))
+        .await;
+    commit(&fixture.one, "guide.md", "guide\n");
+    let done = fixture.finish(&one).await;
+    assert_eq!(done["accepted"], true, "{done:#}");
+    let again = fixture.finish(&one).await;
+    assert_eq!(again["accepted"], true, "{again:#}");
+    assert_eq!(again["changeset_id"], done["changeset_id"], "{again:#}");
+    assert_eq!(again["status"], "ACCEPTED");
+}
+
+/// Found in review. A call removed again before finishing is not code that
+/// relies on what another plan renames.
+#[tokio::test]
+async fn a_call_that_was_added_and_removed_again_does_not_stop_the_finish() {
+    let fixture = Fixture::new();
+    fixture.check("test", &["git", "--version"]);
+    let one = fixture
+        .begin(
+            &fixture.one,
+            "one",
+            "Rename get_quantile",
+            symbol("stats.get_quantile", "rename"),
+        )
+        .await;
+    commit(&fixture.one, "stats.py", "def quantile(q): pass\n");
+    assert_eq!(fixture.finish(&one).await["accepted"], true);
+
+    let two = fixture
+        .begin(&fixture.two, "two", "Write a report", file("report.py"))
+        .await;
+    commit(
+        &fixture.two,
+        "report.py",
+        "from stats import get_quantile\nx = get_quantile(5)\n",
+    );
+    commit(&fixture.two, "report.py", "x = 5\n");
+    let done = fixture.finish(&two).await;
+    assert_eq!(done["accepted"], true, "{done:#}");
+    assert!(
+        done.get("merge_first")
+            .is_none_or(|first| first == &json!([])),
+        "{done:#}"
+    );
+}
