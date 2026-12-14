@@ -118,6 +118,7 @@
     overflow-x: auto; white-space: nowrap; color: var(--paper);
   }
   .install .p { color: var(--slate); user-select: none; }
+  .release-line { margin: 1.1rem 0 0; font-size: 0.92rem; color: var(--mist); }
 
   /* --- Terminal -------------------------------------------------------
      Color the token, never the line. A wall of orange is unreadable and
@@ -290,6 +291,13 @@
   .basic b { font-family: var(--sans); font-weight: 500; letter-spacing: -0.02em; color: var(--paper); }
   .basic p { color: var(--mist); margin: 0.3rem 0 0; font-size: 0.92rem; line-height: 1.5; }
   .aside-note { border-left: 1px solid var(--line); padding: 0.15rem 0 0.15rem 1rem; margin: 1.7rem 0 0; color: var(--mist); }
+  /* The 1.0 film. Poster is the video's own end card. */
+  .film { margin: 2.6rem 0 0; }
+  .film-frame { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; }
+  .film video { display: block; width: 100%; height: 100%; background: var(--ink); }
+  .film figcaption { display: flex; flex-wrap: wrap; gap: 0.4rem 1.4rem; justify-content: space-between; margin: 0.9rem 0 0; font-size: 0.9rem; color: var(--ash); }
+  .ph-badge { margin: 1.2rem 0 0; }
+  .ph-badge img { display: block; width: 250px; height: 54px; }
 </style>
 </head>
 <body>
@@ -310,6 +318,8 @@
       </svg>
     </a>
     <span class="links">
+      <a href="/whats-new/1.0/">What's new</a>
+      <a href="/benchmark/">Benchmark</a>
       <a href="/blog/">Blog</a>
       <a href="#quickstart">Quickstart</a>
       <a href="https://github.com/naw103/foremerge/tree/main/docs">Docs</a>
@@ -326,6 +336,18 @@
       <a class="btn" href="https://github.com/naw103/foremerge/blob/main/docs/mcp-setup.md">MCP setup</a>
     </div>
     <div class="install mono"><span class="p">$ </span>curl -fsSL https://foremerge.com/install.sh | sh</div>
+    <p class="release-line">Foremerge 1.0 is the first stable release. <a href="/whats-new/1.0/">See what's new</a></p>
+    <!-- Product Hunt launch badge, for launch week only (from 14 December 2026). -->
+    <p class="ph-badge"><a href="https://www.producthunt.com/products/foremerge?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-foremerge" target="_blank" rel="noopener noreferrer"><img alt="Foremerge - Catch intent conflicts before code conflicts | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1285937&amp;theme=light&amp;t=1797224616706"></a></p>
+    <figure class="film">
+      <div class="film-frame">
+        <video controls playsinline preload="none" poster="/video/foremerge-1.0-poster-907a0f5fe8.jpg" width="1920" height="1080" aria-label="Foremerge 1.0 in 88 seconds">
+          <source src="/video/foremerge-1.0-ab6476c9fc.mp4" type="video/mp4">
+          <track kind="captions" src="/video/foremerge-1.0-captions-aeb29525a8.vtt" srclang="en" label="English">
+        </video>
+      </div>
+      <figcaption><span>Foremerge 1.0 in 88 seconds. Narration: AI voice.</span> <a href="/benchmark/">See the benchmark</a></figcaption>
+    </figure>
 
     <div class="terminal" role="img" aria-label="Terminal session where two agents publish conflicting intents and Foremerge reports a HIGH destructive_vs_additive conflict before any code exists">
       <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="title mono">two clean worktrees, zero lines changed</span></div>
@@ -475,7 +497,7 @@
       <div class="step">
         <div>
           <h3>Then, once per repository</h3>
-          <p><code>setup all</code> installs the skill and MCP entry for Claude Code, Codex, and Cursor. Your client will ask before enabling anything.</p>
+          <p><code>setup all</code> installs the skill and MCP entry for Claude Code, Codex, and Cursor. Gemini CLI, GitHub Copilot CLI, OpenCode, and Goose are set up one at a time, for example <code>foremerge setup gemini</code>. Your client will ask before enabling anything.</p>
           <div class="cmd" id="cmd-init"><button class="copy" type="button" data-copy="cmd-init">Copy</button><span class="p">$ </span>foremerge init &amp;&amp; foremerge setup all &amp;&amp; foremerge doctor --client all</div>
         </div>
       </div>
@@ -498,8 +520,8 @@
       </div>
       <div class="card">
         <span class="mono-tag">MCP</span>
-        <h3>Eighteen tools</h3>
-        <p><code>publish_intent</code>, <code>claim_work</code>, <code>check_conflicts</code>, <code>publish_changeset</code>, <code>run_verification</code>, <code>accept_changeset</code> and twelve more, all over stdio. No daemon required.</p>
+        <h3>Twenty-three tools</h3>
+        <p><code>publish_intent</code>, <code>claim_work</code>, <code>check_conflicts</code>, <code>publish_changeset</code>, <code>run_verification</code>, <code>accept_changeset</code> and seventeen more, all over stdio. No daemon required.</p>
       </div>
       <div class="card">
         <span class="mono-tag">JSON API</span>
@@ -528,11 +550,11 @@
     <div class="agents" aria-label="Mixed-fleet example">
       <div class="agent">
         <div class="who">Worktree A</div>
-        <div class="intent">Claude Code · <span class="scope-chip">claude-fable-5</span></div>
+        <div class="intent">Claude Code · <span class="scope-chip">claude-fable-5-2</span></div>
       </div>
       <div class="agent">
         <div class="who">Worktree B</div>
-        <div class="intent">Codex · <span class="scope-chip">gpt-5.2-codex</span></div>
+        <div class="intent">Codex · <span class="scope-chip">gpt-6.3-astra</span></div>
       </div>
     </div>
   </div>
@@ -545,13 +567,13 @@
     <p>File paths miss API, schema, configuration, infrastructure, and cross-language collisions. Foremerge scopes name the thing that is actually contended:</p>
     <div class="tools" aria-label="Scope kinds">
       <div class="tool"><span class="name">symbol:PaymentService</span><span class="what">A class, function, or type</span></div>
-      <div class="tool"><span class="name">api:POST /v1/charges</span><span class="what">An endpoint or interface</span></div>
+      <div class="tool"><span class="name">api:POST /v1/charges</span><span class="what">An entry point that is called</span></div>
       <div class="tool"><span class="name">schema:invoices.total</span><span class="what">A table, column, or document shape</span></div>
       <div class="tool"><span class="name">migration:2026-08-add-tax</span><span class="what">A one-shot ordered change</span></div>
-      <div class="tool"><span class="name">contract:payment-provider</span><span class="what">A cross-component agreement</span></div>
-      <div class="tool"><span class="name">env:STRIPE_API_KEY</span><span class="what">Configuration and environment</span></div>
+      <div class="tool"><span class="name">contract:payment-provider</span><span class="what">What is sent across a boundary both sides depend on</span></div>
+      <div class="tool"><span class="name">env:STRIPE_API_KEY</span><span class="what">An environment variable, by name</span></div>
     </div>
-    <p style="margin-top:1.4rem">Claims are leased and advisory: overlap produces a warning and shared context, never a lock. Twelve scope kinds ship in 0.1.0.</p>
+    <p style="margin-top:1.4rem">Claims are leased and advisory: overlap produces a warning and shared context, never a lock. These are six of the <a href="https://github.com/naw103/foremerge/blob/main/docs/protocol.md">twelve scope kinds</a>.</p>
   </div>
 </section>
 
@@ -562,8 +584,8 @@
     <div class="honest">
       <ul>
         <li>Conflict detection is deterministic, explainable, and heuristic. It can miss synonymous concepts and warn on compatible work.</li>
-        <li>Local-first: one machine, one SQLite store shared across worktrees. Multi-machine shared mode is on the roadmap, not in the box.</li>
-        <li>There are benchmark fixtures and a reproducible plan, but no published coordinated-vs-uncoordinated results yet. No performance claims until there are.</li>
+        <li>Local-first: one machine, one SQLite store shared across worktrees. Coordinating across machines needs <a href="https://github.com/naw103/foremerge/blob/main/docs/cloud-connector.md">Foremerge Cloud</a>, a paid service. Until you link a repository to it, nothing is sent anywhere.</li>
+        <li>In our own <a href="/benchmark/">benchmark</a>, two coding agents working at once on colliding tasks broke 68 of 72 merges without coordination and 2 of 72 with Foremerge. It is small, and makes no claim about time saved.</li>
         <li>It does not replace code review, CI, architecture ownership, or Git hosting rules, and passing validation proves only what was actually run.</li>
       </ul>
     </div>
@@ -602,7 +624,7 @@ document.querySelectorAll('.copy').forEach(function (button) {
 </script>
 <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "af31c304d4194ed7965efda16e6426f5"}'></script><!-- End Cloudflare Web Analytics -->
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Foremerge","operatingSystem":"macOS, Linux, Windows","applicationCategory":"DeveloperApplication","description":"Open-source coordination protocol for parallel coding agents, built above Git. Agents declare intent and semantic scopes before writing code; deterministic rules raise findings when plans collide.","url":"https://foremerge.com","downloadUrl":"https://github.com/naw103/foremerge/releases","softwareVersion":"0.7.0","license":"https://www.apache.org/licenses/LICENSE-2.0","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Foremerge","operatingSystem":"macOS, Linux, Windows","applicationCategory":"DeveloperApplication","description":"Open-source coordination protocol for parallel coding agents, built above Git. Agents declare intent and semantic scopes before writing code; deterministic rules raise findings when plans collide.","url":"https://foremerge.com","downloadUrl":"https://github.com/naw103/foremerge/releases","softwareVersion":"1.0.0","license":"https://www.apache.org/licenses/LICENSE-2.0","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 </body>
 </html>

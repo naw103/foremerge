@@ -7,6 +7,20 @@
     <language>en</language>
     <atom:link href="https://foremerge.com/blog/feed.xml" rel="self" type="application/rss+xml"/>
     <item>
+      <title>Foremerge 1.0: the first stable release</title>
+      <link>https://foremerge.com/blog/foremerge-1-0/</link>
+      <guid isPermaLink="true">https://foremerge.com/blog/foremerge-1-0/</guid>
+      <pubDate>Mon, 14 Dec 2026 09:00:00 +0000</pubDate>
+      <description>Foremerge 1.0 is the first stable release. What 1.x promises, what is new, what the first benchmark showed, and how to upgrade.</description>
+    </item>
+    <item>
+      <title>Does coordinating coding agents keep merges working? Our first benchmark</title>
+      <link>https://foremerge.com/blog/coding-agent-coordination-benchmark/</link>
+      <guid isPermaLink="true">https://foremerge.com/blog/coding-agent-coordination-benchmark/</guid>
+      <pubDate>Mon, 14 Dec 2026 09:00:00 +0000</pubDate>
+      <description>Two coding agents on colliding tasks broke 68 of 72 merges without coordination and 2 of 72 with Foremerge 1.0. What we ran, and what it does not show.</description>
+    </item>
+    <item>
       <title>Coding agents stop mid-task. Our coordination store had 3,896 stale conflicts</title>
       <link>https://foremerge.com/blog/coding-agents-stop-mid-task/</link>
       <guid isPermaLink="true">https://foremerge.com/blog/coding-agents-stop-mid-task/</guid>

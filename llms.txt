@@ -4,10 +4,16 @@
 > code; deterministic rules raise findings when plans collide. One Rust
 > binary, local-first, Apache-2.0.
 ## Docs
+- [What's new in 1.0](https://foremerge.com/whats-new/1.0/)
 - [README](https://github.com/naw103/foremerge#readme)
 - [MCP setup](https://github.com/naw103/foremerge/blob/main/docs/mcp-setup.md)
+- [Protocol and compatibility](https://github.com/naw103/foremerge/blob/main/docs/protocol.md)
+- [JSON Schemas](https://github.com/naw103/foremerge/tree/main/docs/schemas/v1)
+- [Agent clients](https://github.com/naw103/foremerge/blob/main/docs/agent-clients.md)
+- [Cloud connector](https://github.com/naw103/foremerge/blob/main/docs/cloud-connector.md)
 - [Conflict detection](https://github.com/naw103/foremerge/blob/main/docs/conflict-detection.md)
 - [Limitations](https://github.com/naw103/foremerge/blob/main/docs/limitations.md)
+- [Benchmark](https://foremerge.com/benchmark/)
 ## Writing
 - [Parallel coding agents without the carnage](https://foremerge.com/blog/parallel-coding-agents-without-the-carnage/)
 - [The coordination layer you are probably missing](https://foremerge.com/blog/the-coordination-layer/)

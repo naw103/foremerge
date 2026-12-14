@@ -1,0 +1,55 @@
+WEBVTT
+
+00:00:00.500 --> 00:00:04.980
+Two coding agents can each be correct, and jointly wrong.
+
+00:00:05.800 --> 00:00:10.156
+One agent replaces PaymentService. Another adds PayPal to it.
+
+00:00:10.156 --> 00:00:16.440
+Different files, so Git merges both, and the PayPal code lands on a class nothing calls.
+
+00:00:18.433 --> 00:00:21.808
+Git catches conflicts after your agents write code.
+
+00:00:21.808 --> 00:00:23.793
+Foremerge catches them before.
+
+00:00:25.600 --> 00:00:29.761
+Before writing a line, each agent declares what it will change.
+
+00:00:29.761 --> 00:00:33.394
+One plan replaces PaymentService, the other extends it.
+
+00:00:33.394 --> 00:00:38.480
+Foremerge flags that as a high finding, while both worktrees are still clean.
+
+00:00:40.600 --> 00:00:44.360
+This is the real 1.0 release build, not a mock-up.
+
+00:00:46.600 --> 00:00:52.166
+In our own benchmark, two agents worked at once on colliding tasks.
+
+00:00:52.166 --> 00:00:57.400
+Without coordination, 68 of 72 merges broke. With Foremerge, 2.
+
+00:00:59.167 --> 00:01:01.575
+1.0 is the first stable release.
+
+00:01:01.575 --> 00:01:04.586
+Two calls now cover the whole lifecycle.
+
+00:01:04.586 --> 00:01:08.725
+It flags when one plan changes code another agent uses.
+
+00:01:08.725 --> 00:01:11.887
+And through 1.x, the interfaces only grow.
+
+00:01:14.100 --> 00:01:17.995
+One local binary. It warns, it never locks.
+
+00:01:17.995 --> 00:01:20.260
+Same inputs, same answer.
+
+00:01:21.267 --> 00:01:26.387
+Foremerge 1.0. Catch intent conflicts before code conflicts.
