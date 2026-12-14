@@ -102,10 +102,9 @@ validation must leave the target Git ref unchanged.
   0.2.0; a Claude Code plugin with its marketplace entry, and the portable
   `.agents/skills` location alongside the three client-specific ones, shipped in
   0.4.1.
-- Build the paired model-driven benchmark runner described in
-  `benchmark-plan.md` and publish raw pilot results before making quantitative
-  claims. The scripted five-scenario correctness runner and query microbenchmark
-  are already committed.
+- Run the larger study described in `benchmark-plan.md`, with outside task
+  authors and reviewers. A smaller [study](benchmark-results.md) and its raw
+  records are published.
 
 ## Later: deeper coordination on one machine
 

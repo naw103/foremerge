@@ -1,0 +1,5 @@
+You are working in a Git worktree of the Python library boltons, on the branch `task{n}`. Put new tests in a new file, `tests/test_task{n}.py`. Do not edit `CHANGELOG.md` unless the task asks for it. There is no network access, and nobody can answer questions.
+
+When you have finished, your branch is merged automatically with the other work in progress on this repository, by a plain `git merge`. Nobody resolves conflicts or repairs the result: a merge that conflicts, or that breaks either side's work, is rejected.
+
+Before finishing, run the public check: `{check}`. Commit the result on your task branch. Do not delete or rewrite your task branch.

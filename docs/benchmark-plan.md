@@ -1,7 +1,7 @@
 # Benchmark plan
 
 This document defines how Foremerge's value is measured. It does not report
-results.
+results. A smaller study is reported in [`benchmark-results.md`](benchmark-results.md).
 
 Foremerge's thesis is that semantic coordination lets autonomous coding agents
 discover incompatible intent and duplicate work earlier, so less work is thrown
@@ -319,9 +319,13 @@ the real detector and validation gate. `tests/paraphrase_probe.rs` holds the
 detector to its adversarial set. `cargo run --release --example query_benchmark
 -- 500 5000 20000` emits reproducible local query timings at declared scales.
 
-These are correctness and microbenchmark harnesses. The three-arm runner
-described above does not exist yet.
+These are correctness and microbenchmark harnesses. A three-arm runner has
+produced one smaller study, reported in [`benchmark-results.md`](benchmark-results.md),
+with its raw records and analysis script in `benchmarks/results/2026-12-13`.
+Its arm B was a notes board built from Foremerge with Foremerge's checks switched
+off, in place of the prompt described above.
 
-Until paired raw result directories and an analysis script are published, **the
-repository has no comparative productivity result, and none of the three claims
-above may be stated in any launch material.**
+That study is smaller than the one above, has no outside authors or reviewers,
+and did not measure discarded work or architectural decisions. **None of the
+three claims above may be stated in any launch material on the strength of it.**
+What may be said is what it measured.

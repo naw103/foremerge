@@ -1,0 +1,871 @@
+{
+ "seed": 20261213,
+ "repeats": 2,
+ "derived_from": "results/round2/runs/schedule.json, arm C only, same order",
+ "executions": [
+  {
+   "name": "c2-r1-e11-claude-C",
+   "arm": "C",
+   "pair": "e11-rename-overlap",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e04-codex-C",
+   "arm": "C",
+   "pair": "e04-format-invocation",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e10-codex-C",
+   "arm": "C",
+   "pair": "e10-rename-redundant",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e11-codex-C",
+   "arm": "C",
+   "pair": "e11-rename-overlap",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e01-codex-C",
+   "arm": "C",
+   "pair": "e01-expandpath",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e13-claude-C",
+   "arm": "C",
+   "pair": "e13-format-args-shape",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e14-claude-C",
+   "arm": "C",
+   "pair": "e14-traceback-none",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e18-claude-C",
+   "arm": "C",
+   "pair": "e18-move-gzip",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e24-codex-C",
+   "arm": "C",
+   "pair": "e24-stats-class",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e24-claude-C",
+   "arm": "C",
+   "pair": "e24-stats-class",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e06-codex-C",
+   "arm": "C",
+   "pair": "e06-bits-methods",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e07-codex-C",
+   "arm": "C",
+   "pair": "e07-scheme-ports",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e21-codex-C",
+   "arm": "C",
+   "pair": "e21-perms-deprecation",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e02-codex-C",
+   "arm": "C",
+   "pair": "e02-find-links",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e03-claude-C",
+   "arm": "C",
+   "pair": "e03-subclasses",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e10-claude-C",
+   "arm": "C",
+   "pair": "e10-rename-redundant",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e08-claude-C",
+   "arm": "C",
+   "pair": "e08-barrel-list",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e20-claude-C",
+   "arm": "C",
+   "pair": "e20-frozen-drain",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e04-claude-C",
+   "arm": "C",
+   "pair": "e04-format-invocation",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e14-codex-C",
+   "arm": "C",
+   "pair": "e14-traceback-none",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e01-claude-C",
+   "arm": "C",
+   "pair": "e01-expandpath",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e17-claude-C",
+   "arm": "C",
+   "pair": "e17-cache-counters",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e19-codex-C",
+   "arm": "C",
+   "pair": "e19-eco-multifile",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e02-claude-C",
+   "arm": "C",
+   "pair": "e02-find-links",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e21-claude-C",
+   "arm": "C",
+   "pair": "e21-perms-deprecation",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e15-claude-C",
+   "arm": "C",
+   "pair": "e15-timestamp-milliseconds",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e08-codex-C",
+   "arm": "C",
+   "pair": "e08-barrel-list",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e22-codex-C",
+   "arm": "C",
+   "pair": "e22-gc-tools",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e03-codex-C",
+   "arm": "C",
+   "pair": "e03-subclasses",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e13-codex-C",
+   "arm": "C",
+   "pair": "e13-format-args-shape",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e22-claude-C",
+   "arm": "C",
+   "pair": "e22-gc-tools",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e07-claude-C",
+   "arm": "C",
+   "pair": "e07-scheme-ports",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e16-codex-C",
+   "arm": "C",
+   "pair": "e16-jsonl-default",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e12-codex-C",
+   "arm": "C",
+   "pair": "e12-rename-recv-close",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e18-codex-C",
+   "arm": "C",
+   "pair": "e18-move-gzip",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e05-claude-C",
+   "arm": "C",
+   "pair": "e05-table-html",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e09-codex-C",
+   "arm": "C",
+   "pair": "e09-set-helpers",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e20-codex-C",
+   "arm": "C",
+   "pair": "e20-frozen-drain",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e09-claude-C",
+   "arm": "C",
+   "pair": "e09-set-helpers",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e15-codex-C",
+   "arm": "C",
+   "pair": "e15-timestamp-milliseconds",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e16-claude-C",
+   "arm": "C",
+   "pair": "e16-jsonl-default",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e23-codex-C",
+   "arm": "C",
+   "pair": "e23-hashtags-indent",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e12-claude-C",
+   "arm": "C",
+   "pair": "e12-rename-recv-close",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e19-claude-C",
+   "arm": "C",
+   "pair": "e19-eco-multifile",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e17-codex-C",
+   "arm": "C",
+   "pair": "e17-cache-counters",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r1-e23-claude-C",
+   "arm": "C",
+   "pair": "e23-hashtags-indent",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e06-claude-C",
+   "arm": "C",
+   "pair": "e06-bits-methods",
+   "client": "claude",
+   "repeat": 1,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r1-e05-codex-C",
+   "arm": "C",
+   "pair": "e05-table-html",
+   "client": "codex",
+   "repeat": 1,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e03-codex-C",
+   "arm": "C",
+   "pair": "e03-subclasses",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e14-codex-C",
+   "arm": "C",
+   "pair": "e14-traceback-none",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e23-claude-C",
+   "arm": "C",
+   "pair": "e23-hashtags-indent",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e19-claude-C",
+   "arm": "C",
+   "pair": "e19-eco-multifile",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e22-claude-C",
+   "arm": "C",
+   "pair": "e22-gc-tools",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e06-codex-C",
+   "arm": "C",
+   "pair": "e06-bits-methods",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e19-codex-C",
+   "arm": "C",
+   "pair": "e19-eco-multifile",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e11-codex-C",
+   "arm": "C",
+   "pair": "e11-rename-overlap",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e09-codex-C",
+   "arm": "C",
+   "pair": "e09-set-helpers",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e22-codex-C",
+   "arm": "C",
+   "pair": "e22-gc-tools",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e08-claude-C",
+   "arm": "C",
+   "pair": "e08-barrel-list",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e08-codex-C",
+   "arm": "C",
+   "pair": "e08-barrel-list",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e17-claude-C",
+   "arm": "C",
+   "pair": "e17-cache-counters",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e21-codex-C",
+   "arm": "C",
+   "pair": "e21-perms-deprecation",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e13-codex-C",
+   "arm": "C",
+   "pair": "e13-format-args-shape",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e23-codex-C",
+   "arm": "C",
+   "pair": "e23-hashtags-indent",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e13-claude-C",
+   "arm": "C",
+   "pair": "e13-format-args-shape",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e16-codex-C",
+   "arm": "C",
+   "pair": "e16-jsonl-default",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e24-claude-C",
+   "arm": "C",
+   "pair": "e24-stats-class",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e18-claude-C",
+   "arm": "C",
+   "pair": "e18-move-gzip",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e20-codex-C",
+   "arm": "C",
+   "pair": "e20-frozen-drain",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e24-codex-C",
+   "arm": "C",
+   "pair": "e24-stats-class",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e04-claude-C",
+   "arm": "C",
+   "pair": "e04-format-invocation",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e07-codex-C",
+   "arm": "C",
+   "pair": "e07-scheme-ports",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e18-codex-C",
+   "arm": "C",
+   "pair": "e18-move-gzip",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e02-claude-C",
+   "arm": "C",
+   "pair": "e02-find-links",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e14-claude-C",
+   "arm": "C",
+   "pair": "e14-traceback-none",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e10-codex-C",
+   "arm": "C",
+   "pair": "e10-rename-redundant",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e05-codex-C",
+   "arm": "C",
+   "pair": "e05-table-html",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e20-claude-C",
+   "arm": "C",
+   "pair": "e20-frozen-drain",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e15-codex-C",
+   "arm": "C",
+   "pair": "e15-timestamp-milliseconds",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e12-claude-C",
+   "arm": "C",
+   "pair": "e12-rename-recv-close",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e01-claude-C",
+   "arm": "C",
+   "pair": "e01-expandpath",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e11-claude-C",
+   "arm": "C",
+   "pair": "e11-rename-overlap",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e03-claude-C",
+   "arm": "C",
+   "pair": "e03-subclasses",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e21-claude-C",
+   "arm": "C",
+   "pair": "e21-perms-deprecation",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e09-claude-C",
+   "arm": "C",
+   "pair": "e09-set-helpers",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e02-codex-C",
+   "arm": "C",
+   "pair": "e02-find-links",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e10-claude-C",
+   "arm": "C",
+   "pair": "e10-rename-redundant",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e01-codex-C",
+   "arm": "C",
+   "pair": "e01-expandpath",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e06-claude-C",
+   "arm": "C",
+   "pair": "e06-bits-methods",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e12-codex-C",
+   "arm": "C",
+   "pair": "e12-rename-recv-close",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e16-claude-C",
+   "arm": "C",
+   "pair": "e16-jsonl-default",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 60
+  },
+  {
+   "name": "c2-r2-e17-codex-C",
+   "arm": "C",
+   "pair": "e17-cache-counters",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e07-claude-C",
+   "arm": "C",
+   "pair": "e07-scheme-ports",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e15-claude-C",
+   "arm": "C",
+   "pair": "e15-timestamp-milliseconds",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e04-codex-C",
+   "arm": "C",
+   "pair": "e04-format-invocation",
+   "client": "codex",
+   "repeat": 2,
+   "order": "task1-first",
+   "stagger_s": 0
+  },
+  {
+   "name": "c2-r2-e05-claude-C",
+   "arm": "C",
+   "pair": "e05-table-html",
+   "client": "claude",
+   "repeat": 2,
+   "order": "task2-first",
+   "stagger_s": 60
+  }
+ ]
+}

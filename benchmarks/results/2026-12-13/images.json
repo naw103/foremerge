@@ -1,0 +1,13 @@
+{
+ "candidate": {
+  "version": "1.0.0",
+  "source_sha256": "d552a1f268bdeae953103cae775f162bfaf2d487320d3ab5730dede387d6eaef",
+  "origin": "release build in the VM, rust:1.89-bookworm, from 222ae1c with fix 1 at c20c19f and the other two fixes applied (not committed yet)",
+  "binary_sha256": "1278948002b0bb3483535867305405bdf849a9b7400d4424dfc072341ff99b5c"
+ },
+ "agent-a": "sha256:50060ea32006ae9742c826728509a385d2c8b4aa25f12c752c7d11026308249c",
+ "agent-b": "sha256:d903525abd4d8939c424942d7121b4f0970b5e2233a49c7a37eb4dcae8d40461",
+ "agent-c": "sha256:2c1e11b17f9d625d952c23da6cdd4cdbcbc20f91f9a20b4083f7fddf6a028de8",
+ "service": "sha256:6d347b51356c968a158a5ac4d99ec8aa8210633b2204fb56b4ce3bb503db2b04",
+ "evaluator": "sha256:ad35c5850159cb3236a8eeb3d5ec16a26f0878628a5a8647e77763149c085282"
+}
