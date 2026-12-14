@@ -1,0 +1,1 @@
+Other agents work on this repository at the same time, each in its own worktree. This repository coordinates them with {name}: use the `{skill}` skill before you change anything.

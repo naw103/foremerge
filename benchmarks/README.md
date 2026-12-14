@@ -85,8 +85,12 @@ scripted, simulated, or model-driven and identifies every model and source commi
 Do not describe fixture success as proof of reduced engineering time. The three
 outcome claims the project intends to make, and what each requires before it may
 be stated, are defined in [`docs/benchmark-plan.md`](../docs/benchmark-plan.md).
-All three need the three-arm paired runner, which does not exist yet. Until it
-has produced published raw results, none of them may appear in launch material.
+All three need the full study, which has not been run. Until it has produced
+published raw results, none of them may appear in launch material.
+
+[`results/2026-12-13`](results/2026-12-13) holds a smaller study, reported in
+[`docs/benchmark-results.md`](../docs/benchmark-results.md). It supports none of
+the three claims.
 
 In particular, no hours-saved figure may be published without a separate
 preregistered timed human study. Report conflict and discarded-line counts and

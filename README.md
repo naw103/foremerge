@@ -27,8 +27,10 @@ agent, you do not need it.
 
 > **Status:** Foremerge `1.0.0` is the first stable release: within 1.x, its
 > [public interfaces](docs/protocol.md#compatibility) gain things but do not
-> break. There are no published benchmark results yet. Coordination is between
-> agents on one machine; across machines it needs
+> break. In the project's own [benchmark](docs/benchmark-results.md), two coding
+> agents working at once on colliding tasks broke 68 of 72 merges without
+> coordination and 2 of 72 with Foremerge. Coordination is between agents on one
+> machine; across machines it needs
 > [Foremerge Cloud](docs/cloud-connector.md), a paid service.
 
 ## How it works
@@ -582,9 +584,9 @@ reference is [JSON API](docs/json-api.md).
   signature, remote attestation, or external checkpoint.
 - Local SQLite is not shared-mode consensus, and the loopback bearer token is
   not a public deployment security model.
-- There are executable benchmark fixtures, a reproducible query harness, and a
-  benchmark plan, but no published
-  coordinated-vs-uncoordinated performance results yet.
+- The only comparative results are from one small [benchmark](docs/benchmark-results.md)
+  run by the project itself, with two agents at a time on tasks from one Python
+  library. The larger study in the benchmark plan has not been run.
 - Foremerge does not replace code review, architecture ownership, CI, security
   scanning, Git hosting rules, or backups.
 
@@ -615,6 +617,7 @@ repository is linked nothing is sent anywhere. See the
 | [OpenAPI schema](docs/openapi.yaml) | What is the machine-readable HTTP contract? |
 | [JSON Schemas](docs/schemas/v1) | What shape are the events, records and MCP results? |
 | [Benchmark plan](docs/benchmark-plan.md) | How will coordinated and uncoordinated runs be compared? |
+| [Benchmark results](docs/benchmark-results.md) | What happened when coordinated and uncoordinated agents were compared? |
 | [Validation exclusion ADR](docs/adr/0001-validation-exclusion-rules.md) | Which generated paths may validation ignore, and why? |
 | [Roadmap](docs/roadmap.md) | What is current, next, later, or a non-goal? |
 | [Limitations](docs/limitations.md) | What does Foremerge not guarantee? |

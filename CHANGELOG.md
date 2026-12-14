@@ -37,6 +37,9 @@ until a repository is linked. Claude Code can call `check_conflicts` again.
 
 ### Added
 
+- [Benchmark results](docs/benchmark-results.md), with the raw records, the tasks
+  and the analysis. Two coding agents working at once on colliding tasks broke 68
+  of 72 merges without coordination and 2 of 72 with Foremerge.
 - Two MCP tools take most work through the whole lifecycle, where an agent used
   to make seven calls or more. `begin_work` registers, publishes the plan, claims
   it and starts it; when other open work has to be read first, it says which and

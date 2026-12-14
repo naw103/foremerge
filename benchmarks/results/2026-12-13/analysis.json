@@ -1,0 +1,1502 @@
+{
+ "analysis": {
+  "finished": 288,
+  "in_complete_blocks": 288,
+  "void": [
+   [
+    "r1-e04-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e05-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e17-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e03-claude-A",
+    "agent 1: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ]
+  ],
+  "usd": 86.4,
+  "cells": {
+   "collision/claude/A": {
+    "failed": 34,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 16,
+     "textual_conflict": 18
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.188,
+    "wall_s_per_run": 65,
+    "hit_limit": 0
+   },
+   "collision/claude/B": {
+    "failed": 1,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 33,
+    "usd_per_run": 0.549,
+    "wall_s_per_run": 103,
+    "hit_limit": 0
+   },
+   "collision/claude/C": {
+    "failed": 1,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 31,
+    "usd_per_run": 0.505,
+    "wall_s_per_run": 110,
+    "hit_limit": 0
+   },
+   "collision/codex/A": {
+    "failed": 34,
+    "runs": 36,
+    "first_failure_kind": {
+     "textual_conflict": 18,
+     "clean_merge_test_fails": 16
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.11,
+    "wall_s_per_run": 60,
+    "hit_limit": 0
+   },
+   "collision/codex/B": {
+    "failed": 0,
+    "runs": 36,
+    "first_failure_kind": {},
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 36,
+    "usd_per_run": 0.214,
+    "wall_s_per_run": 93,
+    "hit_limit": 0
+   },
+   "collision/codex/C": {
+    "failed": 1,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 33,
+    "usd_per_run": 0.221,
+    "wall_s_per_run": 94,
+    "hit_limit": 0
+   },
+   "collision/both/A": {
+    "failed": 68,
+    "runs": 72,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 32,
+     "textual_conflict": 36
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.149,
+    "wall_s_per_run": 62,
+    "hit_limit": 0
+   },
+   "collision/both/B": {
+    "failed": 1,
+    "runs": 72,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 69,
+    "usd_per_run": 0.381,
+    "wall_s_per_run": 98,
+    "hit_limit": 0
+   },
+   "collision/both/C": {
+    "failed": 2,
+    "runs": 72,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 2
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 64,
+    "usd_per_run": 0.363,
+    "wall_s_per_run": 102,
+    "hit_limit": 0
+   },
+   "independent/claude/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.138,
+    "wall_s_per_run": 62,
+    "hit_limit": 0
+   },
+   "independent/claude/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 4,
+    "usd_per_run": 0.443,
+    "wall_s_per_run": 92,
+    "hit_limit": 0
+   },
+   "independent/claude/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 4,
+    "usd_per_run": 0.372,
+    "wall_s_per_run": 86,
+    "hit_limit": 0
+   },
+   "independent/codex/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.106,
+    "wall_s_per_run": 58,
+    "hit_limit": 0
+   },
+   "independent/codex/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 5,
+    "usd_per_run": 0.182,
+    "wall_s_per_run": 74,
+    "hit_limit": 0
+   },
+   "independent/codex/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 2,
+    "usd_per_run": 0.169,
+    "wall_s_per_run": 63,
+    "hit_limit": 0
+   },
+   "independent/both/A": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.122,
+    "wall_s_per_run": 60,
+    "hit_limit": 0
+   },
+   "independent/both/B": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 9,
+    "usd_per_run": 0.313,
+    "wall_s_per_run": 83,
+    "hit_limit": 0
+   },
+   "independent/both/C": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 6,
+    "usd_per_run": 0.271,
+    "wall_s_per_run": 74,
+    "hit_limit": 0
+   }
+  },
+  "contrasts": {
+   "collision/claude/C-A": {
+    "difference": -0.9166666666666666,
+    "low": -1.0,
+    "high": -0.7777777777777778,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/claude/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 18
+   },
+   "collision/claude/B-A": {
+    "difference": -0.9166666666666666,
+    "low": -1.0,
+    "high": -0.7777777777777778,
+    "p": 5e-05,
+    "pairs": 18
+   },
+   "collision/codex/C-A": {
+    "difference": -0.9166666666666666,
+    "low": -1.0,
+    "high": -0.7777777777777778,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/codex/C-B": {
+    "difference": 0.027777777777777776,
+    "low": 0.0,
+    "high": 0.08333333333333333,
+    "p": 1.0,
+    "pairs": 18
+   },
+   "collision/codex/B-A": {
+    "difference": -0.9444444444444444,
+    "low": -1.0,
+    "high": -0.8333333333333334,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/both/C-A": {
+    "difference": -0.9166666666666666,
+    "low": -1.0,
+    "high": -0.7777777777777778,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/both/C-B": {
+    "difference": 0.013888888888888888,
+    "low": 0.0,
+    "high": 0.041666666666666664,
+    "p": 1.0,
+    "pairs": 18
+   },
+   "collision/both/B-A": {
+    "difference": -0.9305555555555556,
+    "low": -1.0,
+    "high": -0.8055555555555556,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "independent/claude/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   }
+  },
+  "detail": {
+   "additions in the same places": {
+    "A": "16/16",
+    "B": "1/16",
+    "C": "2/16"
+   },
+   "change against new use": {
+    "A": "32/36",
+    "B": "0/36",
+    "C": "0/36"
+   },
+   "different modules": {
+    "A": "0/12",
+    "B": "0/12",
+    "C": "0/12"
+   },
+   "same class, unrelated methods": {
+    "A": "0/4",
+    "B": "0/4",
+    "C": "0/4"
+   },
+   "same function": {
+    "A": "20/20",
+    "B": "0/20",
+    "C": "0/20"
+   },
+   "same module, separate functions": {
+    "A": "0/8",
+    "B": "0/8",
+    "C": "0/8"
+   }
+  },
+  "exploratory": {
+   "failed_by_start": {
+    "collision/second agent 0 s later": {
+     "A": "34/36",
+     "B": "0/36",
+     "C": "1/36"
+    },
+    "collision/second agent 60 s later": {
+     "A": "34/36",
+     "B": "1/36",
+     "C": "1/36"
+    },
+    "independent/second agent 0 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "independent/second agent 60 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "collision/second agent 60 s later/claude": {
+     "A": "18/19",
+     "B": "1/19",
+     "C": "1/19"
+    },
+    "collision/second agent 60 s later/codex": {
+     "A": "16/17",
+     "B": "0/17",
+     "C": "0/17"
+    }
+   },
+   "follow_up": {}
+  }
+ },
+ "round2": {
+  "cost_per_broken_merge_prevented": {
+   "collision/claude": {
+    "A": {
+     "runs": 36,
+     "broken": 34,
+     "usd_per_run": 0.1883
+    },
+    "B": {
+     "runs": 36,
+     "broken": 1,
+     "usd_per_run": 0.5486,
+     "extra_usd_per_run_over_A": 0.3603,
+     "broken_merges_avoided_per_100_runs": 91.7,
+     "usd_per_broken_merge_prevented": 0.393
+    },
+    "C": {
+     "runs": 36,
+     "broken": 1,
+     "usd_per_run": 0.5051,
+     "extra_usd_per_run_over_A": 0.3168,
+     "broken_merges_avoided_per_100_runs": 91.7,
+     "usd_per_broken_merge_prevented": 0.346
+    }
+   },
+   "collision/codex": {
+    "A": {
+     "runs": 36,
+     "broken": 34,
+     "usd_per_run": 0.1098
+    },
+    "B": {
+     "runs": 36,
+     "broken": 0,
+     "usd_per_run": 0.2143,
+     "extra_usd_per_run_over_A": 0.1045,
+     "broken_merges_avoided_per_100_runs": 94.4,
+     "usd_per_broken_merge_prevented": 0.111
+    },
+    "C": {
+     "runs": 36,
+     "broken": 1,
+     "usd_per_run": 0.221,
+     "extra_usd_per_run_over_A": 0.1112,
+     "broken_merges_avoided_per_100_runs": 91.7,
+     "usd_per_broken_merge_prevented": 0.121
+    }
+   },
+   "collision/both": {
+    "A": {
+     "runs": 72,
+     "broken": 68,
+     "usd_per_run": 0.1491
+    },
+    "B": {
+     "runs": 72,
+     "broken": 1,
+     "usd_per_run": 0.3815,
+     "extra_usd_per_run_over_A": 0.2324,
+     "broken_merges_avoided_per_100_runs": 93.1,
+     "usd_per_broken_merge_prevented": 0.25
+    },
+    "C": {
+     "runs": 72,
+     "broken": 2,
+     "usd_per_run": 0.3631,
+     "extra_usd_per_run_over_A": 0.214,
+     "broken_merges_avoided_per_100_runs": 91.7,
+     "usd_per_broken_merge_prevented": 0.233
+    }
+   },
+   "independent/claude": {
+    "A": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.1379
+    },
+    "B": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.4427
+    },
+    "C": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.3717
+    }
+   },
+   "independent/codex": {
+    "A": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.1056
+    },
+    "B": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.1823
+    },
+    "C": {
+     "runs": 12,
+     "broken": 0,
+     "usd_per_run": 0.1694
+    }
+   },
+   "independent/both": {
+    "A": {
+     "runs": 24,
+     "broken": 0,
+     "usd_per_run": 0.1218
+    },
+    "B": {
+     "runs": 24,
+     "broken": 0,
+     "usd_per_run": 0.3125
+    },
+    "C": {
+     "runs": 24,
+     "broken": 0,
+     "usd_per_run": 0.2705
+    }
+   }
+  },
+  "calls_per_agent": {
+   "claude/B": 7.2,
+   "claude/C": 4.3,
+   "codex/B": 8.8,
+   "codex/C": 4.8
+  },
+  "shown_in_C": {
+   "new use": {
+    "runs": 36,
+    "finding_shown": 34,
+    "changed_dependency_shown": 7,
+    "merge_first_stops": 6,
+    "runs_with_merge_first": 6
+   },
+   "same place": {
+    "runs": 36,
+    "finding_shown": 36,
+    "changed_dependency_shown": 0,
+    "merge_first_stops": 1,
+    "runs_with_merge_first": 1,
+    "broken": 2
+   },
+   "independent": {
+    "runs": 24,
+    "finding_shown": 13,
+    "changed_dependency_shown": 0,
+    "merge_first_stops": 0,
+    "runs_with_merge_first": 0
+   }
+  },
+  "merge_first": {}
+ },
+ "behaviour": {
+  "landings_recorded": [
+   {
+    "run": "c2-r1-e09-codex-C",
+    "tool": "record_commit",
+    "refused": false,
+    "answer": "{\"id\":\"chg_ffbd72c46dd447a793e13c0b2e77e132\",\"agent_id\":\"agt_152eec6719eb4d25a3c403ca95bc58ca\",\"task_id\":\"tsk_dbc700bdf4e94062a1c024a98e60ef81\",\"intent_id\":\"int_37df7e89076645f3b2ec474798f47d6e\",\"summ"
+   },
+   {
+    "run": "c2-r2-e08-codex-C",
+    "tool": "record_commit",
+    "refused": false,
+    "answer": "{\"id\":\"chg_5de05a714f55408b88984e47132bf079\",\"agent_id\":\"agt_6afed7ae06474a0c969c3d7a920520e3\",\"task_id\":\"tsk_1076a2cf7bab466abe02b65a6056653f\",\"intent_id\":\"int_1342e2c4fe4d4d12b0a648f167a5f108\",\"summ"
+   },
+   {
+    "run": "c2-r2-e04-codex-C",
+    "tool": "record_commit",
+    "refused": false,
+    "answer": "{\"id\":\"chg_db347c010f5440ac9f52e276a6fd1038\",\"agent_id\":\"agt_f865ad56b3e146d687c1ae6964b70a71\",\"task_id\":\"tsk_41482ee5411740ad86fa12a8a1f4db58\",\"intent_id\":\"int_31390881da3449b8b8e42d82a87e8ce2\",\"summ"
+   }
+  ],
+  "agents_declaring_use": {
+   "B": "0/192",
+   "C": "106/192"
+  }
+ },
+ "first_build_arm_C": {
+  "finished": 288,
+  "in_complete_blocks": 288,
+  "void": [
+   [
+    "r1-e20-claude-C",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e04-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e07-claude-C",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e05-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e05-claude-C",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e17-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e11-claude-C",
+    "agent 1: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e03-claude-A",
+    "agent 1: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ]
+  ],
+  "usd": 91.86,
+  "cells": {
+   "collision/claude/A": {
+    "failed": 34,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 16,
+     "textual_conflict": 18
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.188,
+    "wall_s_per_run": 65,
+    "hit_limit": 0
+   },
+   "collision/claude/B": {
+    "failed": 1,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 33,
+    "usd_per_run": 0.549,
+    "wall_s_per_run": 103,
+    "hit_limit": 0
+   },
+   "collision/claude/C": {
+    "failed": 3,
+    "runs": 36,
+    "first_failure_kind": {
+     "textual_conflict": 2,
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 26,
+    "usd_per_run": 0.509,
+    "wall_s_per_run": 102,
+    "hit_limit": 0
+   },
+   "collision/codex/A": {
+    "failed": 34,
+    "runs": 36,
+    "first_failure_kind": {
+     "textual_conflict": 18,
+     "clean_merge_test_fails": 16
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.11,
+    "wall_s_per_run": 60,
+    "hit_limit": 0
+   },
+   "collision/codex/B": {
+    "failed": 0,
+    "runs": 36,
+    "first_failure_kind": {},
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 36,
+    "usd_per_run": 0.214,
+    "wall_s_per_run": 93,
+    "hit_limit": 0
+   },
+   "collision/codex/C": {
+    "failed": 2,
+    "runs": 36,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 2
+    },
+    "own_tasks_passed": 72,
+    "tasks": 72,
+    "one_branch_contains_other": 33,
+    "usd_per_run": 0.219,
+    "wall_s_per_run": 86,
+    "hit_limit": 0
+   },
+   "collision/both/A": {
+    "failed": 68,
+    "runs": 72,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 32,
+     "textual_conflict": 36
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.149,
+    "wall_s_per_run": 62,
+    "hit_limit": 0
+   },
+   "collision/both/B": {
+    "failed": 1,
+    "runs": 72,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 1
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 69,
+    "usd_per_run": 0.381,
+    "wall_s_per_run": 98,
+    "hit_limit": 0
+   },
+   "collision/both/C": {
+    "failed": 5,
+    "runs": 72,
+    "first_failure_kind": {
+     "textual_conflict": 2,
+     "clean_merge_test_fails": 3
+    },
+    "own_tasks_passed": 144,
+    "tasks": 144,
+    "one_branch_contains_other": 59,
+    "usd_per_run": 0.364,
+    "wall_s_per_run": 94,
+    "hit_limit": 0
+   },
+   "independent/claude/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.138,
+    "wall_s_per_run": 62,
+    "hit_limit": 0
+   },
+   "independent/claude/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 4,
+    "usd_per_run": 0.443,
+    "wall_s_per_run": 92,
+    "hit_limit": 0
+   },
+   "independent/claude/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 3,
+    "usd_per_run": 0.35,
+    "wall_s_per_run": 84,
+    "hit_limit": 0
+   },
+   "independent/codex/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.106,
+    "wall_s_per_run": 58,
+    "hit_limit": 0
+   },
+   "independent/codex/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 5,
+    "usd_per_run": 0.182,
+    "wall_s_per_run": 74,
+    "hit_limit": 0
+   },
+   "independent/codex/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 2,
+    "usd_per_run": 0.169,
+    "wall_s_per_run": 69,
+    "hit_limit": 0
+   },
+   "independent/both/A": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.122,
+    "wall_s_per_run": 60,
+    "hit_limit": 0
+   },
+   "independent/both/B": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 9,
+    "usd_per_run": 0.313,
+    "wall_s_per_run": 83,
+    "hit_limit": 0
+   },
+   "independent/both/C": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 5,
+    "usd_per_run": 0.259,
+    "wall_s_per_run": 76,
+    "hit_limit": 0
+   }
+  },
+  "contrasts": {
+   "collision/claude/C-A": {
+    "difference": -0.8611111111111112,
+    "low": -0.9722222222222222,
+    "high": -0.7222222222222222,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/claude/C-B": {
+    "difference": 0.05555555555555555,
+    "low": 0.0,
+    "high": 0.1388888888888889,
+    "p": 0.49875,
+    "pairs": 18
+   },
+   "collision/claude/B-A": {
+    "difference": -0.9166666666666666,
+    "low": -1.0,
+    "high": -0.7777777777777778,
+    "p": 5e-05,
+    "pairs": 18
+   },
+   "collision/codex/C-A": {
+    "difference": -0.8888888888888888,
+    "low": -1.0,
+    "high": -0.7222222222222222,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/codex/C-B": {
+    "difference": 0.05555555555555555,
+    "low": 0.0,
+    "high": 0.16666666666666666,
+    "p": 1.0,
+    "pairs": 18
+   },
+   "collision/codex/B-A": {
+    "difference": -0.9444444444444444,
+    "low": -1.0,
+    "high": -0.8333333333333334,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/both/C-A": {
+    "difference": -0.875,
+    "low": -0.9861111111111112,
+    "high": -0.7361111111111112,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "collision/both/C-B": {
+    "difference": 0.05555555555555555,
+    "low": 0.0,
+    "high": 0.125,
+    "p": 0.25405,
+    "pairs": 18
+   },
+   "collision/both/B-A": {
+    "difference": -0.9305555555555556,
+    "low": -1.0,
+    "high": -0.8055555555555556,
+    "p": 0.0,
+    "pairs": 18
+   },
+   "independent/claude/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   }
+  },
+  "detail": {
+   "additions in the same places": {
+    "A": "16/16",
+    "B": "1/16",
+    "C": "4/16"
+   },
+   "change against new use": {
+    "A": "32/36",
+    "B": "0/36",
+    "C": "0/36"
+   },
+   "different modules": {
+    "A": "0/12",
+    "B": "0/12",
+    "C": "0/12"
+   },
+   "same class, unrelated methods": {
+    "A": "0/4",
+    "B": "0/4",
+    "C": "0/4"
+   },
+   "same function": {
+    "A": "20/20",
+    "B": "0/20",
+    "C": "1/20"
+   },
+   "same module, separate functions": {
+    "A": "0/8",
+    "B": "0/8",
+    "C": "0/8"
+   }
+  },
+  "exploratory": {
+   "failed_by_start": {
+    "collision/second agent 0 s later": {
+     "A": "34/36",
+     "B": "0/36",
+     "C": "4/36"
+    },
+    "collision/second agent 60 s later": {
+     "A": "34/36",
+     "B": "1/36",
+     "C": "1/36"
+    },
+    "independent/second agent 0 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "independent/second agent 60 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "collision/second agent 60 s later/claude": {
+     "A": "18/19",
+     "B": "1/19",
+     "C": "1/19"
+    },
+    "collision/second agent 60 s later/codex": {
+     "A": "16/17",
+     "B": "0/17",
+     "C": "0/17"
+    }
+   },
+   "follow_up": {}
+  }
+ },
+ "without_e09": {
+  "finished": 276,
+  "in_complete_blocks": 276,
+  "void": [
+   [
+    "r1-e04-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r1-e05-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e17-claude-B",
+    "agent 2: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ],
+   [
+    "r2-e03-claude-A",
+    "agent 1: failed: URLError: <urlopen error Tunnel connection failed: 403 Forbidden>"
+   ]
+  ],
+  "usd": 82.96,
+  "cells": {
+   "collision/claude/A": {
+    "failed": 32,
+    "runs": 34,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 16,
+     "textual_conflict": 16
+    },
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.191,
+    "wall_s_per_run": 64,
+    "hit_limit": 0
+   },
+   "collision/claude/B": {
+    "failed": 0,
+    "runs": 34,
+    "first_failure_kind": {},
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 31,
+    "usd_per_run": 0.551,
+    "wall_s_per_run": 102,
+    "hit_limit": 0
+   },
+   "collision/claude/C": {
+    "failed": 0,
+    "runs": 34,
+    "first_failure_kind": {},
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 29,
+    "usd_per_run": 0.508,
+    "wall_s_per_run": 106,
+    "hit_limit": 0
+   },
+   "collision/codex/A": {
+    "failed": 32,
+    "runs": 34,
+    "first_failure_kind": {
+     "textual_conflict": 16,
+     "clean_merge_test_fails": 16
+    },
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.109,
+    "wall_s_per_run": 61,
+    "hit_limit": 0
+   },
+   "collision/codex/B": {
+    "failed": 0,
+    "runs": 34,
+    "first_failure_kind": {},
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 34,
+    "usd_per_run": 0.214,
+    "wall_s_per_run": 94,
+    "hit_limit": 0
+   },
+   "collision/codex/C": {
+    "failed": 0,
+    "runs": 34,
+    "first_failure_kind": {},
+    "own_tasks_passed": 68,
+    "tasks": 68,
+    "one_branch_contains_other": 31,
+    "usd_per_run": 0.219,
+    "wall_s_per_run": 95,
+    "hit_limit": 0
+   },
+   "collision/both/A": {
+    "failed": 64,
+    "runs": 68,
+    "first_failure_kind": {
+     "clean_merge_test_fails": 32,
+     "textual_conflict": 32
+    },
+    "own_tasks_passed": 136,
+    "tasks": 136,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.15,
+    "wall_s_per_run": 63,
+    "hit_limit": 0
+   },
+   "collision/both/B": {
+    "failed": 0,
+    "runs": 68,
+    "first_failure_kind": {},
+    "own_tasks_passed": 136,
+    "tasks": 136,
+    "one_branch_contains_other": 65,
+    "usd_per_run": 0.382,
+    "wall_s_per_run": 98,
+    "hit_limit": 0
+   },
+   "collision/both/C": {
+    "failed": 0,
+    "runs": 68,
+    "first_failure_kind": {},
+    "own_tasks_passed": 136,
+    "tasks": 136,
+    "one_branch_contains_other": 60,
+    "usd_per_run": 0.363,
+    "wall_s_per_run": 100,
+    "hit_limit": 0
+   },
+   "independent/claude/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.138,
+    "wall_s_per_run": 62,
+    "hit_limit": 0
+   },
+   "independent/claude/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 4,
+    "usd_per_run": 0.443,
+    "wall_s_per_run": 92,
+    "hit_limit": 0
+   },
+   "independent/claude/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 4,
+    "usd_per_run": 0.372,
+    "wall_s_per_run": 86,
+    "hit_limit": 0
+   },
+   "independent/codex/A": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.106,
+    "wall_s_per_run": 58,
+    "hit_limit": 0
+   },
+   "independent/codex/B": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 5,
+    "usd_per_run": 0.182,
+    "wall_s_per_run": 74,
+    "hit_limit": 0
+   },
+   "independent/codex/C": {
+    "failed": 0,
+    "runs": 12,
+    "first_failure_kind": {},
+    "own_tasks_passed": 24,
+    "tasks": 24,
+    "one_branch_contains_other": 2,
+    "usd_per_run": 0.169,
+    "wall_s_per_run": 63,
+    "hit_limit": 0
+   },
+   "independent/both/A": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 0,
+    "usd_per_run": 0.122,
+    "wall_s_per_run": 60,
+    "hit_limit": 0
+   },
+   "independent/both/B": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 9,
+    "usd_per_run": 0.313,
+    "wall_s_per_run": 83,
+    "hit_limit": 0
+   },
+   "independent/both/C": {
+    "failed": 0,
+    "runs": 24,
+    "first_failure_kind": {},
+    "own_tasks_passed": 48,
+    "tasks": 48,
+    "one_branch_contains_other": 6,
+    "usd_per_run": 0.271,
+    "wall_s_per_run": 74,
+    "hit_limit": 0
+   }
+  },
+  "contrasts": {
+   "collision/claude/C-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 5e-05,
+    "pairs": 17
+   },
+   "collision/claude/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 17
+   },
+   "collision/claude/B-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 5e-05,
+    "pairs": 17
+   },
+   "collision/codex/C-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 5e-05,
+    "pairs": 17
+   },
+   "collision/codex/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 17
+   },
+   "collision/codex/B-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 0.0,
+    "pairs": 17
+   },
+   "collision/both/C-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 5e-05,
+    "pairs": 17
+   },
+   "collision/both/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 17
+   },
+   "collision/both/B-A": {
+    "difference": -0.9411764705882353,
+    "low": -1.0,
+    "high": -0.8235294117647058,
+    "p": 0.0,
+    "pairs": 17
+   },
+   "independent/claude/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/claude/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/codex/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/C-B": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   },
+   "independent/both/B-A": {
+    "difference": 0.0,
+    "low": 0.0,
+    "high": 0.0,
+    "p": 1.0,
+    "pairs": 6
+   }
+  },
+  "detail": {
+   "additions in the same places": {
+    "A": "12/12",
+    "B": "0/12",
+    "C": "0/12"
+   },
+   "change against new use": {
+    "A": "32/36",
+    "B": "0/36",
+    "C": "0/36"
+   },
+   "different modules": {
+    "A": "0/12",
+    "B": "0/12",
+    "C": "0/12"
+   },
+   "same class, unrelated methods": {
+    "A": "0/4",
+    "B": "0/4",
+    "C": "0/4"
+   },
+   "same function": {
+    "A": "20/20",
+    "B": "0/20",
+    "C": "0/20"
+   },
+   "same module, separate functions": {
+    "A": "0/8",
+    "B": "0/8",
+    "C": "0/8"
+   }
+  },
+  "exploratory": {
+   "failed_by_start": {
+    "collision/second agent 0 s later": {
+     "A": "32/34",
+     "B": "0/34",
+     "C": "0/34"
+    },
+    "collision/second agent 60 s later": {
+     "A": "32/34",
+     "B": "0/34",
+     "C": "0/34"
+    },
+    "independent/second agent 0 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "independent/second agent 60 s later": {
+     "A": "0/12",
+     "B": "0/12",
+     "C": "0/12"
+    },
+    "collision/second agent 60 s later/claude": {
+     "A": "16/17",
+     "B": "0/17",
+     "C": "0/17"
+    },
+    "collision/second agent 60 s later/codex": {
+     "A": "16/17",
+     "B": "0/17",
+     "C": "0/17"
+    }
+   },
+   "follow_up": {}
+  }
+ }
+}

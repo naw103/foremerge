@@ -13,6 +13,8 @@ license = "Apache-2.0"
 repository = "https://github.com/naw103/foremerge"
 homepage = "https://foremerge.com"
 readme = "README.md"
+# Raw benchmark records belong to the repository, not to everyone who builds it.
+exclude = ["/benchmarks/results/"]
 keywords = ["agents", "git", "mcp", "coordination", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 
