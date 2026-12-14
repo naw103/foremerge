@@ -8,6 +8,8 @@
 [![crates.io](https://img.shields.io/crates/v/foremerge.svg)](https://crates.io/crates/foremerge)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+<a href="https://www.producthunt.com/products/foremerge?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-foremerge-github" target="_blank" rel="noopener noreferrer"><img alt="Foremerge - Catch intent conflicts before code conflicts | Product Hunt" width="250" height="54" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1285937&theme=light"></a>
+
 **Catch intent conflicts before code conflicts.** Foremerge is the open-source
 coordination protocol for coding agents, built above Git.
 
