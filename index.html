@@ -110,7 +110,9 @@
   .btn.primary { background: var(--paper); color: var(--ink); border-color: var(--paper); }
   /* Signal is a fill for at most one action per view. This is that action. */
   .btn.signal { background: var(--signal); color: var(--ink); border-color: var(--signal); }
-  .btn.primary:hover, .btn.signal:hover { text-decoration: none; filter: brightness(1.06); }
+  /* Cloud is the hosted service. Green on ink, with ink text at 7.4:1. */
+  .btn.cloud { background: var(--green-bright); color: var(--ink); border-color: var(--green-bright); }
+  .btn.primary:hover, .btn.signal:hover, .btn.cloud:hover { text-decoration: none; filter: brightness(1.06); }
 
   .install {
     margin-top: 1.6rem; background: var(--panel); border: 1px solid var(--line);
@@ -335,6 +337,7 @@
       <a class="btn signal" href="#quickstart">Quickstart</a>
       <a class="btn primary" href="https://github.com/naw103/foremerge">View on GitHub</a>
       <a class="btn" href="https://github.com/naw103/foremerge/blob/main/docs/mcp-setup.md">MCP setup</a>
+      <a class="btn cloud" href="https://cloud.foremerge.com/">Foremerge Cloud</a>
     </div>
     <div class="install mono"><span class="p">$ </span>curl -fsSL https://foremerge.com/install.sh | sh</div>
     <p class="release-line">Foremerge 1.0 is the first stable release. <a href="/whats-new/1.0/">See what's new</a></p>
